@@ -17,7 +17,7 @@ use crate::ids::Version;
 use crate::models::DependencyKind;
 use crate::models::PackageVersionDependency;
 
-pub const NPM_TARBALL_REVISION: u32 = 13;
+pub const NPM_TARBALL_REVISION: u32 = 14;
 
 /// Tarballs with this revision or later are stored at (and served from) the
 /// path layout used by registry.npmjs.org; see
@@ -77,6 +77,8 @@ pub struct NpmVersionInfo<'a> {
   pub repository: Option<NpmRepositoryInfo>,
   pub dist: NpmDistInfo,
   pub dependencies: IndexMap<String, String>,
+  #[serde(skip_serializing_if = "IndexMap::is_empty")]
+  pub bin: IndexMap<String, String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -214,6 +216,7 @@ pub async fn generate_npm_version_manifest<'a>(
         integrity: format!("sha512-{}", version.npm_tarball_sha512),
       },
       dependencies: npm_dependencies,
+      bin: version.npm_tarball_bin.0,
     };
 
     out

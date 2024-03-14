@@ -1916,10 +1916,10 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
     name: &PackageName,
   ) -> Result<Vec<PackageVersionForNpmVersionManifest>> {
     query_as::<PackageVersionForNpmVersionManifest>(r#"SELECT package_versions.version, package_versions.is_yanked, package_versions.created_at,
-      npm_tarballs.revision as "npm_tarball_revision", npm_tarballs.sha1 as "npm_tarball_sha1", npm_tarballs.sha512 as "npm_tarball_sha512"
+      npm_tarballs.revision as "npm_tarball_revision", npm_tarballs.sha1 as "npm_tarball_sha1", npm_tarballs.sha512 as "npm_tarball_sha512", npm_tarballs.bin as "npm_tarball_bin"
       FROM package_versions
       INNER JOIN LATERAL (
-        SELECT revision, sha1, sha512
+        SELECT revision, sha1, sha512, bin
         FROM npm_tarballs
         WHERE npm_tarballs.scope = package_versions.scope
         AND npm_tarballs.name = package_versions.name
@@ -2133,8 +2133,8 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
         .await?;
     }
 
-    query(r#"INSERT INTO npm_tarballs (scope, name, version, revision, sha1, sha512, size)
-      VALUES ($1, $2, $3, $4, $5, $6, $7)"#, &[&new_npm_tarball.scope, &new_npm_tarball.name, &new_npm_tarball.version, &new_npm_tarball.revision, &new_npm_tarball.sha1, &new_npm_tarball.sha512, &new_npm_tarball.size])
+    query(r#"INSERT INTO npm_tarballs (scope, name, version, revision, sha1, sha512, size, bin)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8)"#, &[&new_npm_tarball.scope, &new_npm_tarball.name, &new_npm_tarball.version, &new_npm_tarball.revision, &new_npm_tarball.sha1, &new_npm_tarball.sha512, &new_npm_tarball.size, &new_npm_tarball.bin])
       .execute(&tx)
       .await?;
 
@@ -2342,9 +2342,9 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
     &self,
     new_npm_tarball: NewNpmTarball<'_>,
   ) -> Result<NpmTarball> {
-    query_as::<NpmTarball>(concatcp!("INSERT INTO npm_tarballs (scope, name, version, revision, sha1, sha512, size)
-      VALUES ($1, $2, $3, $4, $5, $6, $7)
-      RETURNING ", NPM_TARBALL_SELECT), &[&new_npm_tarball.scope, &new_npm_tarball.name, &new_npm_tarball.version, &new_npm_tarball.revision, &new_npm_tarball.sha1, &new_npm_tarball.sha512, &new_npm_tarball.size])
+    query_as::<NpmTarball>(concatcp!("INSERT INTO npm_tarballs (scope, name, version, revision, sha1, sha512, size, bin)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+      RETURNING ", NPM_TARBALL_SELECT), &[&new_npm_tarball.scope, &new_npm_tarball.name, &new_npm_tarball.version, &new_npm_tarball.revision, &new_npm_tarball.sha1, &new_npm_tarball.sha512, &new_npm_tarball.size, &new_npm_tarball.bin])
       .fetch_one(&self.pool)
       .await
   }
