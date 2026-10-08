@@ -215,6 +215,7 @@ pg_enum_type!(
   DownloadKind,
   TicketKind,
   TicketStatus,
+  TicketEventKind,
   TicketMessageDirection,
 );
 

@@ -119,6 +119,8 @@ pub const USER_SELECT_FULL_JOINED: &str = r#"users.id as "user_id", users.name a
 
 pub const TICKET_MESSAGE_SELECT_JOINED: &str = r#"ticket_messages.id as "message_id", ticket_messages.ticket_id as "message_ticket_id", ticket_messages.author as "message_author", ticket_messages.author_email as "message_author_email", ticket_messages.author_name as "message_author_name", ticket_messages.author_email_verified as "message_author_email_verified", ticket_messages.direction::text as "message_direction", ticket_messages.email_message_id as "message_email_message_id", ticket_messages.internal as "message_internal", ticket_messages.message as "message_message", ticket_messages.updated_at as "message_updated_at", ticket_messages.created_at as "message_created_at""#;
 
+pub const TICKET_EVENT_SELECT_JOINED: &str = r#"ticket_events.id as "event_id", ticket_events.ticket_id as "event_ticket_id", ticket_events.actor as "event_actor", ticket_events.kind::text as "event_kind", ticket_events.status::text as "event_status", ticket_events.created_at as "event_created_at""#;
+
 pub const AUDIT_LOG_SELECT_JOINED: &str = r#"audit_logs.actor_id as "audit_log_actor_id", audit_logs.is_sudo as "audit_log_is_sudo", audit_logs.action as "audit_log_action", audit_logs.meta as "audit_log_meta", audit_logs.created_at as "audit_log_created_at""#;
 
 /// Implements [`FromRow`] for a model whose fields are all read from the
@@ -383,6 +385,15 @@ from_row!(TicketMessage {
   internal,
   message,
   updated_at,
+  created_at,
+});
+
+from_row!(TicketEvent {
+  id,
+  ticket_id,
+  actor,
+  kind,
+  status,
   created_at,
 });
 

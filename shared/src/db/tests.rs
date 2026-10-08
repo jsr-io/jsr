@@ -1215,6 +1215,7 @@ async fn enum_labels_match_database() {
     rust_labels::<DownloadKind>(),
     rust_labels::<TicketKind>(),
     rust_labels::<TicketStatus>(),
+    rust_labels::<TicketEventKind>(),
     rust_labels::<TicketMessageDirection>(),
   ] {
     let mut labels: Vec<String> = client
@@ -1779,6 +1780,15 @@ async fn ticket_and_audit_log_queries() {
     .await
     .unwrap();
   assert_eq!(user.id, alice.id);
+
+  db.update_ticket_status(&bob.id, ticket.id, TicketStatus::Closed)
+    .await
+    .unwrap();
+  let events = db.get_ticket_events(ticket.id).await.unwrap();
+  assert_eq!(events.len(), 1);
+  assert_eq!(events[0].0.kind, TicketEventKind::StatusChange);
+  assert_eq!(events[0].0.status, Some(TicketStatus::Closed));
+  assert_eq!(events[0].1.id, bob.id);
 
   let found = db
     .find_ticket_by_email_message_ids(&["<outreach@example.com>".to_string()])

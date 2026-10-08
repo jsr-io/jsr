@@ -27,6 +27,7 @@ use crate::models::PublishingTaskError;
 use crate::models::PublishingTaskStatus;
 use crate::models::ReadmeSource;
 use crate::models::RuntimeCompat;
+use crate::models::TicketEventKind;
 use crate::models::TicketKind;
 use crate::models::TicketMessageDirection;
 use crate::models::TicketStatus;
@@ -245,6 +246,10 @@ pg_enum!(TicketStatus, "ticket_status", {
   WaitingOnSupport => "waiting_on_support",
   Closed => "closed",
   Spam => "spam",
+});
+pg_enum!(TicketEventKind, "ticket_event_kind", {
+  StatusChange => "status_change",
+  Claimed => "claimed",
 });
 pg_enum!(TicketMessageDirection, "ticket_message_direction", {
   Inbound => "inbound",
