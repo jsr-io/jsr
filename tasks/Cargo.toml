@@ -38,6 +38,7 @@ uuid.workspace = true
 infer = "0.15.0"
 jsonc-parser = { version = "0.26.3", features = ["serde"] }
 sha1 = "0.10.6"
+jsr_npm_tarball = { path = "../npm_tarball" }
 shared = { path = "../shared", package = "registry_api_shared" }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]

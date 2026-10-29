@@ -1,7 +1,4 @@
 // Copyright 2024 the JSR authors. All rights reserved. MIT license.
-mod emit;
-mod import_transform;
-mod specifiers;
 mod tarball;
 #[cfg(test)]
 mod tests;

@@ -1,5 +1,5 @@
 [workspace]
-members = ["api", "shared", "tasks"]
+members = ["api", "npm_tarball", "shared", "tasks"]
 resolver = "2"
 
 [workspace.dependencies]
@@ -28,7 +28,7 @@ deno_ast = { version = "0.53.0", features = ["view"] }
 # sync with frontend/deno.json
 deno_doc = { version = "=0.210.0", features = ["comrak"] }
 deno_error = "0.7.0"
-deno_graph = "=0.111.0"
+deno_graph = "=0.111.1"
 deno_semver = "0.10.1"
 dotenvy = "0.15.7"
 flate2 = "1"
