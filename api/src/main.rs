@@ -72,6 +72,8 @@ pub struct MainRouterOptions {
   generate_ctx_cache: crate::docs::GenerateCtxCache,
   object_cache: crate::object_cache::ObjectCache,
   registry_metadata_cache: crate::api::RegistryMetadataCache,
+  dependent_count_cache: shared::db::DependentCountCache,
+  package_downloads_cache: crate::api::PackageDownloadsCache,
   github_client: auth::github::Oauth2Client,
   gitlab_client: auth::gitlab::Oauth2Client,
   algolia_client: Option<AlgoliaClient>,
@@ -93,6 +95,8 @@ pub(crate) fn main_router(
     generate_ctx_cache,
     object_cache,
     registry_metadata_cache,
+    dependent_count_cache,
+    package_downloads_cache,
     github_client,
     gitlab_client,
     algolia_client,
@@ -125,8 +129,8 @@ pub(crate) fn main_router(
     .with(CachePurge(cache_purge_client))
     .with(turnstile)
     .with(task_dispatch)
-    .with(shared::db::DependentCountCache::new())
-    .with(crate::api::PackageDownloadsCache::new());
+    .with(dependent_count_cache)
+    .with(package_downloads_cache);
 
   let router = Router::new()
     .nest("/api", api_router())
@@ -236,12 +240,30 @@ async fn setup_command() {
   }
 }
 
-async fn build_router(config: Config) -> App {
-  main_router(build_options(config).await)
+#[derive(Clone)]
+struct SharedCaches {
+  dependent_count: shared::db::DependentCountCache,
+  package_downloads: crate::api::PackageDownloadsCache,
+}
+
+impl SharedCaches {
+  fn new() -> Self {
+    Self {
+      dependent_count: shared::db::DependentCountCache::new(),
+      package_downloads: crate::api::PackageDownloadsCache::new(),
+    }
+  }
+}
+
+async fn build_router(config: Config, caches: SharedCaches) -> App {
+  main_router(build_options(config, caches).await)
 }
 
 /// Connects to everything the API and the tasks use.
-async fn build_options(config: Config) -> MainRouterOptions {
+async fn build_options(
+  config: Config,
+  caches: SharedCaches,
+) -> MainRouterOptions {
   // Treat a present-but-empty OTLP_ENDPOINT as unset: clap parses an empty env
   // var as Some(""), which would otherwise build a schemeless endpoint and
   // panic the exporter at boot. Filtering here means empty == export disabled.
@@ -381,6 +403,8 @@ async fn build_options(config: Config) -> MainRouterOptions {
     generate_ctx_cache,
     object_cache,
     registry_metadata_cache,
+    dependent_count_cache: caches.dependent_count,
+    package_downloads_cache: caches.package_downloads,
     github_client,
     gitlab_client,
     algolia_client,
@@ -408,7 +432,7 @@ async fn main() {
   println!("{config:?}");
   let port = config.port;
 
-  let router = build_router(config).await;
+  let router = build_router(config, SharedCaches::new()).await;
 
   // Create a Service from the router above to handle incoming requests.
   let service = TracedRouterService::new(router, true);
@@ -441,8 +465,9 @@ mod worker {
   use ::worker as _;
 
   fn config(env: JsValue) -> Result<Config, JsValue> {
-    // Each invocation runs on its own tokio runtime, so nothing (the DB
-    // connection included) can be reused across invocations.
+    // Each invocation runs on its own tokio runtime, so its I/O (the DB
+    // connection included) can't be reused across invocations; only `CACHES`
+    // is.
     worker_js::env_into_process(&env);
     worker_js::set_env(env);
     if let Some(url) = worker_js::hyperdrive_database_url() {
@@ -476,7 +501,9 @@ mod worker {
     // Keeps the invocation's span active on every poll: the spans the request
     // starts are parented under whichever span is active.
     shared::worker_spans::in_active_span(worker_js::with_background(async {
-      let app = build_router(config).await;
+      static CACHES: std::sync::LazyLock<SharedCaches> =
+        std::sync::LazyLock::new(SharedCaches::new);
+      let app = build_router(config, CACHES.clone()).await;
       let hyper_req = worker_js::to_hyper_request(request).await?;
       let Ok(hyper_resp) =
         TracedRouterService::new(app, true).oneshot(hyper_req).await;
@@ -494,7 +521,7 @@ mod worker {
     let config = config(env)?;
     let trusted_authserv_id = config.inbound_trusted_authserv_id.clone();
     shared::worker_spans::in_active_span(worker_js::with_background(async {
-      let options = build_options(config).await;
+      let options = build_options(config, SharedCaches::new()).await;
       let raw = read_raw_message(&message)
         .await
         .map_err(|e| JsValue::from_str(&format!("reading message: {e}")))?;
