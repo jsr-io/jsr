@@ -125,7 +125,8 @@ pub(crate) fn main_router(
     .with(CachePurge(cache_purge_client))
     .with(turnstile)
     .with(task_dispatch)
-    .with(shared::db::DependentCountCache::new());
+    .with(shared::db::DependentCountCache::new())
+    .with(crate::api::PackageDownloadsCache::new());
 
   let router = Router::new()
     .nest("/api", api_router())
