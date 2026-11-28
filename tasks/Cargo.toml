@@ -26,6 +26,7 @@ regex.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha1.workspace = true
 sha2.workspace = true
 tar.workspace = true
 thiserror.workspace = true
@@ -37,7 +38,6 @@ uuid.workspace = true
 
 infer = "0.15.0"
 jsonc-parser = { version = "0.26.3", features = ["serde"] }
-sha1 = "0.10.6"
 jsr_npm_tarball = { path = "../npm_tarball" }
 shared = { path = "../shared", package = "registry_api_shared" }
 

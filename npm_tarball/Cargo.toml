@@ -8,20 +8,20 @@ license = "MIT"
 repository = "https://github.com/jsr-io/jsr"
 
 [dependencies]
-anyhow = "1"
+anyhow.workspace = true
 base64 = "0.22"
-deno_ast = { version = "0.53.0", features = ["transpiling"] }
-deno_error = "0.7.0"
+deno_ast = { workspace = true, features = ["transpiling"] }
+deno_error.workspace = true
 deno_graph = { version = "0.111.1", default-features = false, features = [
     "fast_check",
 ] }
-deno_semver = "0.10.1"
-flate2 = "1"
-futures = "0.3"
+deno_semver.workspace = true
+flate2.workspace = true
+futures.workspace = true
 indexmap = { version = "2", features = ["serde"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-sha1 = "0.10.6"
-sha2 = "0.10.7"
-tar = "0.4"
-url = "2.5.4"
+serde.workspace = true
+serde_json.workspace = true
+sha1.workspace = true
+sha2.workspace = true
+tar.workspace = true
+url.workspace = true
