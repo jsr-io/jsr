@@ -12,6 +12,8 @@ use std::task::Context as TaskContext;
 use std::task::Poll;
 
 use pin_project::pin_project;
+use tracing::Event;
+use tracing::Level;
 use tracing::Subscriber;
 use tracing::field::Field;
 use tracing::field::Visit;
@@ -40,7 +42,8 @@ export function withActiveSpan(span, cb) { tracing.withActiveSpan(span, cb); }
 export function isTraced(span) { return span.isTraced; }
 export function traceId(span) { return span.spanContext().traceId; }
 export function setAttribute(span, key, value) { span.setAttribute(key, value); }
-export function setErrorStatus(span) { span.setStatus({ code: 'error' }); }
+export function setErrorStatus(span, message) { span.setStatus(message === undefined ? { code: 'error' } : { code: 'error', message }); }
+export function recordException(span, message) { span.recordException(message); }
 export function endSpan(span) { span.end(); }
 ")]
 extern "C" {
@@ -64,7 +67,12 @@ extern "C" {
     value: &JsValue,
   ) -> Result<(), JsValue>;
   #[wasm_bindgen(catch, js_name = setErrorStatus)]
-  fn set_error_status(span: &JsValue) -> Result<(), JsValue>;
+  fn set_error_status(
+    span: &JsValue,
+    message: Option<String>,
+  ) -> Result<(), JsValue>;
+  #[wasm_bindgen(catch, js_name = recordException)]
+  fn record_exception(span: &JsValue, message: &str) -> Result<(), JsValue>;
   #[wasm_bindgen(catch, js_name = endSpan)]
   fn end_span(span: &JsValue) -> Result<(), JsValue>;
 }
@@ -159,9 +167,15 @@ impl Span {
     }
   }
 
-  fn set_error_status(&self) {
-    if let Err(err) = set_error_status(&self.0) {
+  fn set_error_status(&self, message: Option<String>) {
+    if let Err(err) = set_error_status(&self.0, message) {
       log_failure("setStatus", err);
+    }
+  }
+
+  fn record_exception(&self, message: &str) {
+    if let Err(err) = record_exception(&self.0, message) {
+      log_failure("recordException", err);
     }
   }
 
@@ -257,6 +271,26 @@ where
     }
   }
 
+  fn on_event(&self, event: &Event<'_>, ctx: Context<'_, S>) {
+    if *event.metadata().level() != Level::ERROR {
+      return;
+    }
+    let Some(span) = ctx.event_span(event) else {
+      return;
+    };
+    if let Some(WorkerSpan(AssertSend(worker_span))) = span.extensions().get()
+      && worker_span.is_traced()
+    {
+      let mut message = ErrorMessage::default();
+      event.record(&mut message);
+      let message = message.message.or(message.error);
+      if let Some(message) = &message {
+        worker_span.record_exception(message);
+      }
+      worker_span.set_error_status(message);
+    }
+  }
+
   fn on_close(&self, id: span::Id, ctx: Context<'_, S>) {
     let Some(span) = ctx.span(&id) else { return };
     if let Some(WorkerSpan(AssertSend(worker_span))) = span.extensions().get() {
@@ -275,7 +309,7 @@ impl Visit for Attributes<'_> {
       // only errors are passed on.
       "otel.status_code" => {
         if value == "error" {
-          self.0.set_error_status();
+          self.0.set_error_status(None);
         }
       }
       "otel.kind" => {}
@@ -304,6 +338,26 @@ impl Visit for Attributes<'_> {
 
   fn record_debug(&mut self, field: &Field, value: &dyn Debug) {
     self.0.set_attribute(field.name(), format!("{value:?}"));
+  }
+}
+
+#[derive(Default)]
+struct ErrorMessage {
+  message: Option<String>,
+  error: Option<String>,
+}
+
+impl Visit for ErrorMessage {
+  fn record_str(&mut self, field: &Field, value: &str) {
+    self.record_debug(field, &format_args!("{value}"));
+  }
+
+  fn record_debug(&mut self, field: &Field, value: &dyn Debug) {
+    match field.name() {
+      "message" => self.message = Some(format!("{value:?}")),
+      "error" => self.error = Some(format!("{value:?}")),
+      _ => {}
+    }
   }
 }
 

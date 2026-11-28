@@ -722,27 +722,35 @@ fn resolve_doc_node_references(
   }
 
   let mut nodes = Vec::new();
-  for decl in &node.declarations {
-    if let Some(reference) = decl.reference_def() {
-      nodes.extend(
-        ctx
-          .resolve_reference(node.parent.as_deref(), &reference.target)
-          .map(|resolved| resolved.into_owned()),
-      );
+  let mut seen_targets = std::collections::HashSet::new();
+  let mut pending = vec![node];
+  while let Some(node) = pending.pop() {
+    for decl in &node.declarations {
+      if let Some(reference) = decl.reference_def()
+        && seen_targets.insert(reference.target.clone())
+      {
+        pending.extend(
+          ctx
+            .resolve_reference(node.parent.as_deref(), &reference.target)
+            .map(|resolved| resolved.into_owned()),
+        );
+      }
     }
-  }
 
-  let non_reference_decls = node
-    .declarations
-    .iter()
-    .filter(|decl| decl.reference_def().is_none())
-    .cloned()
-    .collect::<Vec<_>>();
-  if !non_reference_decls.is_empty() {
-    let mut stripped = node;
-    std::sync::Arc::make_mut(&mut stripped.inner).declarations =
-      non_reference_decls;
-    nodes.push(stripped);
+    let non_reference_decls = node
+      .declarations
+      .iter()
+      .filter(|decl| decl.reference_def().is_none())
+      .cloned()
+      .collect::<Vec<_>>();
+    if non_reference_decls.len() == node.declarations.len() {
+      nodes.push(node);
+    } else if !non_reference_decls.is_empty() {
+      let mut stripped = node;
+      std::sync::Arc::make_mut(&mut stripped.inner).declarations =
+        non_reference_decls;
+      nodes.push(stripped);
+    }
   }
 
   nodes
@@ -1312,6 +1320,112 @@ mod tests {
   use deno_doc::html::ShortPath;
   use shared::ids::{PackageName, ScopeName, Version};
   use shared::models::GithubRepository;
+
+  async fn symbol_docs(
+    files: &[(&str, &str)],
+    symbol: &str,
+  ) -> Option<GeneratedDocsOutput> {
+    use deno_graph::source::MemoryLoader;
+    use deno_graph::source::Source;
+
+    let loader = MemoryLoader::new(
+      files
+        .iter()
+        .map(|(specifier, content)| {
+          (
+            specifier.to_string(),
+            Source::Module {
+              specifier: specifier.to_string(),
+              maybe_headers: None,
+              content: content.to_string(),
+            },
+          )
+        })
+        .collect(),
+      vec![],
+    );
+    let main = ModuleSpecifier::parse(files[0].0).unwrap();
+    let analyzer = deno_graph::ast::CapturingModuleAnalyzer::default();
+    let mut graph = deno_graph::ModuleGraph::new(deno_graph::GraphKind::All);
+    graph
+      .build(
+        vec![main.clone()],
+        vec![],
+        &loader,
+        deno_graph::BuildOptions {
+          module_analyzer: &analyzer,
+          ..Default::default()
+        },
+      )
+      .await;
+    graph.valid().unwrap();
+
+    let doc_nodes =
+      shared::docs::generate_docs(vec![main.clone()], &graph, &analyzer)
+        .unwrap();
+    let mut rewrite_map = IndexMap::new();
+    rewrite_map.insert(main.clone(), ".".to_string());
+    let ctx = get_generate_ctx(
+      "/@scope/foo/1.2.3".to_string(),
+      doc_nodes,
+      Some(main.clone()),
+      rewrite_map,
+      ScopeName::try_from("scope").unwrap(),
+      PackageName::try_from("foo").unwrap(),
+      Version::try_from("1.2.3").unwrap(),
+      true,
+      None,
+      false,
+      RuntimeCompat {
+        browser: None,
+        deno: None,
+        node: None,
+        workerd: None,
+        bun: None,
+      },
+      false,
+      "http://jsr.test".to_string(),
+      None,
+    );
+    render_docs_html(
+      &ctx,
+      DocsRequest::Symbol(main, symbol.to_string()),
+      None,
+      ReadmeSource::Readme,
+    )
+    .unwrap()
+  }
+
+  #[tokio::test]
+  async fn symbol_reexported_through_two_star_exports() {
+    let output = symbol_docs(
+      &[
+        (
+          "file:///mod.ts",
+          "export * from \"./types.ts\";\nexport * from \"./parse.ts\";\n",
+        ),
+        (
+          "file:///types.ts",
+          "/** parse options interface */\nexport interface ParseOptions {\n  strict?: boolean;\n}\n",
+        ),
+        (
+          "file:///parse.ts",
+          "import type { ParseOptions } from \"./types.ts\";\nexport type { ParseOptions } from \"./types.ts\";\n\n/** parse function */\nexport function parse(input: string, options?: ParseOptions): string {\n  return options?.strict ? input : input.trim();\n}\n",
+        ),
+      ],
+      "ParseOptions",
+    )
+    .await;
+    let Some(GeneratedDocsOutput::Docs(GeneratedDocs {
+      main: GeneratedDocsContent::Symbol(symbol),
+      ..
+    })) = output
+    else {
+      panic!("expected a symbol page");
+    };
+    let main = serde_json::to_string(&symbol).unwrap();
+    assert!(main.contains("parse options interface"), "{main}");
+  }
 
   #[test]
   fn one_module_under_the_per_module_limit_is_allowed() {
