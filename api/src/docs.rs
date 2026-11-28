@@ -459,20 +459,8 @@ async fn download_doc_nodes_sized(
 #[allow(clippy::too_many_arguments)]
 #[instrument(
   name = "get_generate_ctx",
-  skip(
-    documents_by_url,
-    main_entrypoint,
-    rewrite_map,
-    scope,
-    package,
-    version,
-    version_is_latest,
-    has_readme,
-    runtime_compat,
-    has_create_export,
-    registry_url,
-    diff
-  )
+  skip_all,
+  fields(doc_base = %doc_base, github_repository = ?github_repository)
 )]
 pub fn get_generate_ctx(
   doc_base: String,

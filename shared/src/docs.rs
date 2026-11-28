@@ -183,24 +183,7 @@ pub fn get_docs_info(
 pub const SYMBOL_LISTING_LIMIT: usize = 2048;
 
 #[allow(clippy::too_many_arguments)]
-#[instrument(
-  name = "get_generate_ctx",
-  skip(
-    documents_by_url,
-    main_entrypoint,
-    rewrite_map,
-    scope,
-    package,
-    version,
-    version_is_latest,
-    runtime_compat,
-    has_create_export,
-    registry_url,
-    diff,
-    deno_types,
-    markdown_renderer,
-  )
-)]
+#[instrument(name = "get_generate_ctx", skip_all, fields(doc_base = %doc_base))]
 pub fn get_generate_ctx(
   doc_base: String,
   documents_by_url: ParseOutput,
