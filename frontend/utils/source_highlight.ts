@@ -14,6 +14,10 @@ import "prismjs/components/prism-regex.js";
 import type { SourceLink } from "./api_types.ts";
 
 const LANGUAGES: Record<string, string> = {
+  javascript: "javascript",
+  typescript: "typescript",
+  rust: "rust",
+  regex: "regex",
   js: "javascript",
   mjs: "javascript",
   cjs: "javascript",
@@ -192,4 +196,57 @@ export function highlightSourceLines(
 
   if (line) lines.push(line + "\n");
   return lines;
+}
+
+const ENTITIES: Record<string, string> = {
+  amp: "&",
+  lt: "<",
+  gt: ">",
+  quot: '"',
+  apos: "'",
+  nbsp: "\u00a0",
+};
+
+function decodeEntities(html: string): string {
+  return html.replace(/&(#x[0-9a-f]+|#[0-9]+|[a-z]+);/gi, (entity, name) => {
+    if (name[0] === "#") {
+      const code = name[1] === "x" || name[1] === "X"
+        ? parseInt(name.slice(2), 16)
+        : parseInt(name.slice(1), 10);
+      return String.fromCodePoint(code);
+    }
+    return ENTITIES[name.toLowerCase()] ?? entity;
+  });
+}
+
+const CODE_BLOCK =
+  /<pre class="highlight"><code data-lang="([^"]+)">([\s\S]*?)<\/code>/g;
+
+export function highlightCodeBlocks(html: string): string {
+  if (!html.includes('<pre class="highlight"><code data-lang="')) return html;
+  return html.replace(CODE_BLOCK, (block, lang: string, code: string) => {
+    const language = LANGUAGES[lang.toLowerCase()];
+    if (!language) return block;
+    const highlighted = highlightSourceLines(
+      decodeEntities(code),
+      language,
+      [],
+    ).join("");
+    return `<pre class="highlight"><code data-lang="${lang}">${highlighted}</code>`;
+  });
+}
+
+export function highlightDocs<T>(value: T): T {
+  if (typeof value === "string") {
+    return highlightCodeBlocks(value) as T;
+  }
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) value[i] = highlightDocs(value[i]);
+    return value;
+  }
+  if (value !== null && typeof value === "object") {
+    const record = value as Record<string, unknown>;
+    for (const key in record) record[key] = highlightDocs(record[key]);
+  }
+  return value;
 }

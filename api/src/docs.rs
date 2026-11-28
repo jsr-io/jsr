@@ -95,6 +95,42 @@ fn listing_rows_exceed_limit(
   false
 }
 
+struct CodeBlockAdapter;
+
+impl comrak::adapters::SyntaxHighlighterAdapter for CodeBlockAdapter {
+  fn write_highlighted(
+    &self,
+    output: &mut dyn std::fmt::Write,
+    _lang: Option<&str>,
+    code: &str,
+  ) -> std::fmt::Result {
+    comrak::html::escape(output, code)
+  }
+
+  fn write_pre_tag(
+    &self,
+    output: &mut dyn std::fmt::Write,
+    attributes: std::collections::HashMap<&'static str, Cow<'_, str>>,
+  ) -> std::fmt::Result {
+    comrak::html::write_opening_tag(output, "pre", attributes)
+  }
+
+  fn write_code_tag(
+    &self,
+    output: &mut dyn std::fmt::Write,
+    mut attributes: std::collections::HashMap<&'static str, Cow<'_, str>>,
+  ) -> std::fmt::Result {
+    let lang = attributes.remove("class").and_then(|class| {
+      let lang = class.strip_prefix("language-")?.split(',').next()?.trim();
+      (!lang.is_empty()).then(|| lang.to_string())
+    });
+    if let Some(lang) = lang {
+      attributes.insert("data-lang", Cow::Owned(lang));
+    }
+    comrak::html::write_opening_tag(output, "code", attributes)
+  }
+}
+
 thread_local! {
   static CURRENT_FILE: RefCell<Option<Option<ShortPath>>> = const { RefCell::new(None) };
   static URL_REWRITER: RefCell<Option<URLRewriter>> = const { RefCell::new(None) };
@@ -172,7 +208,7 @@ lazy_static::lazy_static! {
       .url_relative(ammonia::UrlRelative::Custom(Box::new(
         AmmoniaRelativeUrlEvaluator(),
       )))
-      .add_allowed_classes("span", crate::tree_sitter::CLASSES);
+      .add_tag_attributes("code", ["data-lang"]);
 
     ammonia_builder
   };
@@ -497,7 +533,7 @@ pub fn get_generate_ctx(
     get_url_rewriter(url_rewriter_base, github_repository, has_readme);
 
   let markdown_renderer = deno_doc::html::comrak::create_renderer(
-    Some(Arc::new(super::tree_sitter::ComrakAdapter)),
+    Some(Arc::new(CodeBlockAdapter)),
     Some(Box::new(match_node_value)),
     Some(Box::new(|html| AMMONIA.clean(&html).to_string())),
   );
@@ -1062,7 +1098,7 @@ pub fn render_markdown_file(
   path: &str,
 ) -> Option<String> {
   let renderer = deno_doc::html::comrak::create_renderer(
-    Some(Arc::new(super::tree_sitter::ComrakAdapter)),
+    Some(Arc::new(CodeBlockAdapter)),
     Some(Box::new(match_node_value)),
     Some(Box::new(|html| AMMONIA.clean(&html).to_string())),
   );
@@ -1402,8 +1438,36 @@ mod tests {
       html.contains(r#"src="/@scope/pkg/1.0.0/docs/image.png""#),
       "{html}"
     );
-    // code fences go through the tree-sitter highlighter
-    assert!(html.contains("<span class="), "{html}");
+    assert!(
+      html.contains(
+        r#"<pre class="highlight"><code data-lang="ts">const x: number = 1;
+</code>"#
+      ),
+      "{html}"
+    );
+  }
+
+  #[test]
+  fn code_blocks_carry_their_language_for_the_frontend() {
+    let html = render_markdown_file(
+      "```ts, no-eval\nconst s = \"<a & 'b'>\";\n```\n\n```\nplain\n```\n",
+      &ScopeName::new("scope".to_string()).unwrap(),
+      &PackageName::new("pkg".to_string()).unwrap(),
+      &Version::new("1.0.0").unwrap(),
+      None,
+      "/README.md",
+    )
+    .unwrap();
+    assert!(
+      html.contains(
+        r#"<pre class="highlight"><code data-lang="ts">const s = "&lt;a &amp; 'b'&gt;";"#
+      ),
+      "{html}"
+    );
+    assert!(
+      html.contains(r#"<pre class="highlight"><code>plain"#),
+      "{html}"
+    );
   }
 
   #[test]

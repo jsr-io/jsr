@@ -3,7 +3,12 @@ import {
   deepStrictEqual as assertEquals,
   ok as assert,
 } from "node:assert/strict";
-import { highlightSourceLines, sourceLanguage } from "./source_highlight.ts";
+import {
+  highlightCodeBlocks,
+  highlightDocs,
+  highlightSourceLines,
+  sourceLanguage,
+} from "./source_highlight.ts";
 
 Deno.test("sourceLanguage maps extensions", () => {
   assertEquals(sourceLanguage("/src/mod.ts"), "typescript");
@@ -86,4 +91,47 @@ Deno.test("link offsets are UTF-16 code units", () => {
     { start, end: start + 8, href: "/a" },
   ]);
   assert(lines[1].includes("&quot;./a.ts&quot;</a>"), lines[1]);
+});
+
+const BUTTON =
+  '<button class="copyButton" data-copy="x"></button><code></code></pre>';
+
+Deno.test("highlights docs code blocks by their language", () => {
+  const html =
+    `<p>hi</p><pre class="highlight"><code data-lang="ts">const s = "&lt;a &amp; 'b'&gt;";
+</code>${BUTTON}`;
+  const out = highlightCodeBlocks(html);
+  assert(
+    out.startsWith('<p>hi</p><pre class="highlight"><code data-lang="ts">'),
+  );
+  assert(out.includes('<span class="pl-k">const</span>'), out);
+  assert(out.includes("&lt;a &amp; &#39;b&#39;&gt;"), out);
+  assert(!out.includes("&amp;lt;"), out);
+  assert(out.endsWith(`</code>${BUTTON}`), out);
+});
+
+Deno.test("leaves code blocks without a known language alone", () => {
+  for (
+    const html of [
+      `<pre class="highlight"><code>plain\n</code>${BUTTON}`,
+      `<pre class="highlight"><code data-lang="cobol">MOVE\n</code>${BUTTON}`,
+    ]
+  ) {
+    assertEquals(highlightCodeBlocks(html), html);
+  }
+});
+
+Deno.test("highlights every block in a docs payload", () => {
+  const block = (code: string) =>
+    `<pre class="highlight"><code data-lang="js">${code}</code>${BUTTON}`;
+  const docs = highlightDocs({
+    kind: "symbol",
+    n: 1,
+    nested: [{ doc: block("let a\n") }, null, block("let b\n")],
+  });
+  assertEquals(docs.kind, "symbol");
+  assertEquals(docs.n, 1);
+  assert((docs.nested[0] as { doc: string }).doc.includes("pl-k"));
+  assertEquals(docs.nested[1], null);
+  assert((docs.nested[2] as string).includes("pl-k"));
 });
