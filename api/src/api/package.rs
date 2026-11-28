@@ -11,7 +11,6 @@ use axum::routing::patch;
 use axum::routing::post;
 use bytes::Bytes;
 use chrono::Utc;
-use comrak::adapters::SyntaxHighlighterAdapter;
 use deno_ast::MediaType;
 use deno_ast::ModuleSpecifier;
 use deno_error::JsErrorBox;
@@ -100,6 +99,7 @@ use super::ApiPublishingTask;
 use super::ApiSource;
 use super::ApiSourceDirEntry;
 use super::ApiSourceDirEntryKind;
+use super::ApiSourceLink;
 use super::ApiUpdatePackageGithubRepositoryRequest;
 use shared::db::CreatePackageResult;
 use shared::db::CreatePublishingTaskResult;
@@ -1994,47 +1994,30 @@ pub async fn get_source_handler(
     let truncated = text.is_some_and(|text| text.len() > SOURCE_VIEW_MAX_BYTES);
     let text = text.map(|text| trim_source_view(text, SOURCE_VIEW_MAX_BYTES));
 
-    let view = if let Some(file) = text {
-      let mut links = source_specifier_links(
-        &scope,
-        &package,
-        &version.version,
-        &path,
-        file,
-        buckets,
-        req.data::<crate::object_cache::ObjectCache>().unwrap(),
-        req.data::<RegistryUrl>().unwrap().0.as_str(),
-      )
-      .await;
-      links.retain(|link| link.range.end <= file.len());
-
-      let mut adapter = crate::tree_sitter::ComrakAdapter::new(true);
-      adapter.links = links;
-      let highlighter = deno_doc::html::comrak::ComrakHighlightWrapperAdapter(
-        Some(Arc::new(adapter)),
-      );
-
-      let mut out = String::new();
-      highlighter.write_pre_tag(&mut out, Default::default())?;
-      highlighter.write_code_tag(&mut out, Default::default())?;
-      highlighter.write_highlighted(
-        &mut out,
-        path_buf
-          .extension()
-          .map(|ext| ext.to_string_lossy())
-          .as_deref()
-          .map(|ext| match ext {
-            "mts" | "cts" => "ts",
-            "mjs" | "cjs" => "js",
-            ext => ext,
-          }),
-        file,
-      )?;
-      out.push_str("</code></pre>");
-
-      Some(out)
-    } else {
-      None
+    let links = match text {
+      Some(text) => {
+        let mut links = source_specifier_links(
+          &scope,
+          &package,
+          &version.version,
+          &path,
+          text,
+          buckets,
+          req.data::<crate::object_cache::ObjectCache>().unwrap(),
+          req.data::<RegistryUrl>().unwrap().0.as_str(),
+        )
+        .await;
+        links.retain(|link| link.range.end <= text.len());
+        crate::source_links::to_utf16_ranges(text, links)
+          .into_iter()
+          .map(|link| ApiSourceLink {
+            start: link.range.start,
+            end: link.range.end,
+            href: link.href,
+          })
+          .collect()
+      }
+      None => Vec::new(),
     };
 
     // Markdown files additionally get a rendered form so the frontend can
@@ -2059,7 +2042,8 @@ pub async fn get_source_handler(
 
     ApiSource::File {
       size,
-      view,
+      content: text.map(str::to_owned),
+      links,
       rendered,
       truncated,
     }
@@ -2137,7 +2121,7 @@ async fn source_specifier_links(
   buckets: &Buckets,
   object_cache: &crate::object_cache::ObjectCache,
   registry_url: &str,
-) -> Vec<crate::tree_sitter::SourceLink> {
+) -> Vec<crate::source_links::SourceLink> {
   if !crate::source_links::is_module_path(path) {
     return Vec::new();
   }
@@ -5849,9 +5833,10 @@ ggHohNAjhbzDaY2iBW/m3NC5dehGUP4T2GBo/cwGhg==
 
     let ApiSource::File {
       size,
-      view,
+      content,
       rendered,
       truncated,
+      ..
     } = body.source
     else {
       panic!();
@@ -5860,7 +5845,7 @@ ggHohNAjhbzDaY2iBW/m3NC5dehGUP4T2GBo/cwGhg==
     assert!(!truncated);
 
     assert_eq!(size, 124);
-    assert!(view.is_some());
+    assert_eq!(content.map(|content| content.len()), Some(124));
     assert!(rendered.is_none());
 
     let url = format!(
@@ -5872,7 +5857,8 @@ ggHohNAjhbzDaY2iBW/m3NC5dehGUP4T2GBo/cwGhg==
 
     let ApiSource::File {
       size,
-      view,
+      content,
+      links,
       rendered,
       truncated,
     } = body.source
@@ -5883,7 +5869,8 @@ ggHohNAjhbzDaY2iBW/m3NC5dehGUP4T2GBo/cwGhg==
     assert!(!truncated);
 
     assert_eq!(size, 1000);
-    assert!(view.is_none());
+    assert!(content.is_none());
+    assert!(links.is_empty());
     assert!(rendered.is_none());
   }
 

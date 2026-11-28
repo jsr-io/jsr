@@ -649,11 +649,19 @@ pub enum ApiSource {
   },
   File {
     size: usize,
-    view: Option<String>,
+    content: Option<String>,
+    links: Vec<ApiSourceLink>,
     /// Rendered HTML, present for markdown files.
     rendered: Option<String>,
     truncated: bool,
   },
+}
+
+#[derive(Debug, Serialize, Deserialize, Eq, PartialEq)]
+pub struct ApiSourceLink {
+  pub start: usize,
+  pub end: usize,
+  pub href: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

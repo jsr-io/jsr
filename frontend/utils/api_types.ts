@@ -201,9 +201,16 @@ export interface SourceDir {
 export interface SourceFile {
   kind: "file";
   size: number;
-  view: string | null;
+  content: string | null;
+  links: SourceLink[];
   rendered: string | null;
   truncated: boolean;
+}
+
+export interface SourceLink {
+  start: number;
+  end: number;
+  href: string;
 }
 
 export interface PackageVersionSource {
