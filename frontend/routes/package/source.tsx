@@ -5,6 +5,7 @@ import { define } from "../../util.ts";
 import { packageDataWithSource } from "../../utils/data.ts";
 import { PackageNav, Params } from "./(_components)/PackageNav.tsx";
 import { PackageHeader } from "./(_components)/PackageHeader.tsx";
+import TbAlertTriangle from "tb-icons/TbAlertTriangle";
 import TbFileOff from "tb-icons/TbFileOff";
 import TbFolder from "tb-icons/TbFolder";
 import TbFolderOpen from "tb-icons/TbFolderOpen";
@@ -25,6 +26,10 @@ export default define.page<typeof handler>(function PackagePage(
     (data.source?.source.kind === "file" && data.source.source.rendered) ||
     null;
   const showPreview = rendered !== null && !data.showCode;
+  const truncatedSize =
+    data.source?.source.kind === "file" && data.source.source.truncated
+      ? data.source.source.size
+      : null;
   const selfPath = sourceRoot +
     (data.sourcePath === "/" ? "" : data.sourcePath);
 
@@ -134,6 +139,20 @@ export default define.page<typeof handler>(function PackagePage(
               </div>
             )}
           </nav>
+
+          {truncatedSize !== null && (
+            <div
+              role="note"
+              class="flex items-center gap-2 px-5 py-2.5 text-sm bg-jsr-yellow-50 dark:bg-jsr-yellow-950 border-b border-jsr-yellow-200 dark:border-jsr-yellow-800 text-jsr-yellow-900 dark:text-jsr-yellow-100"
+            >
+              <TbAlertTriangle class="size-4 shrink-0" aria-hidden="true" />
+              <span>
+                This file is{" "}
+                {formatBytes(truncatedSize)}, too large to display in full. Only
+                the beginning is shown.
+              </span>
+            </div>
+          )}
 
           {data.source
             ? (

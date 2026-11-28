@@ -1900,6 +1900,22 @@ pub async fn get_docs_search_structured_handler(
   Ok(search)
 }
 
+const SOURCE_VIEW_MAX_BYTES: usize = 512 * 1024;
+
+fn trim_source_view(text: &str, max_bytes: usize) -> &str {
+  if text.len() <= max_bytes {
+    return text;
+  }
+  let mut end = max_bytes;
+  while !text.is_char_boundary(end) {
+    end -= 1;
+  }
+  match text[..end].rfind('\n') {
+    Some(newline) => &text[..=newline],
+    None => &text[..end],
+  }
+}
+
 #[instrument(
   name = "GET /api/scopes/:scope/packages/:package/versions/:version/source",
   skip(req),
@@ -1974,19 +1990,23 @@ pub async fn get_source_handler(
 
   let source = if let Some(file) = file {
     let size = file.len();
+    let text = std::str::from_utf8(&file).ok();
+    let truncated = text.is_some_and(|text| text.len() > SOURCE_VIEW_MAX_BYTES);
+    let text = text.map(|text| trim_source_view(text, SOURCE_VIEW_MAX_BYTES));
 
-    let view = if let Ok(file) = String::from_utf8(file.to_vec()) {
-      let links = source_specifier_links(
+    let view = if let Some(file) = text {
+      let mut links = source_specifier_links(
         &scope,
         &package,
         &version.version,
         &path,
-        &file,
+        file,
         buckets,
         req.data::<crate::object_cache::ObjectCache>().unwrap(),
         req.data::<RegistryUrl>().unwrap().0.as_str(),
       )
       .await;
+      links.retain(|link| link.range.end <= file.len());
 
       let mut adapter = crate::tree_sitter::ComrakAdapter::new(true);
       adapter.links = links;
@@ -2008,7 +2028,7 @@ pub async fn get_source_handler(
             "mjs" | "cjs" => "js",
             ext => ext,
           }),
-        &file,
+        file,
       )?;
       out.push_str("</code></pre>");
 
@@ -2023,7 +2043,7 @@ pub async fn get_source_handler(
       .extension()
       .is_some_and(|ext| matches!(&*ext.to_string_lossy(), "md" | "markdown"))
     {
-      std::str::from_utf8(&file).ok().and_then(|md| {
+      text.and_then(|md| {
         crate::docs::render_markdown_file(
           md,
           &scope,
@@ -2041,6 +2061,7 @@ pub async fn get_source_handler(
       size,
       view,
       rendered,
+      truncated,
     }
   } else {
     let files = db
@@ -5830,10 +5851,13 @@ ggHohNAjhbzDaY2iBW/m3NC5dehGUP4T2GBo/cwGhg==
       size,
       view,
       rendered,
+      truncated,
     } = body.source
     else {
       panic!();
     };
+
+    assert!(!truncated);
 
     assert_eq!(size, 124);
     assert!(view.is_some());
@@ -5850,14 +5874,32 @@ ggHohNAjhbzDaY2iBW/m3NC5dehGUP4T2GBo/cwGhg==
       size,
       view,
       rendered,
+      truncated,
     } = body.source
     else {
       panic!();
     };
 
+    assert!(!truncated);
+
     assert_eq!(size, 1000);
     assert!(view.is_none());
     assert!(rendered.is_none());
+  }
+
+  #[test]
+  fn trim_source_view_keeps_small_files_whole() {
+    assert_eq!(super::trim_source_view("a\nb", 3), "a\nb");
+  }
+
+  #[test]
+  fn trim_source_view_cuts_at_the_last_full_line() {
+    assert_eq!(super::trim_source_view("one\ntwo\nthree", 10), "one\ntwo\n");
+  }
+
+  #[test]
+  fn trim_source_view_without_newline_respects_char_boundaries() {
+    assert_eq!(super::trim_source_view("aé", 2), "a");
   }
 
   #[tokio::test]

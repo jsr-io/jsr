@@ -652,6 +652,7 @@ pub enum ApiSource {
     view: Option<String>,
     /// Rendered HTML, present for markdown files.
     rendered: Option<String>,
+    truncated: bool,
   },
 }
 

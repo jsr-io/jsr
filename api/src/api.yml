@@ -3580,9 +3580,13 @@ components:
               type: string
               nullable: true
               description: Rendered HTML, present for markdown files.
+            truncated:
+              type: boolean
+              description: Whether the file was too large to display in full, so view and rendered only cover its beginning.
           required:
             - kind
             - size
+            - truncated
 
     SourceDirEntry:
       type: object

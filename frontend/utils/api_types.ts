@@ -203,6 +203,7 @@ export interface SourceFile {
   size: number;
   view: string | null;
   rendered: string | null;
+  truncated: boolean;
 }
 
 export interface PackageVersionSource {
