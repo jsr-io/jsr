@@ -1061,9 +1061,9 @@ dependencies = [
 
 [[package]]
 name = "deno_graph"
-version = "0.111.0"
+version = "0.111.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "74d39f55639b6bffe4e886d2ea33724606729d3ec9c8e05a48952a56c1cef961"
+checksum = "8d88c8fda5602e366ff999b3b246cdbeca6a228f09370d5617eb20bab1ed0411"
 dependencies = [
  "async-trait",
  "boxed_error",
@@ -2337,6 +2337,27 @@ dependencies = [
  "signature",
  "simple_asn1",
  "zeroize",
+]
+
+[[package]]
+name = "jsr_npm_tarball"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "deno_ast",
+ "deno_error",
+ "deno_graph",
+ "deno_semver",
+ "flate2",
+ "futures",
+ "indexmap",
+ "serde",
+ "serde_json",
+ "sha1",
+ "sha2 0.10.9",
+ "tar",
+ "url",
 ]
 
 [[package]]
@@ -3633,6 +3654,7 @@ dependencies = [
  "indexmap",
  "js-sys",
  "jsonwebtoken",
+ "jsr_npm_tarball",
  "moka",
  "once_cell",
  "opentelemetry",
@@ -3690,6 +3712,7 @@ dependencies = [
  "indexmap",
  "infer",
  "jsonc-parser",
+ "jsr_npm_tarball",
  "once_cell",
  "pretty_assertions",
  "regex",

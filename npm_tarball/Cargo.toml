@@ -1,0 +1,27 @@
+# Copyright 2024 the JSR authors. All rights reserved. MIT license.
+[package]
+name = "jsr_npm_tarball"
+version = "0.1.0"
+edition = "2024"
+description = "Creates the npm tarball of a JSR package"
+license = "MIT"
+repository = "https://github.com/jsr-io/jsr"
+
+[dependencies]
+anyhow.workspace = true
+base64 = "0.22"
+deno_ast = { workspace = true, features = ["transpiling"] }
+deno_error.workspace = true
+deno_graph = { version = "0.111.1", default-features = false, features = [
+    "fast_check",
+] }
+deno_semver.workspace = true
+flate2.workspace = true
+futures.workspace = true
+indexmap = { version = "2", features = ["serde"] }
+serde.workspace = true
+serde_json.workspace = true
+sha1.workspace = true
+sha2.workspace = true
+tar.workspace = true
+url.workspace = true
