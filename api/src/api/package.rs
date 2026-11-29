@@ -9,7 +9,6 @@ use axum::routing::delete;
 use axum::routing::get;
 use axum::routing::patch;
 use axum::routing::post;
-use bytes::Bytes;
 use chrono::Utc;
 use deno_ast::MediaType;
 use deno_ast::ModuleSpecifier;
@@ -2541,12 +2540,12 @@ pub struct RegistryMetadataCache {
   /// `<version>_meta.json`. Published once and never rewritten (it goes up with
   /// `CACHE_CONTROL_IMMUTABLE`), so the only reason to expire it is to give the
   /// memory back.
-  version: moka::sync::Cache<Arc<str>, Bytes>,
+  version: moka::sync::Cache<Arc<str>, Arc<[u8]>>,
   /// `meta.json`, the package's version list. Rewritten by every publish, and
   /// it decides which version a `jsr:` range resolves to — so it is held only
   /// briefly, and a newly published version starts being picked up within
   /// [`PACKAGE_METADATA_TTL`].
-  package: moka::sync::Cache<Arc<str>, Bytes>,
+  package: moka::sync::Cache<Arc<str>, Arc<[u8]>>,
 }
 
 /// Ceiling on the metadata held in memory. Documents average ~12KB, so this is
@@ -2572,10 +2571,12 @@ const VERSION_METADATA_TTL: std::time::Duration =
 
 impl RegistryMetadataCache {
   pub fn new() -> Self {
-    fn build(ttl: std::time::Duration) -> moka::sync::Cache<Arc<str>, Bytes> {
+    fn build(
+      ttl: std::time::Duration,
+    ) -> moka::sync::Cache<Arc<str>, Arc<[u8]>> {
       moka::sync::Cache::builder()
         .max_capacity(REGISTRY_METADATA_CACHE_BYTES)
-        .weigher(|_key: &Arc<str>, value: &Bytes| {
+        .weigher(|_key: &Arc<str>, value: &Arc<[u8]>| {
           value.len().try_into().unwrap_or(u32::MAX)
         })
         .time_to_live(ttl)
@@ -2598,7 +2599,7 @@ impl RegistryMetadataCache {
     kind: MetadataKind,
     path: Arc<str>,
     bucket: &shared::s3::BucketWithQueue,
-  ) -> Result<Option<Bytes>, shared::s3::S3Error> {
+  ) -> Result<Option<Arc<[u8]>>, shared::s3::S3Error> {
     let cache = match kind {
       MetadataKind::Version => &self.version,
       MetadataKind::Package => &self.package,
@@ -2606,7 +2607,10 @@ impl RegistryMetadataCache {
     if let Some(hit) = cache.get(&path) {
       return Ok(Some(hit));
     }
-    let bytes = bucket.download(path.clone()).await?;
+    let bytes = bucket
+      .download(path.clone())
+      .await?
+      .map(|bytes| Arc::<[u8]>::from(&*bytes));
     if let Some(bytes) = &bytes {
       cache.insert(path, bytes.clone());
     }
@@ -2711,7 +2715,7 @@ impl DepTreeLoader {
           };
 
           Ok(Some(deno_graph::source::LoadResponse::Module {
-            content: bytes.to_vec().into(),
+            content: Arc::from(&*bytes),
             mtime: None,
             specifier: specifier.clone(),
             maybe_headers: None,
@@ -2786,7 +2790,10 @@ impl DepTreeLoader {
                 .get_or_download(kind, full_path.clone(), &bucket)
                 .await
             }
-            None => bucket.download(full_path.clone()).await,
+            None => bucket
+              .download(full_path.clone())
+              .await
+              .map(|bytes| bytes.map(|bytes| Arc::<[u8]>::from(&*bytes))),
           }
           .map_err(|e| LoadError::Other(Arc::new(JsErrorBox::from_err(e))))?;
 
@@ -2821,7 +2828,7 @@ impl DepTreeLoader {
                 // fallback-hosted below.
                 && let Ok(body) = response.bytes().await
               {
-                bytes = Some(body);
+                bytes = Some(Arc::from(&*body));
                 from_fallback = true;
               }
             } else {
@@ -2853,10 +2860,14 @@ impl DepTreeLoader {
             let version = captures.name("version").unwrap();
             // The bytes may have come from the fallback registry over HTTP, so
             // a parse failure is a load error, not a programmer error.
-            let meta = serde_json::from_slice::<VersionMetadata>(&bytes)
+            let meta = serde_json::from_slice::<DepVersionMetadata>(&bytes)
               .map_err(|e| {
                 LoadError::Other(Arc::new(JsErrorBox::from_err(e)))
               })?;
+            let module_paths = meta
+              .module_graph_2
+              .or(meta.module_graph_1)
+              .unwrap_or_default();
 
             // Record what this metadata lets us answer without ever fetching
             // the files it describes: their sizes. Restricted to files
@@ -2865,16 +2876,15 @@ impl DepTreeLoader {
             // parsed, and so still needs downloading.
             let mut sizes = metadata_sizes.lock().await;
             for (path, entry) in &meta.manifest {
-              let path = path.to_string();
-              if meta.module_graph_2.contains_key(&path) {
+              if module_paths.contains_key(path) {
                 sizes.insert(
                   metadata_size_key(
                     scope.as_str(),
                     package.as_str(),
                     version.as_str(),
-                    &path,
+                    path,
                   ),
-                  entry.size as u64,
+                  entry.size,
                 );
               }
             }
@@ -2893,7 +2903,7 @@ impl DepTreeLoader {
           }
 
           Ok(Some(deno_graph::source::LoadResponse::Module {
-            content: bytes.to_vec().into(),
+            content: bytes,
             mtime: None,
             specifier: specifier.clone(),
             maybe_headers: None,
@@ -2959,6 +2969,41 @@ impl deno_graph::source::Loader for DepTreeLoader {
     }
 
     self.load_inner(specifier)
+  }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DepVersionMetadata {
+  manifest: HashMap<String, DepManifestEntry>,
+  #[serde(default)]
+  module_graph_2: Option<HashMap<String, serde::de::IgnoredAny>>,
+  #[serde(default)]
+  module_graph_1: Option<HashMap<String, serde::de::IgnoredAny>>,
+  exports: IndexMap<String, String>,
+}
+
+#[derive(Deserialize)]
+struct DepManifestEntry {
+  size: u64,
+}
+
+#[cfg(target_arch = "wasm32")]
+struct DepTreeExecutor;
+
+#[cfg(target_arch = "wasm32")]
+impl deno_graph::Executor for DepTreeExecutor {
+  fn execute(
+    &self,
+    fut: std::pin::Pin<Box<dyn std::future::Future<Output = ()>>>,
+  ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()>>> {
+    use futures::FutureExt;
+    let handle =
+      tokio::spawn(shared::worker_js::AssertSend(fut.in_current_span()));
+    async move {
+      let _ = handle.await;
+    }
+    .boxed_local()
   }
 }
 
@@ -3120,6 +3165,9 @@ async fn analyze_deps_tree(
         resolver: Some(&JsrResolver { member }),
         npm_resolver: None,
         reporter: None,
+        #[cfg(target_arch = "wasm32")]
+        executor: &DepTreeExecutor,
+        #[cfg(not(target_arch = "wasm32"))]
         executor: Default::default(),
         locker: None,
         skip_dynamic_deps: false,
@@ -3138,9 +3186,7 @@ async fn analyze_deps_tree(
   let mut index = 0;
   let mut dependencies = Default::default();
 
-  let exports_by_identifier = Arc::into_inner(loader.exports)
-    .unwrap()
-    .into_inner()
+  let exports_by_identifier = std::mem::take(&mut *loader.exports.lock().await)
     .into_iter()
     .map(|(p, exports)| {
       // flips export keys->filepaths mapping, and removes leading . in filepaths
@@ -3159,8 +3205,9 @@ async fn analyze_deps_tree(
     })
     .collect();
 
-  let fallback_packages_set = loader.fallback_packages.lock().await.clone();
-  let metadata_sizes = loader.metadata_sizes.lock().await.clone();
+  let fallback_packages_set =
+    std::mem::take(&mut *loader.fallback_packages.lock().await);
+  let metadata_sizes = std::mem::take(&mut *loader.metadata_sizes.lock().await);
 
   let mut collector = GraphDependencyCollector {
     graph: &graph,
