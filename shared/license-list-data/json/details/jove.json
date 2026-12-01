@@ -6,11 +6,11 @@
   "licenseId": "jove",
   "crossRef": [
     {
-      "match": "true",
+      "match": "N/A",
       "url": "https://github.com/jonmacs/jove/blob/4_17/LICENSE",
       "isValid": true,
-      "isLive": true,
-      "timestamp": "2026-08-27T17:06:18Z",
+      "isLive": false,
+      "timestamp": "2026-11-25T23:31:17Z",
       "isWayBackLink": false,
       "order": 0
     }

@@ -14,27 +14,27 @@
       "url": "https://license.mvt.re/1.1/",
       "isValid": true,
       "isLive": true,
-      "timestamp": "2026-08-27T16:58:48Z",
+      "timestamp": "2026-11-25T23:40:46Z",
       "isWayBackLink": false,
       "order": 0
-    },
-    {
-      "match": "false",
-      "url": "https://github.com/mvt-project/mvt/blob/main/LICENSE",
-      "isValid": true,
-      "isLive": true,
-      "timestamp": "2026-08-27T16:58:49Z",
-      "isWayBackLink": false,
-      "order": 2
     },
     {
       "match": "false",
       "url": "https://docs.mvt.re/en/latest/license/",
       "isValid": true,
       "isLive": true,
-      "timestamp": "2026-08-27T16:58:49Z",
+      "timestamp": "2026-11-25T23:40:46Z",
       "isWayBackLink": false,
       "order": 1
+    },
+    {
+      "match": "false",
+      "url": "https://github.com/mvt-project/mvt/blob/main/LICENSE",
+      "isValid": true,
+      "isLive": true,
+      "timestamp": "2026-11-25T23:40:46Z",
+      "isWayBackLink": false,
+      "order": 2
     }
   ],
   "seeAlso": [

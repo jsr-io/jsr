@@ -1,0 +1,55 @@
+{
+  "isDeprecatedLicenseId": false,
+  "licenseText": "Copyright (c) \u003cyear\u003e \u003cowner\u003e\nAll rights reserved.\n\nRedistribution and use in source and binary forms, with or without\nmodification, are permitted provided that the following conditions\nare met:\n1. Redistributions of source code must retain the above copyright\n   notice, this list of conditions and the following disclaimer\n   in this position and unchanged.\n2. Redistributions in binary form must reproduce the above copyright\n   notice, this list of conditions and the following disclaimer in the\n   documentation and/or other materials provided with the distribution.\n3. The name of the author may not be used to endorse or promote products\n   derived from this software without specific prior written permission\n\nTHIS SOFTWARE IS PROVIDED BY THE AUTHOR ``AS IS\u0027\u0027 AND ANY EXPRESS OR\nIMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES\nOF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED.\nIN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY DIRECT, INDIRECT,\nINCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT\nNOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,\nDATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY\nTHEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT\n(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF\nTHIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.\n",
+  "standardLicenseTemplate": "\u003c\u003cvar;name\u003d\"copyright\";original\u003d\"Copyright (c) \u003cyear\u003e \u003cowner\u003e All rights reserved.\";match\u003d\".{0,5000}\"\u003e\u003e\nRedistribution and use in source and binary forms, with or without modification, are permitted provided that the following conditions are met:\n\n   \u003c\u003cvar;name\u003d\"bullet\";original\u003d\"1.\";match\u003d\".{0,20}\"\u003e\u003e Redistributions of source code must retain the above copyright notice, this list of conditions and the following disclaimer in this position and unchanged.\n   \u003c\u003cvar;name\u003d\"bullet\";original\u003d\"2.\";match\u003d\".{0,20}\"\u003e\u003e Redistributions in binary form must reproduce the above copyright notice, this list of conditions and the following disclaimer in the documentation and/or other materials provided with the distribution.\n   \u003c\u003cvar;name\u003d\"bullet\";original\u003d\"3.\";match\u003d\".{0,20}\"\u003e\u003e The name of the author may not be used to endorse or promote products derived from this software without specific prior written permission\nTHIS SOFTWARE IS PROVIDED BY THE AUTHOR ``AS IS\u0027\u0027 AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.\n\n",
+  "name": "BSD 3-Clause - position unchanged variant",
+  "licenseComments": "This is the same as BSD-3-Clause, but adds a requirement that the notice remain in the same position unchanged.",
+  "comment": "This is the same as BSD-3-Clause, but adds a requirement that the notice remain in the same position unchanged.",
+  "licenseId": "BSD-3-Clause-pos-unchanged",
+  "crossRef": [
+    {
+      "match": "N/A",
+      "url": "https://cgit.freebsd.org/ports/tree/sys/powerpc/powerpc/elf_common.c",
+      "isValid": true,
+      "isLive": false,
+      "timestamp": "2026-11-25T23:32:22Z",
+      "isWayBackLink": false,
+      "order": 1
+    },
+    {
+      "match": "false",
+      "url": "https://github.com/picolibc/picolibc/blob/eb0eef347c8f282bbaf777826dd788e207274846/libm/ld/common/s_fabsl.c",
+      "isValid": true,
+      "isLive": true,
+      "timestamp": "2026-11-25T23:32:22Z",
+      "isWayBackLink": false,
+      "order": 0
+    },
+    {
+      "match": "false",
+      "url": "https://gitweb.dragonflybsd.org/?p\u003ddragonfly.git;a\u003dblob;f\u003dsys/sys/consio.h",
+      "isValid": true,
+      "isLive": true,
+      "timestamp": "2026-11-25T23:32:24Z",
+      "isWayBackLink": false,
+      "order": 3
+    },
+    {
+      "match": "N/A",
+      "url": "https://cgit.freebsd.org/ports/tree/usr.sbin/vidcontrol/decode.c",
+      "isValid": true,
+      "isLive": false,
+      "timestamp": "2026-11-25T23:32:24Z",
+      "isWayBackLink": false,
+      "order": 2
+    }
+  ],
+  "seeAlso": [
+    "https://github.com/picolibc/picolibc/blob/eb0eef347c8f282bbaf777826dd788e207274846/libm/ld/common/s_fabsl.c",
+    "https://cgit.freebsd.org/ports/tree/sys/powerpc/powerpc/elf_common.c",
+    "https://cgit.freebsd.org/ports/tree/usr.sbin/vidcontrol/decode.c",
+    "https://gitweb.dragonflybsd.org/?p\u003ddragonfly.git;a\u003dblob;f\u003dsys/sys/consio.h"
+  ],
+  "isOsiApproved": false,
+  "licenseTextHtml": "\n            \u003cvar class\u003d\"replaceable-license-text\"\u003e\u003cspan title\u003d\"can be replaced with the pattern .{0,5000}\"\u003e \n                Copyright (c) \u0026lt;year\u0026gt; \u0026lt;owner\u0026gt;\u003cbr /\u003e\n\n                All rights reserved.\n            \u003c/span\u003e\u003c/var\u003e\n            \u003cp\u003eRedistribution and use in source and binary forms, with or without modification,\n                are permitted provided that the following conditions are met:\u003c/p\u003e\n\n\u003cul style\u003d\"list-style:none\"\u003e\n                \n\u003cli\u003e\n                    \u003cvar class\u003d\"replaceable-license-text\"\u003e\u003cspan title\u003d\"can be replaced with the pattern .{0,20}\"\u003e 1.\u003c/span\u003e\u003c/var\u003e\n                    Redistributions of source code must retain the above copyright\n                    notice, this list of conditions and the following disclaimer\n                    in this position and unchanged.\n                \u003c/li\u003e\n                \n\u003cli\u003e\n                    \u003cvar class\u003d\"replaceable-license-text\"\u003e\u003cspan title\u003d\"can be replaced with the pattern .{0,20}\"\u003e 2.\u003c/span\u003e\u003c/var\u003e\n                    Redistributions in binary form must reproduce the above copyright\n                    notice, this list of conditions and the following disclaimer in the\n                    documentation and/or other materials provided with the distribution.\n                \u003c/li\u003e\n                \n\u003cli\u003e\n                    \u003cvar class\u003d\"replaceable-license-text\"\u003e\u003cspan title\u003d\"can be replaced with the pattern .{0,20}\"\u003e 3.\u003c/span\u003e\u003c/var\u003e\n                    The name of the author may not be used to endorse or promote products\n                    derived from this software without specific prior written permission\n                \u003c/li\u003e\n            \n\u003c/ul\u003e\n            \u003cp\u003eTHIS SOFTWARE IS PROVIDED BY THE AUTHOR ``AS IS\u0026apos;\u0026apos; AND ANY EXPRESS OR\n               IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES\n               OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED.\n               IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY DIRECT, INDIRECT,\n               INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT\n               NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,\n               DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY\n               THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT\n               (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF\n               THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.\u003c/p\u003e\n\n        "
+}

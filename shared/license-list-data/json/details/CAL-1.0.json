@@ -9,21 +9,21 @@
   "crossRef": [
     {
       "match": "N/A",
-      "url": "https://opensource.org/license/CAL-1.0",
-      "isValid": true,
-      "isLive": true,
-      "timestamp": "2026-08-27T16:56:10Z",
-      "isWayBackLink": false,
-      "order": 1
-    },
-    {
-      "match": "N/A",
       "url": "http://cryptographicautonomylicense.com/license-text.html",
       "isValid": true,
       "isLive": false,
-      "timestamp": "2026-08-27T16:56:40Z",
+      "timestamp": "2026-11-25T23:39:11Z",
       "isWayBackLink": false,
       "order": 0
+    },
+    {
+      "match": "N/A",
+      "url": "https://opensource.org/license/CAL-1.0",
+      "isValid": true,
+      "isLive": true,
+      "timestamp": "2026-11-25T23:39:11Z",
+      "isWayBackLink": false,
+      "order": 1
     }
   ],
   "seeAlso": [
