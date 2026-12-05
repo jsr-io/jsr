@@ -1056,6 +1056,11 @@ fn generate_symbol_page(
       }
     }
     std::sync::Arc::make_mut(&mut merged.inner).declarations = declarations;
+    if merged.namespace_children.is_none() {
+      merged.namespace_children = doc_nodes
+        .iter()
+        .find_map(|node| node.namespace_children.clone());
+    }
     merged
   };
 
@@ -1387,6 +1392,14 @@ mod tests {
     let doc_nodes =
       shared::docs::generate_docs(vec![main.clone()], &graph, &analyzer)
         .unwrap();
+    render_symbol_docs(doc_nodes, main, symbol)
+  }
+
+  fn render_symbol_docs(
+    doc_nodes: ParseOutput,
+    main: ModuleSpecifier,
+    symbol: &str,
+  ) -> Option<GeneratedDocsOutput> {
     let mut rewrite_map = IndexMap::new();
     rewrite_map.insert(main.clone(), ".".to_string());
     let ctx = get_generate_ctx(
@@ -1449,6 +1462,65 @@ mod tests {
     };
     let main = serde_json::to_string(&symbol).unwrap();
     assert!(main.contains("parse options interface"), "{main}");
+  }
+
+  #[test]
+  fn namespace_import_exported_alongside_same_named_type() {
+    let location = |line: usize| {
+      serde_json::json!({
+        "filename": "file:///mod.ts",
+        "line": line,
+        "col": 0,
+        "byteIndex": 0,
+      })
+    };
+    let doc_nodes: ParseOutput = serde_json::from_value(serde_json::json!({
+      "file:///mod.ts": {
+        "symbols": [
+          {
+            "name": "Point",
+            "declarations": [{
+              "location": location(1),
+              "declarationKind": "export",
+              "kind": "typeAlias",
+              "def": {
+                "tsType": { "repr": "number", "kind": "keyword", "value": "number" },
+              },
+            }],
+          },
+          {
+            "name": "Point",
+            "declarations": [{
+              "location": location(0),
+              "declarationKind": "export",
+              "kind": "namespace",
+              "def": {
+                "elements": [{
+                  "name": "origin",
+                  "declarations": [{
+                    "location": location(2),
+                    "declarationKind": "export",
+                    "kind": "variable",
+                    "def": { "kind": "const" },
+                  }],
+                }],
+              },
+            }],
+          },
+        ],
+      },
+    }))
+    .unwrap();
+    let main = ModuleSpecifier::parse("file:///mod.ts").unwrap();
+    let Some(GeneratedDocsOutput::Docs(GeneratedDocs {
+      main: GeneratedDocsContent::Symbol(symbol),
+      ..
+    })) = render_symbol_docs(doc_nodes, main, "Point")
+    else {
+      panic!("expected a symbol page");
+    };
+    let main = serde_json::to_string(&symbol).unwrap();
+    assert!(main.contains("origin"), "{main}");
   }
 
   #[test]
