@@ -325,6 +325,11 @@ shared::errors!(
     status: BAD_REQUEST,
     "You cannot disconnect the last connected service.",
   },
+  InvalidProvenanceBundle {
+    status: BAD_REQUEST,
+    fields: { msg: String },
+    ({ msg }) => "The provenance bundle could not be verified: {msg}.",
+  },
 );
 
 impl From<SharedError> for ApiError {
@@ -356,6 +361,17 @@ impl From<anyhow::Error> for ApiError {
   fn from(error: anyhow::Error) -> ApiError {
     eprintln!("internal server error: {:?}", error);
     ApiError::InternalServerError
+  }
+}
+
+impl From<crate::provenance::ProvenanceError> for ApiError {
+  fn from(error: crate::provenance::ProvenanceError) -> ApiError {
+    match error {
+      crate::provenance::ProvenanceError::InvalidBundle(msg) => {
+        ApiError::InvalidProvenanceBundle { msg }
+      }
+      crate::provenance::ProvenanceError::Internal(error) => error.into(),
+    }
   }
 }
 

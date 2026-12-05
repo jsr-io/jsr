@@ -4224,7 +4224,7 @@ ggHohNAjhbzDaY2iBW/m3NC5dehGUP4T2GBo/cwGhg==
       .await
       .unwrap();
     resp
-      .expect_err_code(StatusCode::INTERNAL_SERVER_ERROR, "internalServerError")
+      .expect_err_code(StatusCode::BAD_REQUEST, "invalidProvenanceBundle")
       .await;
 
     let mut resp = t
@@ -4248,13 +4248,13 @@ ggHohNAjhbzDaY2iBW/m3NC5dehGUP4T2GBo/cwGhg==
     );
     let mut resp = t
       .http()
-      .post("/api/scopes/scope/packages/foo/versions/1.0.1/provenance")
+      .post("/api/scopes/scope/packages/foo/versions/1.0.0/provenance")
       .body_json(serde_json::json!({ "bundle": bundle }))
       .call()
       .await
       .unwrap();
     resp
-      .expect_err_code(StatusCode::INTERNAL_SERVER_ERROR, "internalServerError")
+      .expect_err_code(StatusCode::BAD_REQUEST, "invalidProvenanceBundle")
       .await;
 
     // Invalid certificate.
@@ -4264,6 +4264,17 @@ ggHohNAjhbzDaY2iBW/m3NC5dehGUP4T2GBo/cwGhg==
       .x509_certificate_chain
       .certificates[0]
       .raw_bytes = "invalid".to_string();
+    let mut resp = t
+      .http()
+      .post("/api/scopes/scope/packages/foo/versions/1.0.0/provenance")
+      .body_json(serde_json::json!({ "bundle": bundle }))
+      .call()
+      .await
+      .unwrap();
+    resp
+      .expect_err_code(StatusCode::BAD_REQUEST, "invalidProvenanceBundle")
+      .await;
+
     let mut resp = t
       .http()
       .post("/api/scopes/scope/packages/foo/versions/1.0.1/provenance")
