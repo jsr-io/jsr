@@ -5804,6 +5804,7 @@ ggHohNAjhbzDaY2iBW/m3NC5dehGUP4T2GBo/cwGhg==
       vec![
         "Module not found \"http://jsr-tests.test/node_modules/undici/index.d.ts\".",
         "JSR package version not found: other/pkg@1.0.0",
+        "Importing JSR packages via HTTPS specifiers for type checking is not supported for performance reasons. If you would like types, import via a `jsr:` specifier instead or else use a non-statically analyzable dynamic import.\n  Importing: http://jsr-tests.test/other/pkg/1.0.0/mod.ts",
         "Module not found \"https://deno.land/std@0.200.0/path/mod.ts\".",
         "Unsupported module \"http://jsr-tests.test/@scope/foo/meta.json\"",
       ],
@@ -5813,7 +5814,7 @@ ggHohNAjhbzDaY2iBW/m3NC5dehGUP4T2GBo/cwGhg==
       .iter()
       .find(|dep| matches!(dep.dependency, super::DependencyKind::Jsr { .. }))
       .unwrap();
-    assert_eq!(foo.children.len(), 4, "{deps:?}");
+    assert_eq!(foo.children.len(), 5, "{deps:?}");
   }
 
   #[tokio::test]
