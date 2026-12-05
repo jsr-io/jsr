@@ -6,11 +6,11 @@
   "licenseId": "Soundex",
   "crossRef": [
     {
-      "match": "N/A",
+      "match": "false",
       "url": "https://metacpan.org/release/RJBS/Text-Soundex-3.05/source/Soundex.pm#L3-11",
       "isValid": true,
-      "isLive": false,
-      "timestamp": "2026-08-27T17:07:50Z",
+      "isLive": true,
+      "timestamp": "2026-11-25T23:42:18Z",
       "isWayBackLink": false,
       "order": 0
     }
