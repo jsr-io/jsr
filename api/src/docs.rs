@@ -11,7 +11,6 @@ use shared::ids::{PackageName, ScopeName, Version};
 use shared::models::{GithubRepository, ReadmeSource, RuntimeCompat};
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::io::Read;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -376,14 +375,15 @@ static WEB_TYPES: OnceLock<
 fn deserialize_doc_nodes_v2(
   bytes: &[u8],
 ) -> Result<ParseOutput, DocNodeCacheError> {
-  let mut decoder = GzDecoder::new(bytes);
-  let mut decompressed = Vec::new();
-  decoder
-    .read_to_end(&mut decompressed)
-    .map_err(DocNodeCacheError::Decompress)?;
-  let stored: shared::docs::StoredDocNodes =
-    rmp_serde::from_slice(&decompressed)
-      .map_err(|e| DocNodeCacheError::Deserialize(e.to_string()))?;
+  let decoder = std::io::BufReader::new(GzDecoder::new(bytes));
+  let stored: shared::docs::StoredDocNodes = rmp_serde::from_read(decoder)
+    .map_err(|e| match e {
+      rmp_serde::decode::Error::InvalidMarkerRead(e)
+      | rmp_serde::decode::Error::InvalidDataRead(e) => {
+        DocNodeCacheError::Decompress(e)
+      }
+      e => DocNodeCacheError::Deserialize(e.to_string()),
+    })?;
   if stored.version != shared::docs::DOC_NODES_VERSION {
     return Err(DocNodeCacheError::UnsupportedVersion(stored.version));
   }
