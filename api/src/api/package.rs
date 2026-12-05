@@ -44,6 +44,7 @@ use std::collections::HashSet;
 use std::io;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use tracing::Instrument;
@@ -768,7 +769,7 @@ async fn update_description(
 }
 
 #[allow(clippy::too_many_arguments)]
-#[instrument(skip(db, scope, package, github_oauth2_client, req), err, fields(repo.owner = req.owner, repo.name = req.name))]
+#[instrument(skip(db, scope, package, github_oauth2_client, req), fields(repo.owner = req.owner, repo.name = req.name))]
 async fn update_github_repository(
   actor_id: &Uuid,
   is_sudo: bool,
@@ -1147,9 +1148,10 @@ pub async fn version_publish_handler(
     if let Some(tarball_hash) = access_restriction.tarball_hash
       && tarball_hash != hash
     {
-      error!(
+      tracing::warn!(
         "Tarball hash mismatch: expected {}, got {}",
-        tarball_hash, hash
+        tarball_hash,
+        hash
       );
       return Err(ApiError::MissingPermission);
     }
@@ -2681,6 +2683,7 @@ struct DepTreeLoader {
   root_module_info: Arc<HashMap<String, ModuleInfo>>,
   metadata_sizes: MetadataSizes,
   metadata_cache: RegistryMetadataCache,
+  transient_failure: Arc<AtomicBool>,
 }
 
 impl DepTreeLoader {
@@ -2701,6 +2704,7 @@ impl DepTreeLoader {
         let package = self.package.clone();
         let version = self.version.clone();
         let bucket = self.bucket.clone();
+        let transient_failure = self.transient_failure.clone();
 
         async move {
           let Some(bytes) = bucket
@@ -2709,7 +2713,10 @@ impl DepTreeLoader {
                 .into(),
             )
             .await
-            .map_err(|e| LoadError::Other(Arc::new(JsErrorBox::from_err(e))))?
+            .map_err(|e| {
+              transient_failure.store(true, Ordering::Relaxed);
+              LoadError::Other(Arc::new(JsErrorBox::from_err(e)))
+            })?
           else {
             return Ok(None);
           };
@@ -2731,6 +2738,7 @@ impl DepTreeLoader {
         let fallback_packages = self.fallback_packages.clone();
         let metadata_sizes = self.metadata_sizes.clone();
         let metadata_cache = self.metadata_cache.clone();
+        let transient_failure = self.transient_failure.clone();
 
         async move {
           let jsr_matches = JSR_DEP_PATH_RE.captures(specifier.path()).unwrap();
@@ -2795,7 +2803,10 @@ impl DepTreeLoader {
               .await
               .map(|bytes| bytes.map(|bytes| Arc::<[u8]>::from(&*bytes))),
           }
-          .map_err(|e| LoadError::Other(Arc::new(JsErrorBox::from_err(e))))?;
+          .map_err(|e| {
+            transient_failure.store(true, Ordering::Relaxed);
+            LoadError::Other(Arc::new(JsErrorBox::from_err(e)))
+          })?;
 
           let mut from_fallback = false;
 
@@ -2819,17 +2830,28 @@ impl DepTreeLoader {
                 .get(&fallback_specifier)
                 .timeout(DEP_TREE_FALLBACK_REQUEST_TIMEOUT)
                 .fetch()
-                .await
-                .ok();
-              if let Some(response) = response
-                && response.status().is_success()
-                // Only a fully-read body counts as served by the fallback: a
-                // mid-body failure must not taint the package as
-                // fallback-hosted below.
-                && let Ok(body) = response.bytes().await
-              {
-                bytes = Some(Arc::from(&*body));
-                from_fallback = true;
+                .await;
+              match response {
+                Ok(response) if response.status().is_success() => {
+                  // Only a fully-read body counts as served by the fallback: a
+                  // mid-body failure must not taint the package as
+                  // fallback-hosted below.
+                  match response.bytes().await {
+                    Ok(body) => {
+                      bytes = Some(Arc::from(&*body));
+                      from_fallback = true;
+                    }
+                    Err(_) => transient_failure.store(true, Ordering::Relaxed),
+                  }
+                }
+                Ok(response)
+                  if response.status().is_server_error()
+                    || response.status() == StatusCode::TOO_MANY_REQUESTS =>
+                {
+                  transient_failure.store(true, Ordering::Relaxed)
+                }
+                Ok(_) => {}
+                Err(_) => transient_failure.store(true, Ordering::Relaxed),
               }
             } else {
               tracing::warn!(
@@ -3148,6 +3170,7 @@ async fn analyze_deps_tree(
     root_module_info,
     metadata_sizes: Default::default(),
     metadata_cache,
+    transient_failure: Default::default(),
   };
   graph
     .build(
@@ -3181,7 +3204,9 @@ async fn analyze_deps_tree(
       },
     )
     .await;
-  graph.valid()?;
+  if loader.transient_failure.load(Ordering::Relaxed) {
+    graph.valid()?;
+  }
 
   let mut index = 0;
   let mut dependencies = Default::default();
@@ -3251,8 +3276,34 @@ impl GraphDependencyCollector<'_> {
   /// every walk adds to.
   pub fn collect_root(&mut self, root: &ModuleSpecifier) {
     self.visited = Default::default();
-    let root_module = self.graph.try_get(root).unwrap().unwrap();
-    self.build_module_info(root_module).unwrap();
+    match self.graph.try_get(root) {
+      Ok(Some(module)) => {
+        self.build_module_info(module);
+      }
+      Err(err) => {
+        self.build_error_info(err.to_string());
+      }
+      Ok(None) => {}
+    }
+  }
+
+  fn build_error_info(&mut self, error: String) -> usize {
+    let dependency = DependencyKind::Error { error };
+    if let Some(info) = self.dependencies.get(&dependency) {
+      return info.id;
+    }
+    let id = *self.id_index;
+    *self.id_index += 1;
+    self.dependencies.insert(
+      dependency,
+      DependencyInfo {
+        id,
+        children: Default::default(),
+        size: None,
+        media_type: None,
+      },
+    );
+    id
   }
 
   fn build_module_info(&mut self, module: &Module) -> Option<usize> {
@@ -3409,29 +3460,12 @@ impl GraphDependencyCollector<'_> {
         let resolved_specifier = self.graph.resolve(specifier);
         match self.graph.try_get(resolved_specifier) {
           Ok(Some(module)) => self.build_module_info(module),
-          Err(err) => {
-            let id = *self.id_index;
-
-            self.dependencies.insert(
-              DependencyKind::Error {
-                error: err.to_string(),
-              },
-              DependencyInfo {
-                id,
-                children: Default::default(),
-                size: None,
-                media_type: None,
-              },
-            );
-
-            *self.id_index += 1;
-
-            Some(id)
-          }
+          Err(err) => Some(self.build_error_info(err.to_string())),
           Ok(None) => None,
         }
       }
-      _ => None,
+      Resolution::Err(err) => Some(self.build_error_info(err.to_string())),
+      Resolution::None => None,
     }
   }
 }
@@ -5595,6 +5629,70 @@ ggHohNAjhbzDaY2iBW/m3NC5dehGUP4T2GBo/cwGhg==
         .any(|s| s.starts_with("file:") || s.contains("/@scope/foo/")),
       "modules were parsed instead of read from published metadata: {parsed:?}"
     );
+  }
+
+  #[tokio::test]
+  async fn test_package_dependencies_graph_unknown_export() {
+    let mut t = TestSetup::new().await;
+
+    let task = process_tarball_setup(&t, create_mock_tarball("ok")).await;
+    assert_eq!(task.status, PublishingTaskStatus::Success, "{:?}", task);
+    let task = process_tarball_setup2(
+      &t,
+      create_mock_tarball("depends_on_ok"),
+      &PackageName::try_from("bar").unwrap(),
+      &Version::try_from("1.2.3").unwrap(),
+      false,
+    )
+    .await;
+    assert_eq!(task.status, PublishingTaskStatus::Success, "{:?}", task);
+
+    let bucket = t.buckets.modules_bucket.clone();
+    let mut meta: serde_json::Value = serde_json::from_slice(
+      &bucket
+        .download("@scope/foo/1.2.3_meta.json".into())
+        .await
+        .unwrap()
+        .unwrap(),
+    )
+    .unwrap();
+    meta["exports"] = json!({ "./other": "./mod.ts" });
+    bucket
+      .upload(
+        "@scope/foo/1.2.3_meta.json".into(),
+        UploadTaskBody::Bytes(serde_json::to_vec(&meta).unwrap().into()),
+        S3UploadOptions {
+          content_type: Some("application/json".into()),
+          cache_control: None,
+          gzip_encoded: false,
+        },
+      )
+      .await
+      .unwrap();
+
+    let mut resp = t
+      .http()
+      .get("/api/scopes/scope/packages/bar/versions/1.2.3/dependencies/graph")
+      .call()
+      .await
+      .unwrap();
+    let deps: Vec<ApiDependencyGraphItem> = resp.expect_ok().await;
+    assert_eq!(deps.len(), 2, "{deps:?}");
+    let error = deps
+      .iter()
+      .find(|dep| {
+        matches!(
+          &dep.dependency,
+          super::DependencyKind::Error { error }
+            if error.contains("Unknown export '.' for '@scope/foo@1.2.3'")
+        )
+      })
+      .unwrap_or_else(|| panic!("no unknown export error node: {deps:?}"));
+    let root = deps
+      .iter()
+      .find(|dep| matches!(dep.dependency, super::DependencyKind::Root { .. }))
+      .unwrap();
+    assert_eq!(root.children, IndexSet::from([error.id]));
   }
 
   #[tokio::test]

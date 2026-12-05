@@ -12,7 +12,6 @@ use hyper::http::HeaderName;
 use std::future::Future;
 use std::sync::Arc;
 use tracing::Span;
-use tracing::error;
 use tracing::field;
 use tracing::instrument;
 use url::Url;
@@ -132,12 +131,6 @@ where
         Err(ApiError::MissingAuthentication)
       }
     }
-    .map(|res| {
-      if let Err(err) = &res {
-        error!({ code = err.code() }, "{}", err.message());
-      }
-      res
-    })
     .boxed()
   }
 }
@@ -458,7 +451,7 @@ where
   }
 }
 
-#[instrument(name = "auth", skip(req), err, fields(token.kind, user.id, repo.id))]
+#[instrument(name = "auth", skip(req), fields(token.kind, user.id, repo.id))]
 pub async fn auth_middleware(
   mut req: Request<Body>,
 ) -> ApiResult<Request<Body>> {
