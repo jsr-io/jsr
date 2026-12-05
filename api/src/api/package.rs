@@ -2741,7 +2741,14 @@ impl DepTreeLoader {
         let transient_failure = self.transient_failure.clone();
 
         async move {
-          let jsr_matches = JSR_DEP_PATH_RE.captures(specifier.path()).unwrap();
+          let Some(jsr_matches) = specifier
+            .as_str()
+            .strip_prefix(registry_url.as_str())
+            .filter(|rest| rest.starts_with('@'))
+            .and_then(|_| JSR_DEP_PATH_RE.captures(specifier.path()))
+          else {
+            return Ok(None);
+          };
 
           let scope = jsr_matches.name("scope").unwrap();
           let package = jsr_matches.name("package").unwrap();
@@ -3314,11 +3321,19 @@ impl GraphDependencyCollector<'_> {
     // is a stub, so there is nothing to measure.
     let (dependency, published_size) = match module {
       Module::Js(_) | Module::Json(_) => {
-        if let Some(jsr_matches) = JSR_DEP_PATH_RE.captures(specifier.as_str())
+        if specifier.scheme() == "file" {
+          (
+            DependencyKind::Root {
+              path: specifier.path().to_string(),
+            },
+            self.root_sizes.get(specifier.path()).copied(),
+          )
+        } else if let Some(jsr_matches) =
+          JSR_DEP_PATH_RE.captures(specifier.as_str())
+          && let Some(version) = jsr_matches.name("version")
         {
           let scope = jsr_matches.name("scope").unwrap();
           let package = jsr_matches.name("package").unwrap();
-          let version = jsr_matches.name("version").unwrap();
           let path = jsr_matches.name("path").unwrap();
 
           let identifier = format!(
@@ -3365,12 +3380,10 @@ impl GraphDependencyCollector<'_> {
               .copied(),
           )
         } else {
-          (
-            DependencyKind::Root {
-              path: specifier.path().to_string(),
-            },
-            self.root_sizes.get(specifier.path()).copied(),
-          )
+          return Some(
+            self
+              .build_error_info(format!("Unsupported module \"{specifier}\"")),
+          );
         }
       }
       Module::Wasm(_)
@@ -5693,6 +5706,103 @@ ggHohNAjhbzDaY2iBW/m3NC5dehGUP4T2GBo/cwGhg==
       .find(|dep| matches!(dep.dependency, super::DependencyKind::Root { .. }))
       .unwrap();
     assert_eq!(root.children, IndexSet::from([error.id]));
+  }
+
+  #[tokio::test]
+  async fn test_package_dependencies_graph_non_package_urls() {
+    let mut t = TestSetup::new().await;
+
+    let task = process_tarball_setup(&t, create_mock_tarball("ok")).await;
+    assert_eq!(task.status, PublishingTaskStatus::Success, "{:?}", task);
+    let task = process_tarball_setup2(
+      &t,
+      create_mock_tarball("depends_on_ok"),
+      &PackageName::try_from("bar").unwrap(),
+      &Version::try_from("1.2.3").unwrap(),
+      false,
+    )
+    .await;
+    assert_eq!(task.status, PublishingTaskStatus::Success, "{:?}", task);
+
+    let bucket = t.buckets.modules_bucket.clone();
+    let mut meta: serde_json::Value = serde_json::from_slice(
+      &bucket
+        .download("@scope/foo/1.2.3_meta.json".into())
+        .await
+        .unwrap()
+        .unwrap(),
+    )
+    .unwrap();
+    let range = json!([[0, 0], [0, 1]]);
+    meta["moduleGraph2"]["/mod.ts"]["dependencies"] = json!([
+      {
+        "type": "static",
+        "kind": "importType",
+        "specifier": "../../../node_modules/undici/index.d.ts",
+        "specifierRange": range,
+      },
+      {
+        "type": "static",
+        "kind": "import",
+        "specifier": "../../../other/pkg/1.0.0/mod.ts",
+        "specifierRange": range,
+      },
+      {
+        "type": "static",
+        "kind": "import",
+        "specifier": "https://deno.land/std@0.200.0/path/mod.ts",
+        "specifierRange": range,
+      },
+      {
+        "type": "static",
+        "kind": "import",
+        "specifier": "../meta.json",
+        "specifierRange": range,
+        "importAttributes": { "known": { "type": "json" } },
+      },
+    ]);
+    bucket
+      .upload(
+        "@scope/foo/1.2.3_meta.json".into(),
+        UploadTaskBody::Bytes(serde_json::to_vec(&meta).unwrap().into()),
+        S3UploadOptions {
+          content_type: Some("application/json".into()),
+          cache_control: None,
+          gzip_encoded: false,
+        },
+      )
+      .await
+      .unwrap();
+
+    let mut resp = t
+      .http()
+      .get("/api/scopes/scope/packages/bar/versions/1.2.3/dependencies/graph")
+      .call()
+      .await
+      .unwrap();
+    let deps: Vec<ApiDependencyGraphItem> = resp.expect_ok().await;
+    let errors = deps
+      .iter()
+      .filter_map(|dep| match &dep.dependency {
+        super::DependencyKind::Error { error } => Some(error.as_str()),
+        _ => None,
+      })
+      .collect::<Vec<_>>();
+    assert_eq!(
+      errors,
+      vec![
+        "Module not found \"http://jsr-tests.test/node_modules/undici/index.d.ts\".",
+        "JSR package version not found: other/pkg@1.0.0",
+        "Module not found \"https://deno.land/std@0.200.0/path/mod.ts\".",
+        "Unsupported module \"http://jsr-tests.test/@scope/foo/meta.json\"",
+      ],
+      "{deps:?}"
+    );
+    let foo = deps
+      .iter()
+      .find(|dep| matches!(dep.dependency, super::DependencyKind::Jsr { .. }))
+      .unwrap();
+    assert_eq!(foo.children.len(), 4, "{deps:?}");
   }
 
   #[tokio::test]
