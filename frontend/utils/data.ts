@@ -1,6 +1,7 @@
 // Copyright 2024 the JSR authors. All rights reserved. MIT license.
 import { Docs, Source, State } from "../util.ts";
 import { APIResponse, assertOk, path } from "./api.ts";
+import { highlightCodeBlocks, highlightDocs } from "./source_highlight.ts";
 import {
   FullScope,
   List,
@@ -201,8 +202,8 @@ export async function packageDataWithDocs(
         comrakCss: pkgDocsResp.data.comrakCss,
         script: pkgDocsResp.data.script,
         breadcrumbs: pkgDocsResp.data.breadcrumbs,
-        toc: pkgDocsResp.data.toc,
-        main: pkgDocsResp.data.main,
+        toc: highlightDocs(pkgDocsResp.data.toc),
+        main: highlightDocs(pkgDocsResp.data.main),
       },
     };
   }
@@ -335,8 +336,8 @@ export async function packageDataWithDiff(
         comrakCss: pkgDiffResp.data.comrakCss,
         script: pkgDiffResp.data.script,
         breadcrumbs: pkgDiffResp.data.breadcrumbs,
-        toc: pkgDiffResp.data.toc,
-        main: pkgDiffResp.data.main,
+        toc: highlightDocs(pkgDiffResp.data.toc),
+        main: highlightDocs(pkgDiffResp.data.main),
       },
     };
   }
@@ -378,6 +379,11 @@ export async function packageDataWithSource(
       if (pkgSourceResp.code === "packagePathNotFound") return null;
       assertOk(pkgSourceResp);
     }
+  }
+
+  const source = pkgSourceResp?.data.source;
+  if (source?.kind === "file" && source.rendered) {
+    source.rendered = highlightCodeBlocks(source.rendered);
   }
 
   return {

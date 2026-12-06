@@ -1391,6 +1391,19 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
     .await
   }
 
+  #[instrument(name = "Database::is_similar_scope_taken", skip(self), err)]
+  pub async fn is_similar_scope_taken(
+    &self,
+    scope: &ScopeName,
+  ) -> Result<bool> {
+    query_scalar::<bool>(
+      "SELECT EXISTS (SELECT 1 FROM scopes WHERE replace(scope, '-', '') = replace($1, '-', ''))",
+      &[&scope],
+    )
+    .fetch_one(&self.pool)
+    .await
+  }
+
   #[instrument(name = "Database::get_scope_usage", skip(self), err)]
   pub async fn get_scope_usage(&self, scope: &ScopeName) -> Result<ScopeUsage> {
     query(r#"SELECT

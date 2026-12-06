@@ -20,7 +20,6 @@ mod router_tests;
 mod sitemap;
 mod source_links;
 mod token;
-mod tree_sitter;
 mod util;
 
 use crate::api::InboundTrustedAuthservId;

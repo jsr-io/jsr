@@ -7,21 +7,21 @@
   "crossRef": [
     {
       "match": "true",
-      "url": "https://github.com/ap/Text-Tabs/blob/master/lib.modern/Text/Tabs.pm#L148",
-      "isValid": true,
-      "isLive": true,
-      "timestamp": "2026-08-27T16:57:41Z",
-      "isWayBackLink": false,
-      "order": 1
-    },
-    {
-      "match": "true",
       "url": "https://fedoraproject.org/wiki/Licensing/TTWL",
       "isValid": true,
       "isLive": true,
-      "timestamp": "2026-08-27T16:57:42Z",
+      "timestamp": "2026-11-25T23:40:15Z",
       "isWayBackLink": false,
       "order": 0
+    },
+    {
+      "match": "true",
+      "url": "https://github.com/ap/Text-Tabs/blob/master/lib.modern/Text/Tabs.pm#L148",
+      "isValid": true,
+      "isLive": true,
+      "timestamp": "2026-11-25T23:40:16Z",
+      "isWayBackLink": false,
+      "order": 1
     }
   ],
   "seeAlso": [
