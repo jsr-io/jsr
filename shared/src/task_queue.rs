@@ -1,7 +1,10 @@
 // Copyright 2024 the JSR authors. All rights reserved. MIT license.
 use std::collections::HashMap;
 use std::collections::VecDeque;
+use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::Mutex;
 use std::task::Poll;
 use std::time::Duration;
 use std::time::Instant;
@@ -276,6 +279,16 @@ pub trait RestartableTask: Sized + Unpin {
   fn run(self) -> Self::Fut;
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum TaskQueueError {
+  #[error("background task queue closed")]
+  Closed,
+  #[error("background task was dropped before completing")]
+  Dropped,
+  #[error("background task panicked")]
+  Panicked,
+}
+
 type TaskResultSender<T> = oneshot::Sender<
   Result<<T as RestartableTask>::Ok, <T as RestartableTask>::Err>,
 >;
@@ -287,9 +300,11 @@ type TaskResultSender<T> = oneshot::Sender<
 /// Uses a bounded channel to provide backpressure and prevent unbounded memory
 /// growth when tasks are submitted faster than they can be processed.
 pub struct DynamicBackgroundTaskQueue<T: RestartableTask> {
-  sender:
-    tokio::sync::mpsc::Sender<(InstrumentedQueueTask<T>, TaskResultSender<T>)>,
+  sender: Arc<Mutex<QueueSender<T>>>,
 }
+
+type QueueSender<T> =
+  tokio::sync::mpsc::Sender<(InstrumentedQueueTask<T>, TaskResultSender<T>)>;
 
 /// Maximum number of pending tasks that can be buffered in the channel before
 /// backpressure is applied.
@@ -298,7 +313,7 @@ const BACKGROUND_QUEUE_BOUND: usize = 128;
 impl<T: RestartableTask> Clone for DynamicBackgroundTaskQueue<T> {
   fn clone(&self) -> Self {
     Self {
-      sender: self.sender.clone(),
+      sender: Arc::clone(&self.sender),
     }
   }
 }
@@ -307,48 +322,90 @@ impl<T: RestartableTask> Default for DynamicBackgroundTaskQueue<T>
 where
   T: Send + 'static,
   T::Ok: Send + 'static,
-  T::Err: Send + 'static,
+  T::Err: From<TaskQueueError> + Send + 'static,
   T::Fut: Send + 'static,
 {
   fn default() -> Self {
-    let (sender, receiver) = tokio::sync::mpsc::channel(BACKGROUND_QUEUE_BOUND);
-    tokio::spawn(DynamicBackgroundTaskQueueDriveFuture {
-      queue: DynamicTaskQueue::new(Vec::new()),
-      new_tasks: Some(receiver),
-      senders: HashMap::new(),
-    });
-    Self { sender }
+    Self {
+      sender: Arc::new(Mutex::new(spawn_driver())),
+    }
   }
+}
+
+fn spawn_driver<T>() -> QueueSender<T>
+where
+  T: RestartableTask + Send + 'static,
+  T::Ok: Send + 'static,
+  T::Err: From<TaskQueueError> + Send + 'static,
+  T::Fut: Send + 'static,
+{
+  let (sender, receiver) = tokio::sync::mpsc::channel(BACKGROUND_QUEUE_BOUND);
+  tokio::spawn(DynamicBackgroundTaskQueueDriveFuture {
+    queue: DynamicTaskQueue::new(Vec::new()),
+    new_tasks: Some(receiver),
+    senders: HashMap::new(),
+  });
+  sender
 }
 
 impl<T: RestartableTask> DynamicBackgroundTaskQueue<T>
 where
   T: Send + 'static,
   T::Ok: Send + 'static,
-  T::Err: Send + 'static,
+  T::Err: From<TaskQueueError> + Send + 'static,
   T::Fut: Send + 'static,
 {
   pub async fn run(&self, task: T) -> Result<T::Ok, T::Err> {
     let (sender, receiver) = oneshot::channel();
-    let instrumented_queue_task = InstrumentedQueueTask::new(task);
+    let mut item = (InstrumentedQueueTask::new(task), sender);
+    for _ in 0..2 {
+      let queue = self.current_sender();
+      match queue.send(item).await {
+        Ok(()) => {
+          return receiver
+            .await
+            .unwrap_or_else(|_| Err(TaskQueueError::Dropped.into()));
+        }
+        Err(tokio::sync::mpsc::error::SendError(returned)) => {
+          item = returned;
+          self.respawn_driver(&queue);
+        }
+      }
+    }
+    Err(TaskQueueError::Closed.into())
+  }
+
+  fn current_sender(&self) -> QueueSender<T> {
     self
       .sender
-      .send((instrumented_queue_task, sender))
-      .await
-      .expect("background task queue closed");
-    receiver.await.expect("task result sender dropped")
+      .lock()
+      .unwrap_or_else(|err| err.into_inner())
+      .clone()
+  }
+
+  fn respawn_driver(&self, closed: &QueueSender<T>) {
+    let mut sender = self.sender.lock().unwrap_or_else(|err| err.into_inner());
+    if sender.same_channel(closed) {
+      *sender = spawn_driver();
+    }
   }
 }
 
 #[pin_project]
-pub struct DynamicBackgroundTaskQueueDriveFuture<T: RestartableTask> {
+pub struct DynamicBackgroundTaskQueueDriveFuture<T: RestartableTask>
+where
+  T::Err: From<TaskQueueError>,
+{
   #[pin]
   queue: DynamicTaskQueue<QueueTaskWithId<T>>,
   new_tasks: Option<tokio::sync::mpsc::Receiver<(T, TaskResultSender<T>)>>,
   senders: HashMap<Uuid, TaskResultSender<T>>,
 }
 
-impl<T: RestartableTask> Future for DynamicBackgroundTaskQueueDriveFuture<T> {
+impl<T: RestartableTask> Future for DynamicBackgroundTaskQueueDriveFuture<T>
+where
+  T::Err: From<TaskQueueError>,
+{
   type Output = ();
 
   fn poll(
@@ -403,7 +460,10 @@ struct QueueTaskWithId<T: RestartableTask> {
   task: T,
 }
 
-impl<T: RestartableTask> RestartableTask for QueueTaskWithId<T> {
+impl<T: RestartableTask> RestartableTask for QueueTaskWithId<T>
+where
+  T::Err: From<TaskQueueError>,
+{
   type Ok = (Uuid, T::Ok);
   type Err = (Uuid, T::Err);
   type Fut = QueueTaskWithIdFuture<T>;
@@ -423,7 +483,10 @@ struct QueueTaskWithIdFuture<T: RestartableTask> {
   fut: T::Fut,
 }
 
-impl<T: RestartableTask> Future for QueueTaskWithIdFuture<T> {
+impl<T: RestartableTask> Future for QueueTaskWithIdFuture<T>
+where
+  T::Err: From<TaskQueueError>,
+{
   type Output = RestartableTaskResult<QueueTaskWithId<T>>;
 
   fn poll(
@@ -431,7 +494,15 @@ impl<T: RestartableTask> Future for QueueTaskWithIdFuture<T> {
     cx: &mut std::task::Context<'_>,
   ) -> Poll<Self::Output> {
     let this = self.project();
-    this.fut.poll(cx).map(|res| match res {
+    let fut = this.fut;
+    let poll = match std::panic::catch_unwind(AssertUnwindSafe(|| fut.poll(cx)))
+    {
+      Ok(poll) => poll,
+      Err(_) => Poll::Ready(RestartableTaskResult::Error(
+        TaskQueueError::Panicked.into(),
+      )),
+    };
+    poll.map(|res| match res {
       RestartableTaskResult::Ok(d) => RestartableTaskResult::Ok((*this.id, d)),
       RestartableTaskResult::Backoff(t) => {
         RestartableTaskResult::Backoff(QueueTaskWithId {
@@ -494,5 +565,75 @@ impl<T: RestartableTask> Future for InstrumentedQueueTaskFuture<T> {
       }
       RestartableTaskResult::Error(e) => RestartableTaskResult::Error(e),
     })
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[derive(Debug)]
+  enum TestError {
+    Queue(TaskQueueError),
+  }
+
+  impl From<TaskQueueError> for TestError {
+    fn from(err: TaskQueueError) -> Self {
+      Self::Queue(err)
+    }
+  }
+
+  struct TestTask(Option<u32>);
+
+  impl RestartableTask for TestTask {
+    type Ok = u32;
+    type Err = TestError;
+    type Fut =
+      Pin<Box<dyn Future<Output = RestartableTaskResult<Self>> + Send>>;
+
+    fn run(self) -> Self::Fut {
+      async move {
+        match self.0 {
+          Some(n) => RestartableTaskResult::Ok(n),
+          None => panic!("test task panicked"),
+        }
+      }
+      .boxed()
+    }
+  }
+
+  #[tokio::test]
+  async fn panicking_task_returns_error_and_queue_keeps_running() {
+    let queue = DynamicBackgroundTaskQueue::<TestTask>::default();
+    let (panicked, ok) =
+      tokio::join!(queue.run(TestTask(None)), queue.run(TestTask(Some(1))));
+    assert!(matches!(
+      panicked,
+      Err(TestError::Queue(TaskQueueError::Panicked))
+    ));
+    assert_eq!(ok.unwrap(), 1);
+    assert_eq!(queue.run(TestTask(Some(2))).await.unwrap(), 2);
+  }
+
+  #[test]
+  fn queue_respawns_driver_after_runtime_shutdown() {
+    let first = tokio::runtime::Builder::new_current_thread()
+      .enable_all()
+      .build()
+      .unwrap();
+    let queue = first.block_on(async {
+      let queue = DynamicBackgroundTaskQueue::<TestTask>::default();
+      assert_eq!(queue.run(TestTask(Some(1))).await.unwrap(), 1);
+      queue
+    });
+    drop(first);
+
+    let second = tokio::runtime::Builder::new_current_thread()
+      .enable_all()
+      .build()
+      .unwrap();
+    second.block_on(async {
+      assert_eq!(queue.run(TestTask(Some(2))).await.unwrap(), 2);
+    });
   }
 }
