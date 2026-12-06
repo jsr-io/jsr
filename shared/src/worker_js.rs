@@ -5,13 +5,17 @@
 //! current span active, so the runtime's spans for them nest under it.
 
 use std::cell::Cell;
+use std::cell::RefCell;
 use std::future::Future;
 use std::io;
+use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::task::Context;
 use std::task::Poll;
+use std::task::Waker;
 use std::task::ready;
 
 use bytes::Bytes;
@@ -23,7 +27,7 @@ use tokio::io::AsyncWrite;
 use tokio::io::ReadBuf;
 use wasm_bindgen::JsCast;
 use wasm_bindgen::JsValue;
-use wasm_bindgen_futures::JsFuture;
+use wasm_bindgen::closure::Closure;
 
 use crate::worker_spans::in_current;
 
@@ -103,6 +107,51 @@ impl<F: Future> Future for AssertSend<F> {
   type Output = F::Output;
   fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
     unsafe { self.map_unchecked_mut(|this| &mut this.0) }.poll(cx)
+  }
+}
+
+#[derive(Default)]
+struct PromiseState {
+  result: Option<Result<JsValue, JsValue>>,
+  waker: Option<Waker>,
+}
+
+struct JsFuture(Rc<RefCell<PromiseState>>);
+
+impl From<js_sys::Promise> for JsFuture {
+  fn from(promise: js_sys::Promise) -> Self {
+    let state = Rc::new(RefCell::new(PromiseState::default()));
+    let settle = |ok: bool| {
+      let state = AssertUnwindSafe(Rc::downgrade(&state));
+      Closure::<dyn FnMut(JsValue)>::once_into_js(move |value: JsValue| {
+        let Some(state) = state.upgrade() else { return };
+        let waker = {
+          let mut state = state.borrow_mut();
+          state.result = Some(if ok { Ok(value) } else { Err(value) });
+          state.waker.take()
+        };
+        if let Some(waker) = waker {
+          waker.wake();
+        }
+      })
+    };
+    let _ = call2(&promise, "then", &settle(true), &settle(false));
+    Self(state)
+  }
+}
+
+impl Future for JsFuture {
+  type Output = Result<JsValue, JsValue>;
+
+  fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+    let mut state = self.0.borrow_mut();
+    match state.result.take() {
+      Some(result) => Poll::Ready(result),
+      None => {
+        state.waker = Some(cx.waker().clone());
+        Poll::Pending
+      }
+    }
   }
 }
 
@@ -537,6 +586,17 @@ fn call1(
   Reflect::get(target, &method.into())?
     .dyn_into::<Function>()?
     .call1(target, arg)
+}
+
+fn call2(
+  target: &JsValue,
+  method: &str,
+  a: &JsValue,
+  b: &JsValue,
+) -> Result<JsValue, JsValue> {
+  Reflect::get(target, &method.into())?
+    .dyn_into::<Function>()?
+    .call2(target, a, b)
 }
 
 fn io_error(err: impl Into<String>) -> io::Error {
