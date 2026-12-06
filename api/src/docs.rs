@@ -1,5 +1,6 @@
 // Copyright 2024 the JSR authors. All rights reserved. MIT license.
 
+use ammonia::UrlRelativeEvaluate;
 use anyhow::Context;
 use deno_ast::ModuleSpecifier;
 use deno_doc::html::{
@@ -143,7 +144,7 @@ lazy_static::lazy_static! {
     ammonia_builder
       .add_tags([
         "video", "button", "svg", "path", "rect", "section", "g", "defs",
-        "clipPath",
+        "clipPath", "picture", "source",
       ])
       .add_generic_attributes(["id", "align"])
       .add_tag_attributes("g", ["clip-path", "fill", "opacity", "transform"])
@@ -178,6 +179,7 @@ lazy_static::lazy_static! {
       )
       .add_tag_attributes("rect", ["x", "y", "width", "height", "fill"])
       .add_tag_attributes("video", ["src", "controls"])
+      .add_tag_attributes("source", ["media", "srcset"])
       .add_allowed_classes("pre", ["highlight"])
       .add_allowed_classes("button", ["copyButton"])
       // comrak footnote output
@@ -208,7 +210,14 @@ lazy_static::lazy_static! {
       .url_relative(ammonia::UrlRelative::Custom(Box::new(
         AmmoniaRelativeUrlEvaluator(),
       )))
-      .add_tag_attributes("code", ["data-lang"]);
+      .add_tag_attributes("code", ["data-lang"])
+      .attribute_filter(|element, attribute, value| {
+        if element == "source" && attribute == "srcset" {
+          rewrite_srcset(value).map(Cow::Owned)
+        } else {
+          Some(Cow::Borrowed(value))
+        }
+      });
 
     ammonia_builder
   };
@@ -229,6 +238,36 @@ impl ammonia::UrlRelativeEvaluate<'_> for AmmoniaRelativeUrlEvaluator {
       })
     })
   }
+}
+
+fn rewrite_srcset(value: &str) -> Option<String> {
+  let mut candidates = Vec::new();
+
+  for candidate in value.split(',') {
+    let mut parts = candidate.split_whitespace();
+    let url = parts.next()?;
+    let descriptors = parts.collect::<Vec<_>>().join(" ");
+    let url = match url::Url::parse(url) {
+      Ok(parsed)
+        if matches!(parsed.scheme(), "http" | "https" | "ftp" | "ftps") =>
+      {
+        url.to_string()
+      }
+      Ok(_) => return None,
+      Err(url::ParseError::RelativeUrlWithoutBase) => {
+        AmmoniaRelativeUrlEvaluator().evaluate(url)?.into_owned()
+      }
+      Err(_) => return None,
+    };
+
+    if descriptors.is_empty() {
+      candidates.push(url);
+    } else {
+      candidates.push(format!("{url} {descriptors}"));
+    }
+  }
+
+  Some(candidates.join(", "))
 }
 
 enum Alert {
@@ -1595,6 +1634,35 @@ mod tests {
     assert!(html.contains(r#"id="fn-1""#), "{html}");
     assert!(html.contains(r##"href="#fnref-1""##), "{html}");
     assert!(html.contains(r#"id="fnref-1""#), "{html}");
+  }
+
+  #[test]
+  fn renders_picture_sources_through_the_sanitizer() {
+    let html = render_markdown_file(
+      "<picture>\n<source media=\"(prefers-color-scheme: dark)\" srcset=\"assets/dark.svg 1x, https://example.com/dark@2x.svg 2x\">\n<img src=\"assets/light.svg\" alt=\"Baseline\">\n</picture>\n",
+      &ScopeName::new("scope".to_string()).unwrap(),
+      &PackageName::new("pkg".to_string()).unwrap(),
+      &Version::new("1.0.0").unwrap(),
+      None,
+      "/README.md",
+    )
+    .unwrap();
+
+    assert!(html.contains("<picture>"), "{html}");
+    assert!(
+      html.contains(r#"<source media="(prefers-color-scheme: dark)""#),
+      "{html}"
+    );
+    assert!(
+      html.contains(
+        r#"srcset="/@scope/pkg/1.0.0/assets/dark.svg 1x, https://example.com/dark@2x.svg 2x""#
+      ),
+      "{html}"
+    );
+    assert!(
+      html.contains(r#"src="/@scope/pkg/1.0.0/assets/light.svg""#),
+      "{html}"
+    );
   }
 
   #[test]
