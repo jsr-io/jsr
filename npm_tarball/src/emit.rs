@@ -6,13 +6,15 @@ use deno_ast::JsxAutomaticOptions;
 use deno_ast::JsxClassicOptions;
 use deno_ast::JsxPrecompileOptions;
 use deno_ast::JsxRuntime;
+use deno_ast::MediaType;
+use deno_ast::ParseParams;
 use deno_ast::ParsedSource;
-use deno_ast::SourceMap;
 use deno_ast::SourceMapOption;
+use deno_ast::TranspileModuleOptions;
 use deno_ast::TranspileOptions;
 use deno_ast::emit;
-use deno_ast::fold_program;
-use deno_ast::swc::ecma_visit::VisitMutWith;
+use deno_ast::oxc::allocator::Allocator;
+use deno_ast::oxc::ast_visit::VisitMut;
 use deno_graph::FastCheckTypeModule;
 use url::Url;
 
@@ -24,8 +26,12 @@ use super::specifiers::SpecifierRewriter;
 
 /// Transpiles a module to JavaScript, returning the code and, if
 /// `source_maps` is set, its source map.
-pub fn transpile_to_js(
-  source: &ParsedSource,
+///
+/// This consumes the program of `source`: it is rewritten and transformed in
+/// place.
+pub fn transpile_to_js<'a>(
+  allocator: &'a Allocator,
+  source: &mut ParsedSource<'a>,
   specifier_rewriter: SpecifierRewriter,
   target_specifier: &Url,
   transpile_options: &TranspileOptions,
@@ -38,44 +44,32 @@ pub fn transpile_to_js(
     source_map_base: None,
     inline_sources: false,
     remove_comments: false,
+    ascii_only: false,
   };
 
   let file_name =
     relative_import_specifier(target_specifier, source.specifier());
-  let source_map = SourceMap::single(file_name, source.text().to_string());
 
-  let mut program = source.program_ref().to_owned();
+  let mut import_rewrite_transformer = ImportRewriteTransformer {
+    allocator,
+    specifier_rewriter,
+    kind: RewriteKind::Source,
+  };
+  import_rewrite_transformer.visit_program(source.program_mut());
 
-  // needs to align with what's done internally in source map
-  assert_eq!(1, source.range().start.as_byte_pos().0);
-  // we need the comments to be mutable, so make it single threaded
-  let comments = source.comments().as_single_threaded();
-  source.globals().with(|marks| {
-    let mut import_rewrite_transformer = ImportRewriteTransformer {
-      specifier_rewriter,
-      kind: RewriteKind::Source,
-    };
-    program.visit_mut_with(&mut import_rewrite_transformer);
-
-    let program = fold_program(
-      program,
-      transpile_options,
-      &source_map,
-      &comments,
-      marks,
-      Box::new(source.diagnostics().iter()),
-    )?;
-
-    let emitted =
-      emit((&program).into(), &comments, &source_map, &emit_options)?;
-    Ok(finish_emit(emitted, basename))
-  })
+  let emitted = source.transpile(
+    allocator,
+    transpile_options,
+    &TranspileModuleOptions::default(),
+    &emit_options,
+  )?;
+  finish_emit(emitted, basename, &file_name)
 }
 
 /// Emits the declarations of a module, returning the code and, if
 /// `source_maps` is set, its source map.
 pub fn transpile_to_dts(
-  source: &ParsedSource,
+  source_specifier: &Url,
   fast_check_module: &FastCheckTypeModule,
   specifier_rewriter: SpecifierRewriter,
   target_specifier: &Url,
@@ -90,24 +84,36 @@ pub fn transpile_to_dts(
     source_map_base: None,
     inline_sources: false,
     remove_comments: false,
+    ascii_only: false,
   };
 
-  let file_name =
-    relative_import_specifier(target_specifier, source.specifier());
-  let source_map = SourceMap::single(file_name, source.text().to_string());
+  let file_name = relative_import_specifier(target_specifier, source_specifier);
 
-  let comments = dts.comments.as_single_threaded();
-
-  let mut program = dts.program.clone();
+  // deno_graph only hands out the emitted text of the declaration file, so
+  // parse it again to rewrite the specifiers in it.
+  let allocator = Allocator::default();
+  let text: std::sync::Arc<str> = dts.program_text.as_str().into();
+  let mut parsed = deno_ast::parse_module(
+    &allocator,
+    ParseParams {
+      specifier: target_specifier.clone(),
+      text: text.clone(),
+      media_type: MediaType::Dts,
+      capture_tokens: false,
+      scope_analysis: false,
+      maybe_source_type: None,
+    },
+  )?;
 
   let mut import_rewrite_transformer = ImportRewriteTransformer {
+    allocator: &allocator,
     specifier_rewriter,
     kind: RewriteKind::Declaration,
   };
-  program.visit_mut_with(&mut import_rewrite_transformer);
+  import_rewrite_transformer.visit_program(parsed.program_mut());
 
-  let emitted = emit((&program).into(), &comments, &source_map, &emit_options)?;
-  Ok(finish_emit(emitted, basename))
+  let emitted = emit(parsed.program(), &text, &file_name, &emit_options)?;
+  finish_emit(emitted, basename, &file_name)
 }
 
 fn source_map_option(source_maps: bool) -> SourceMapOption {
@@ -121,8 +127,23 @@ fn source_map_option(source_maps: bool) -> SourceMapOption {
 fn finish_emit(
   emitted: EmittedSourceText,
   basename: &str,
-) -> (Vec<u8>, Option<Vec<u8>>) {
+  file_name: &str,
+) -> Result<(Vec<u8>, Option<Vec<u8>>), anyhow::Error> {
   let EmittedSourceText { text, source_map } = emitted;
+  // deno_ast names the source after the module specifier (or the path passed
+  // to `emit`); the tarball refers to it relative to the emitted file.
+  let source_map = source_map
+    .map(|source_map| -> Result<String, anyhow::Error> {
+      let mut map: serde_json::Value = serde_json::from_str(&source_map)?;
+      if let Some(obj) = map.as_object_mut() {
+        obj.insert(
+          "sources".to_string(),
+          serde_json::Value::Array(vec![file_name.into()]),
+        );
+      }
+      Ok(serde_json::to_string(&map)?)
+    })
+    .transpose()?;
   let mut source = text.into_bytes();
 
   if let Some(last) = source.last()
@@ -136,7 +157,7 @@ fn finish_emit(
       .extend(format!("//# sourceMappingURL={}.map", basename).into_bytes());
   }
 
-  (source, source_map.map(String::into_bytes))
+  Ok((source, source_map.map(String::into_bytes)))
 }
 
 /// Creates the transpile options for a package from the `compilerOptions` of

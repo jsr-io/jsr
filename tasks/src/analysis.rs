@@ -9,10 +9,9 @@ use deno_ast::LineAndColumnDisplay;
 use deno_ast::MediaType;
 use deno_ast::ModuleSpecifier;
 use deno_ast::ParsedSource;
-use deno_ast::SourceRange;
-use deno_ast::SourceRangedForSpanned;
-use deno_ast::swc::common::Span;
-use deno_ast::swc::common::comments::CommentKind;
+use deno_ast::oxc::allocator::Allocator;
+use deno_ast::oxc::ast::ast::CommentKind;
+use deno_ast::oxc::span::Span;
 use deno_doc::ParseOutput;
 use deno_error::JsErrorBox;
 use deno_graph::BuildFastCheckTypeGraphOptions;
@@ -23,7 +22,8 @@ use deno_graph::WorkspaceFastCheckOption;
 use deno_graph::WorkspaceMember;
 use deno_graph::analysis::ModuleInfo;
 use deno_graph::ast::CapturingModuleAnalyzer;
-use deno_graph::ast::ParsedSourceStore;
+use deno_graph::ast::EsParser;
+use deno_graph::ast::ParseOptions;
 use deno_graph::source::LoadError;
 use deno_graph::source::LoadOptions;
 use deno_graph::source::NullFileSystem;
@@ -192,10 +192,22 @@ async fn analyze_package_inner(
     // collection of errors instead of just the first one. That way we can say
     // everything wrong in one shot instead of the user fixing one error at a
     // time with each publish.
-    if let Some(parsed_source) = module_analyzer
-      .analyzer
-      .get_parsed_source(module.specifier())
-    {
+    //
+    // deno_graph no longer keeps the parsed sources around, so parse the
+    // module again. It parsed fine while building the graph.
+    if let Some(js) = module.js() {
+      let allocator = Allocator::default();
+      let Ok(parsed_source) = module_analyzer.analyzer.parse_program(
+        &allocator,
+        ParseOptions {
+          specifier: &js.specifier,
+          source: js.source.text.clone(),
+          media_type: js.media_type,
+          scope_analysis: false,
+        },
+      ) else {
+        continue;
+      };
       check_for_banned_extensions(&parsed_source)?;
       check_for_banned_syntax(&parsed_source)?;
       check_for_banned_triple_slash_directives(&parsed_source)?;
@@ -763,10 +775,9 @@ pub struct ModuleAnalyzer {
 impl Default for ModuleAnalyzer {
   fn default() -> Self {
     Self {
-      analyzer: CapturingModuleAnalyzer::new(
-        Some(Box::new(ModuleParser::default())),
-        None,
-      ),
+      analyzer: CapturingModuleAnalyzer::new(Some(Box::new(
+        ModuleParser::default(),
+      ))),
       module_info: Default::default(),
     }
   }
@@ -880,119 +891,110 @@ fn check_for_banned_extensions(
 fn check_for_banned_syntax(
   parsed_source: &ParsedSource,
 ) -> Result<(), PublishError> {
-  use deno_ast::swc::ast;
+  use deno_ast::oxc::ast::ast;
 
-  let line_col = |range: &SourceRange| -> (usize, usize) {
+  let line_col = |span: Span| -> (usize, usize) {
     let LineAndColumnDisplay {
       line_number,
       column_number,
     } = parsed_source
       .text_info_lazy()
-      .line_and_column_display(range.start);
+      .line_and_column_display(span.start as usize);
     (line_number, column_number)
   };
 
-  for i in parsed_source.program_ref().body() {
-    match i {
-      deno_ast::ModuleItemRef::ModuleDecl(n) => match n {
-        ast::ModuleDecl::TsNamespaceExport(n) => {
-          let (line, column) = line_col(&n.range());
-          return Err(PublishError::GlobalTypeAugmentation {
+  let check_import_assertion =
+    |source: &ast::StringLiteral,
+     with: &Option<deno_ast::oxc::allocator::Box<ast::WithClause>>|
+     -> Result<(), PublishError> {
+      if let Some(with) = with {
+        let keyword = &parsed_source.text()
+          [source.span.end as usize..with.span.start as usize];
+        if keyword.contains("assert") {
+          let (line, column) = line_col(with.span);
+          return Err(PublishError::BannedImportAssertion {
             specifier: parsed_source.specifier().to_string(),
             line,
             column,
           });
         }
-        ast::ModuleDecl::TsExportAssignment(n) => {
-          let (line, column) = line_col(&n.range());
-          return Err(PublishError::GlobalTypeAugmentation {
+      }
+      Ok(())
+    };
+
+  for stmt in parsed_source.body() {
+    match stmt {
+      ast::Statement::TSNamespaceExportDeclaration(n) => {
+        let (line, column) = line_col(n.span);
+        return Err(PublishError::GlobalTypeAugmentation {
+          specifier: parsed_source.specifier().to_string(),
+          line,
+          column,
+        });
+      }
+      ast::Statement::TSExportAssignment(n) => {
+        let (line, column) = line_col(n.span);
+        return Err(PublishError::GlobalTypeAugmentation {
+          specifier: parsed_source.specifier().to_string(),
+          line,
+          column,
+        });
+      }
+      ast::Statement::TSImportEqualsDeclaration(n) => {
+        if let ast::TSModuleReference::ExternalModuleReference(_) =
+          n.module_reference
+        {
+          let (line, column) = line_col(n.span);
+          return Err(PublishError::CommonJs {
             specifier: parsed_source.specifier().to_string(),
             line,
             column,
           });
         }
-        ast::ModuleDecl::TsImportEquals(n) => match n.module_ref {
-          ast::TsModuleRef::TsExternalModuleRef(_) => {
-            let (line, column) = line_col(&n.range());
-            return Err(PublishError::CommonJs {
-              specifier: parsed_source.specifier().to_string(),
-              line,
-              column,
-            });
-          }
-          _ => {
-            continue;
-          }
-        },
-        ast::ModuleDecl::Import(n) => {
-          if let Some(with) = &n.with {
-            let range = Span::new(n.src.span.hi(), with.span.lo()).range();
-            let keyword = parsed_source.text_info_lazy().range_text(&range);
-            if keyword.contains("assert") {
-              let (line, column) = line_col(&with.span.range());
-              return Err(PublishError::BannedImportAssertion {
-                specifier: parsed_source.specifier().to_string(),
-                line,
-                column,
-              });
-            }
-          }
+      }
+      // `export import x = require("...")`, which swc represented as an
+      // import equals declaration
+      ast::Statement::ExportDeclaration(n) => {
+        if let ast::Declaration::TSImportEqualsDeclaration(decl) =
+          &n.declaration
+          && let ast::TSModuleReference::ExternalModuleReference(_) =
+            decl.module_reference
+        {
+          let (line, column) = line_col(n.span);
+          return Err(PublishError::CommonJs {
+            specifier: parsed_source.specifier().to_string(),
+            line,
+            column,
+          });
         }
-        ast::ModuleDecl::ExportNamed(n) => {
-          if let Some(with) = &n.with {
-            let src = n.src.as_ref().unwrap();
-            let range = Span::new(src.span.hi(), with.span.lo()).range();
-            let keyword = parsed_source.text_info_lazy().range_text(&range);
-            if keyword.contains("assert") {
-              let (line, column) = line_col(&with.span.range());
-              return Err(PublishError::BannedImportAssertion {
-                specifier: parsed_source.specifier().to_string(),
-                line,
-                column,
-              });
-            }
-          }
-        }
-        ast::ModuleDecl::ExportAll(n) => {
-          if let Some(with) = &n.with {
-            let range = Span::new(n.src.span.hi(), with.span.lo()).range();
-            let keyword = parsed_source.text_info_lazy().range_text(&range);
-            if keyword.contains("assert") {
-              let (line, column) = line_col(&with.span.range());
-              return Err(PublishError::BannedImportAssertion {
-                specifier: parsed_source.specifier().to_string(),
-                line,
-                column,
-              });
-            }
-          }
-        }
-        _ => continue,
-      },
-      deno_ast::ModuleItemRef::Stmt(n) => match n {
-        ast::Stmt::Decl(ast::Decl::TsModule(n)) => {
-          if n.global {
-            let (line, column) = line_col(&n.range());
-            return Err(PublishError::GlobalTypeAugmentation {
-              specifier: parsed_source.specifier().to_string(),
-              line,
-              column,
-            });
-          }
-          match &n.id {
-            ast::TsModuleName::Str(n) => {
-              let (line, column) = line_col(&n.range());
-              return Err(PublishError::GlobalTypeAugmentation {
-                specifier: parsed_source.specifier().to_string(),
-                line,
-                column,
-              });
-            }
-            _ => continue,
-          }
-        }
-        _ => continue,
-      },
+      }
+      ast::Statement::ImportDeclaration(n) => {
+        check_import_assertion(&n.source, &n.with_clause)?;
+      }
+      ast::Statement::ExportFromDeclaration(n) => {
+        check_import_assertion(&n.source, &n.with_clause)?;
+      }
+      ast::Statement::ExportAllDeclaration(n) => {
+        check_import_assertion(&n.source, &n.with_clause)?;
+      }
+      ast::Statement::TSGlobalDeclaration(n) => {
+        let (line, column) = line_col(n.span);
+        return Err(PublishError::GlobalTypeAugmentation {
+          specifier: parsed_source.specifier().to_string(),
+          line,
+          column,
+        });
+      }
+      // `declare module "x" {}`
+      ast::Statement::TSExternalModuleDeclaration(n) => {
+        let (line, column) = line_col(n.id.span);
+        return Err(PublishError::GlobalTypeAugmentation {
+          specifier: parsed_source.specifier().to_string(),
+          line,
+          column,
+        });
+      }
+      _ => continue,
     }
   }
   Ok(())
@@ -1008,17 +1010,15 @@ static TRIPLE_SLASH_RE: Lazy<Regex> = Lazy::new(|| {
 fn check_for_banned_triple_slash_directives(
   parsed_source: &ParsedSource,
 ) -> Result<(), PublishError> {
-  let Some(comments) = parsed_source.get_leading_comments() else {
-    return Ok(());
-  };
-  for comment in comments {
+  for comment in parsed_source.get_leading_comments() {
     if comment.kind != CommentKind::Line {
       continue;
     }
-    if TRIPLE_SLASH_RE.is_match(&comment.text) {
+    let text = comment.content_span().source_text(parsed_source.text());
+    if TRIPLE_SLASH_RE.is_match(text) {
       let lc = parsed_source
         .text_info_lazy()
-        .line_and_column_display(comment.range().start);
+        .line_and_column_display(comment.span.start as usize);
       return Err(PublishError::BannedTripleSlashDirectives {
         specifier: parsed_source.specifier().to_string(),
         line: lc.line_number,
@@ -1031,7 +1031,7 @@ fn check_for_banned_triple_slash_directives(
 
 #[cfg(test)]
 mod tests {
-  fn parse(source: &str) -> deno_ast::ParsedSource {
+  fn parse(source: &str) -> deno_ast::ParsedSource<'static> {
     let media_type = deno_ast::MediaType::TypeScript;
     parse_with_media_type(source, media_type)
   }
@@ -1039,16 +1039,21 @@ mod tests {
   fn parse_with_media_type(
     source: &str,
     media_type: deno_ast::MediaType,
-  ) -> deno_ast::ParsedSource {
+  ) -> deno_ast::ParsedSource<'static> {
     let specifier = deno_ast::ModuleSpecifier::parse("file:///mod.ts").unwrap();
-    deno_ast::parse_module(deno_ast::ParseParams {
-      specifier,
-      text: source.into(),
-      media_type,
-      capture_tokens: false,
-      scope_analysis: false,
-      maybe_syntax: None,
-    })
+    // leaked to keep the parsed source around for the rest of the test
+    let allocator = Box::leak(Box::default());
+    deno_ast::parse_module(
+      allocator,
+      deno_ast::ParseParams {
+        specifier,
+        text: source.into(),
+        media_type,
+        capture_tokens: false,
+        scope_analysis: false,
+        maybe_source_type: None,
+      },
+    )
     .unwrap()
   }
 
@@ -1246,7 +1251,8 @@ mod tests {
   fn make_var_decl() -> deno_doc::node::DeclarationDef {
     deno_doc::node::DeclarationDef::Variable(deno_doc::variable::VariableDef {
       ts_type: None,
-      kind: deno_ast::swc::ast::VarDeclKind::Const,
+      // `VarDeclKind` isn't exported by deno_doc anymore
+      kind: serde_json::from_value(serde_json::json!("const")).unwrap(),
     })
   }
 

@@ -80,9 +80,11 @@ pub fn generate_docs(
 ) -> Result<ParseOutput, anyhow::Error> {
   source_files.sort();
 
+  let allocator = deno_ast::oxc::allocator::Allocator::default();
   let parser = deno_doc::DocParser::new(
     graph,
     analyzer,
+    &allocator,
     &source_files,
     deno_doc::DocParserOptions {
       diagnostics: false,

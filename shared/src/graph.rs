@@ -13,11 +13,12 @@ pub use jsr_npm_tarball::PassthroughJsrUrlProvider;
 pub struct ModuleParser(DefaultEsParser);
 
 impl deno_graph::ast::EsParser for ModuleParser {
-  fn parse_program(
+  fn parse_program<'a>(
     &self,
+    allocator: &'a deno_ast::oxc::allocator::Allocator,
     options: deno_graph::ast::ParseOptions,
-  ) -> Result<ParsedSource, deno_ast::ParseDiagnostic> {
-    let source = self.0.parse_program(options)?;
+  ) -> Result<ParsedSource<'a>, deno_ast::ParseDiagnostic> {
+    let source = self.0.parse_program(allocator, options)?;
     if let Some(err) = source.diagnostics().first() {
       return Err(err.clone());
     }

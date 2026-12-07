@@ -24,7 +24,7 @@ clap = { version = "4", default-features = false, features = [
     "suggestions",
 ] }
 crc32fast = "1.3.2"
-deno_ast = { version = "0.53.0", features = ["view"] }
+deno_ast = { version = "0.53.0", features = ["transpiling", "visit"] }
 # sync with frontend/deno.json
 deno_doc = { version = "=0.210.0", features = ["comrak"] }
 deno_error = "0.7.0"
@@ -106,3 +106,13 @@ tokio = { git = "https://github.com/guybedford/tokio", rev = "7227f2d72739c3bc98
 tokio-macros = { git = "https://github.com/guybedford/tokio", rev = "7227f2d72739c3bc9821074cc704e7582be92907" }
 # https://github.com/briansmith/ring/pull/2877
 ring = { git = "https://github.com/guybedford/ring", rev = "a1930ce8d9b8006e5060eda14cacf7cf6f7401c1" }
+# oxc port e2e testing: local checkouts of deno_ast#331, deno_graph#638, deno_doc#803
+deno_ast = { path = "../deno_ast" }
+deno_graph = { path = "../deno_graph" }
+deno_doc = { path = "../deno_doc" }
+
+[patch."https://github.com/nathanwhit/deno_ast"]
+deno_ast = { path = "../deno_ast" }
+
+[patch."https://github.com/nathanwhit/deno_graph"]
+deno_graph = { path = "../deno_graph" }

@@ -1,118 +1,111 @@
 // Copyright 2024 the JSR authors. All rights reserved. MIT license.
-use deno_ast::SourceRange;
-use deno_ast::SourceRangedForSpanned;
-use deno_ast::swc::ast::CallExpr;
-use deno_ast::swc::ast::Callee;
-use deno_ast::swc::ast::ExportAll;
-use deno_ast::swc::ast::Expr;
-use deno_ast::swc::ast::ExprOrSpread;
-use deno_ast::swc::ast::ImportDecl;
-use deno_ast::swc::ast::Lit;
-use deno_ast::swc::ast::MemberProp;
-use deno_ast::swc::ast::MetaPropKind;
-use deno_ast::swc::ast::NamedExport;
-use deno_ast::swc::ast::Str;
-use deno_ast::swc::ast::TsImportType;
-use deno_ast::swc::ecma_visit::Visit;
-use deno_ast::swc::ecma_visit::VisitMut;
-use deno_ast::swc::ecma_visit::VisitMutWith;
-use deno_ast::swc::ecma_visit::VisitWith;
+use std::ops::Range;
+
+use deno_ast::oxc::allocator::Allocator;
+use deno_ast::oxc::ast::ast::Argument;
+use deno_ast::oxc::ast::ast::CallExpression;
+use deno_ast::oxc::ast::ast::ExportAllDeclaration;
+use deno_ast::oxc::ast::ast::ExportFromDeclaration;
+use deno_ast::oxc::ast::ast::Expression;
+use deno_ast::oxc::ast::ast::ImportDeclaration;
+use deno_ast::oxc::ast::ast::ImportExpression;
+use deno_ast::oxc::ast::ast::StringLiteral;
+use deno_ast::oxc::ast::ast::TSImportType;
+use deno_ast::oxc::ast_visit::Visit;
+use deno_ast::oxc::ast_visit::VisitMut;
+use deno_ast::oxc::ast_visit::walk;
+use deno_ast::oxc::ast_visit::walk_mut;
+use deno_ast::oxc::str::JSStr;
 
 use super::specifiers::RewriteKind;
 use super::specifiers::SpecifierRewriter;
 
-pub struct ImportRewriteTransformer<'a> {
-  pub specifier_rewriter: SpecifierRewriter<'a>,
+pub struct ImportRewriteTransformer<'a, 'r> {
+  pub allocator: &'a Allocator,
+  pub specifier_rewriter: SpecifierRewriter<'r>,
   pub kind: RewriteKind,
 }
 
-impl VisitMut for ImportRewriteTransformer<'_> {
-  fn visit_mut_import_decl(&mut self, node: &mut ImportDecl) {
-    node.visit_mut_children_with(self);
+impl<'a> ImportRewriteTransformer<'a, '_> {
+  /// Replaces the value of a string literal, keeping its span. The raw text
+  /// is dropped so that the new value is what gets emitted.
+  fn set_value(&self, lit: &mut StringLiteral<'a>, value: &str) {
+    lit.value = JSStr::from_str_in(value, &self.allocator);
+    lit.raw = None;
+  }
 
-    if let Some(value) = node.src.value.as_str()
-      && let Some(remapped) = self.specifier_rewriter.rewrite(value, self.kind)
+  fn rewrite_lit(&self, lit: &mut StringLiteral<'a>, kind: RewriteKind) {
+    if let Some(value) = lit.value.as_str()
+      && let Some(remapped) = self.specifier_rewriter.rewrite(value, kind)
     {
-      *node.src = remapped.into();
+      self.set_value(lit, &remapped);
+    }
+  }
+}
+
+impl<'a> VisitMut<'a> for ImportRewriteTransformer<'a, '_> {
+  fn visit_import_declaration(&mut self, node: &mut ImportDeclaration<'a>) {
+    walk_mut::walk_import_declaration(self, node);
+    self.rewrite_lit(&mut node.source, self.kind);
+  }
+
+  // `export { a } from "..."`
+  fn visit_export_from_declaration(
+    &mut self,
+    node: &mut ExportFromDeclaration<'a>,
+  ) {
+    walk_mut::walk_export_from_declaration(self, node);
+    self.rewrite_lit(&mut node.source, self.kind);
+  }
+
+  fn visit_export_all_declaration(
+    &mut self,
+    node: &mut ExportAllDeclaration<'a>,
+  ) {
+    walk_mut::walk_export_all_declaration(self, node);
+    self.rewrite_lit(&mut node.source, self.kind);
+  }
+
+  fn visit_ts_import_type(&mut self, node: &mut TSImportType<'a>) {
+    walk_mut::walk_ts_import_type(self, node);
+    self.rewrite_lit(&mut node.source, RewriteKind::Declaration);
+  }
+
+  // swc represented `import("...")` as a call expression with an `Import`
+  // callee; oxc has a dedicated node for it.
+  fn visit_import_expression(&mut self, node: &mut ImportExpression<'a>) {
+    walk_mut::walk_import_expression(self, node);
+    if let Expression::StringLiteral(lit) = &mut node.source {
+      self.rewrite_lit(lit, self.kind);
     }
   }
 
-  fn visit_mut_named_export(&mut self, node: &mut NamedExport) {
-    node.visit_mut_children_with(self);
+  fn visit_call_expression(&mut self, node: &mut CallExpression<'a>) {
+    walk_mut::walk_call_expression(self, node);
 
-    if let Some(src) = &node.src
-      && let Some(value) = src.value.as_str()
-      && let Some(remapped) = self.specifier_rewriter.rewrite(value, self.kind)
+    if import_meta_resolve_arg(node).is_some()
+      && let Some(Argument::StringLiteral(lit)) = node.arguments.first_mut()
+      && let Some(value) = lit.value.as_str()
+      && let Some(rewritten) = self.specifier_rewriter.rewrite_unanalyzed(value)
     {
-      node.src = Some(Box::new(remapped.into()));
-    }
-  }
-
-  fn visit_mut_export_all(&mut self, node: &mut ExportAll) {
-    node.visit_mut_children_with(self);
-
-    if let Some(value) = node.src.value.as_str()
-      && let Some(remapped) = self.specifier_rewriter.rewrite(value, self.kind)
-    {
-      *node.src = remapped.into();
-    }
-  }
-
-  fn visit_mut_ts_import_type(&mut self, n: &mut TsImportType) {
-    n.visit_mut_children_with(self);
-
-    if let Some(value) = n.arg.value.as_str()
-      && let Some(remapped) = self
-        .specifier_rewriter
-        .rewrite(value, RewriteKind::Declaration)
-    {
-      n.arg = remapped.into();
-    }
-  }
-
-  fn visit_mut_call_expr(&mut self, node: &mut CallExpr) {
-    node.visit_mut_children_with(self);
-
-    let is_import = matches!(node.callee, Callee::Import(_));
-    if (is_import || import_meta_resolve_arg(node).is_some())
-      && let Some(arg) = node.args.first()
-      && let Expr::Lit(Lit::Str(lit_str)) = *arg.expr.clone()
-      && let Some(value) = lit_str.value.as_str()
-    {
-      let maybe_rewritten = if is_import {
-        self.specifier_rewriter.rewrite(value, self.kind)
-      } else {
-        self.specifier_rewriter.rewrite_unanalyzed(value)
-      };
-      if let Some(rewritten) = maybe_rewritten {
-        let replacer = Expr::Lit(Lit::Str(Str {
-          span: lit_str.span,
-          value: rewritten.into(),
-          raw: None,
-        }));
-        node.args[0] = ExprOrSpread {
-          spread: None,
-          expr: Box::new(replacer),
-        };
-      }
+      self.set_value(lit, &rewritten);
     }
   }
 }
 
 /// Returns the string argument of an `import.meta.resolve("...")` call.
-fn import_meta_resolve_arg(node: &CallExpr) -> Option<&Str> {
-  if node.args.len() == 1
-    && let Some(arg) = node.args.first()
-    && arg.spread.is_none()
-    && let Callee::Expr(callee) = &node.callee
-    && let Expr::Member(member) = &**callee
-    && let Expr::MetaProp(prop) = &*member.obj
-    && prop.kind == MetaPropKind::ImportMeta
-    && let MemberProp::Ident(ident) = &member.prop
-    && ident.sym == "resolve"
-    && let Expr::Lit(Lit::Str(lit_str)) = &*arg.expr
+fn import_meta_resolve_arg<'b, 'a>(
+  node: &'b CallExpression<'a>,
+) -> Option<&'b StringLiteral<'a>> {
+  if node.arguments.len() == 1
+    && let Some(Argument::StringLiteral(lit)) = node.arguments.first()
+    && !node.optional
+    && let Expression::StaticMemberExpression(member) = &node.callee
+    && !member.optional
+    && matches!(member.object, Expression::ImportMeta(_))
+    && member.property.name == "resolve"
   {
-    Some(lit_str)
+    Some(lit)
   } else {
     None
   }
@@ -122,18 +115,22 @@ fn import_meta_resolve_arg(node: &CallExpr) -> Option<&Str> {
 /// deno_graph doesn't analyze as dependencies.
 #[derive(Default)]
 pub struct ImportMetaResolveCollector {
-  /// The range of the string literal, including its quotes, and its value.
-  pub specifiers: Vec<(SourceRange, String)>,
+  /// The byte range of the string literal, including its quotes, and its
+  /// value.
+  pub specifiers: Vec<(Range<usize>, String)>,
 }
 
-impl Visit for ImportMetaResolveCollector {
-  fn visit_call_expr(&mut self, node: &CallExpr) {
-    node.visit_children_with(self);
+impl<'a> Visit<'a> for ImportMetaResolveCollector {
+  fn visit_call_expression(&mut self, node: &CallExpression<'a>) {
+    walk::walk_call_expression(self, node);
 
-    if let Some(lit_str) = import_meta_resolve_arg(node)
-      && let Some(value) = lit_str.value.as_str()
+    if let Some(lit) = import_meta_resolve_arg(node)
+      && let Some(value) = lit.value.as_str()
     {
-      self.specifiers.push((lit_str.range(), value.to_string()));
+      self.specifiers.push((
+        lit.span.start as usize..lit.span.end as usize,
+        value.to_string(),
+      ));
     }
   }
 }
