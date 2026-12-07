@@ -29,7 +29,8 @@ resource "google_sql_database_instance" "main_pg15" {
       # client key is secret, so only cert holders connect. Cloud Run still
       # reaches the DB over the private VPC and presents the same cert (see
       # google_sql_ssl_cert.api + cloud_run_api.tf).
-      ssl_mode = "TRUSTED_CLIENT_CERTIFICATE_REQUIRED"
+      ssl_mode       = "TRUSTED_CLIENT_CERTIFICATE_REQUIRED"
+      server_ca_mode = "GOOGLE_MANAGED_INTERNAL_CA"
 
       authorized_networks {
         name  = "hyperdrive-public-egress"

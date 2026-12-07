@@ -275,8 +275,10 @@ database — they live in R2.
 
 Migrations are in `shared/migrations/` and applied by `registry_api setup`
 (`shared/src/db/migrate.rs`), which the deploy runs from CI before the new
-version serves. `cargo run` applies them at startup. Version columns use natural
-collation so `1.10.0` sorts after `1.9.0`.
+version serves. CI takes the binary from the API image; a local
+`terraform apply` runs `target/release/registry_api`, so build it first with
+`cargo build --release -p registry_api`. `cargo run` applies them at startup.
+Version columns use natural collation so `1.10.0` sorts after `1.9.0`.
 
 ## Support tickets
 

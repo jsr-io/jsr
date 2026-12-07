@@ -71,6 +71,21 @@ impl Error {
     }
   }
 
+  pub fn without_details(&self) -> String {
+    match self {
+      Error::Postgres(err) => match err.as_db_error() {
+        Some(db) => format!(
+          "{}: {} (SQLSTATE {})",
+          db.severity(),
+          db.message(),
+          db.code().code()
+        ),
+        None => self.to_string(),
+      },
+      _ => self.to_string(),
+    }
+  }
+
   pub fn is_unique_violation(&self) -> bool {
     self.code() == Some(&SqlState::UNIQUE_VIOLATION)
   }
