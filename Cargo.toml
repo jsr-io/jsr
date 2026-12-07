@@ -109,7 +109,7 @@ ring = { git = "https://github.com/guybedford/ring", rev = "a1930ce8d9b8006e5060
 # oxc port e2e testing: local checkouts of deno_ast#331, deno_graph#638, deno_doc#803
 deno_ast = { path = "../../denoland/deno_ast" }
 deno_graph = { path = "../../denoland/deno_graph" }
-deno_doc = { path = "../../denoland/oxc-e2e/deno_doc" }
+deno_doc = { path = "../../denoland/deno_doc" }
 
 [patch."https://github.com/nathanwhit/deno_ast"]
 deno_ast = { path = "../../denoland/deno_ast" }
