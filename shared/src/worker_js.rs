@@ -126,14 +126,6 @@ pub fn body_stream(
   )
 }
 
-fn latin1(bytes: &[u8]) -> String {
-  bytes.iter().map(|&byte| char::from(byte)).collect()
-}
-
-fn from_latin1(value: &str) -> Option<Vec<u8>> {
-  value.chars().map(|c| u8::try_from(c).ok()).collect()
-}
-
 /// Sends `request` with the runtime's `fetch`. A failure to get any response is
 /// returned as a `502 Bad Gateway`, so callers treat it like an upstream error.
 pub async fn fetch(
@@ -163,9 +155,10 @@ async fn fetch_inner(
 ) -> Result<reqwest::Response, String> {
   let headers = web_sys::Headers::new().map_err(js_error)?;
   for (name, value) in request.headers() {
-    headers
-      .append(name.as_str(), &latin1(value.as_bytes()))
-      .map_err(js_error)?;
+    let Ok(value) = std::str::from_utf8(value.as_bytes()) else {
+      continue;
+    };
+    headers.append(name.as_str(), value).map_err(js_error)?;
   }
   if !request.headers().contains_key(hyper::header::USER_AGENT) {
     headers
@@ -216,9 +209,7 @@ async fn fetch_inner(
     if decode_body && (name == "content-encoding" || name == "content-length") {
       continue;
     }
-    if let Some(value) = from_latin1(&value)
-      .and_then(|value| hyper::http::HeaderValue::from_bytes(&value).ok())
-    {
+    if let Ok(value) = hyper::http::HeaderValue::from_bytes(value.as_bytes()) {
       builder = builder.header(name, value);
     }
   }
