@@ -107,12 +107,12 @@ tokio-macros = { git = "https://github.com/guybedford/tokio", rev = "7227f2d7273
 # https://github.com/briansmith/ring/pull/2877
 ring = { git = "https://github.com/guybedford/ring", rev = "a1930ce8d9b8006e5060eda14cacf7cf6f7401c1" }
 # oxc port e2e testing: local checkouts of deno_ast#331, deno_graph#638, deno_doc#803
-deno_ast = { path = "../deno_ast" }
-deno_graph = { path = "../deno_graph" }
-deno_doc = { path = "../deno_doc" }
+deno_ast = { path = "../../denoland/deno_ast" }
+deno_graph = { path = "../../denoland/deno_graph" }
+deno_doc = { path = "../../denoland/oxc-e2e/deno_doc" }
 
 [patch."https://github.com/nathanwhit/deno_ast"]
-deno_ast = { path = "../deno_ast" }
+deno_ast = { path = "../../denoland/deno_ast" }
 
 [patch."https://github.com/nathanwhit/deno_graph"]
-deno_graph = { path = "../deno_graph" }
+deno_graph = { path = "../../denoland/deno_graph" }
