@@ -409,20 +409,22 @@ impl deadpool_postgres::Connect for WorkerConnect {
         .filter(|binding| !binding.is_undefined());
       if let Some(binding) = binding {
         let hyperdrive: worker::Hyperdrive = binding.unchecked_into();
-        let (client, connection) = match in_current(|| hyperdrive.connect()) {
+        match in_current(|| hyperdrive.connect()) {
           Ok(socket) => {
-            pg_config.connect_raw(socket, tokio_postgres::NoTls).await?
+            let (client, connection) =
+              pg_config.connect_raw(socket, tokio_postgres::NoTls).await?;
+            Ok((client, spawn_connection(connection)))
           }
           Err(err) => {
-            pg_config
+            let (client, connection) = pg_config
               .connect_raw(
                 FailedSocket(format!("Hyperdrive connect: {err}")),
                 tokio_postgres::NoTls,
               )
-              .await?
+              .await?;
+            Ok((client, spawn_connection(connection)))
           }
-        };
-        Ok((client, spawn_connection(connection)))
+        }
       } else {
         // A failure to connect is returned by the socket's first read, so it
         // surfaces as the connection's error.
