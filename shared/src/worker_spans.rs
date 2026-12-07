@@ -18,8 +18,7 @@ use tracing_subscriber::registry::LookupSpan;
 use worker::observability;
 use worker::observability::AttributeValue;
 use worker::observability::SpanStatus;
-
-use crate::worker_js::AssertSend;
+use worker::send::SendWrapper;
 
 #[derive(Clone)]
 struct Span(observability::Span);
@@ -63,7 +62,7 @@ impl Span {
 }
 
 /// The Workers span of a `tracing` span, kept in its extensions.
-struct WorkerSpan(AssertSend<Span>);
+struct WorkerSpan(SendWrapper<Span>);
 
 pub struct WorkerSpanLayer;
 
@@ -97,7 +96,7 @@ where
     }
     span
       .extensions_mut()
-      .insert(WorkerSpan(AssertSend(worker_span)));
+      .insert(WorkerSpan(SendWrapper(worker_span)));
   }
 
   fn on_record(
@@ -107,7 +106,7 @@ where
     ctx: Context<'_, S>,
   ) {
     let Some(span) = ctx.span(id) else { return };
-    if let Some(WorkerSpan(AssertSend(worker_span))) = span.extensions().get()
+    if let Some(WorkerSpan(SendWrapper(worker_span))) = span.extensions().get()
       && worker_span.is_traced()
     {
       values.record(&mut Attributes(worker_span));
@@ -121,7 +120,7 @@ where
     let Some(span) = ctx.event_span(event) else {
       return;
     };
-    if let Some(WorkerSpan(AssertSend(worker_span))) = span.extensions().get()
+    if let Some(WorkerSpan(SendWrapper(worker_span))) = span.extensions().get()
       && worker_span.is_traced()
     {
       let mut message = ErrorMessage::default();
@@ -136,7 +135,8 @@ where
 
   fn on_close(&self, id: span::Id, ctx: Context<'_, S>) {
     let Some(span) = ctx.span(&id) else { return };
-    if let Some(WorkerSpan(AssertSend(worker_span))) = span.extensions().get() {
+    if let Some(WorkerSpan(SendWrapper(worker_span))) = span.extensions().get()
+    {
       worker_span.end();
     }
   }

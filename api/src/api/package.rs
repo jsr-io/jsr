@@ -3028,7 +3028,7 @@ impl deno_graph::Executor for DepTreeExecutor {
   ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()>>> {
     use futures::FutureExt;
     let handle =
-      tokio::spawn(shared::worker_js::AssertSend(fut.in_current_span()));
+      tokio::spawn(worker::send::SendFuture::new(fut.in_current_span()));
     async move {
       let _ = handle.await;
     }
