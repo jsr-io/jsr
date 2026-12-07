@@ -3,7 +3,6 @@
 //! the request's trace next to the runtime's own `fetch` and binding spans.
 
 use std::fmt::Debug;
-use std::future::Future;
 
 use tracing::Event;
 use tracing::Level;
@@ -16,50 +15,9 @@ use tracing_subscriber::Registry;
 use tracing_subscriber::layer::Context;
 use tracing_subscriber::registry::LookupSpan;
 use worker::observability;
-use worker::observability::AttributeValue;
+use worker::observability::Span;
 use worker::observability::SpanStatus;
 use worker::send::SendWrapper;
-
-#[derive(Clone)]
-struct Span(observability::Span);
-
-impl Span {
-  fn start(name: &str) -> Option<Self> {
-    Some(Self(observability::start_span(name)))
-  }
-
-  fn active() -> Option<Self> {
-    observability::active_span().map(Self)
-  }
-
-  fn in_scope<R>(&self, f: impl FnOnce() -> R) -> R {
-    self.0.in_scope(f)
-  }
-
-  fn is_traced(&self) -> bool {
-    self.0.is_traced()
-  }
-
-  fn trace_id(&self) -> Option<String> {
-    Some(self.0.span_context().trace_id)
-  }
-
-  fn set_attribute(&self, key: &str, value: impl AttributeValue) {
-    self.0.set_attribute(key, value);
-  }
-
-  fn set_error_status(&self, message: Option<String>) {
-    self.0.set_status(SpanStatus::Error(message));
-  }
-
-  fn record_exception(&self, message: &str) {
-    self.0.record_exception(message);
-  }
-
-  fn end(&self) {
-    self.0.end();
-  }
-}
 
 /// The Workers span of a `tracing` span, kept in its extensions.
 struct WorkerSpan(SendWrapper<Span>);
@@ -85,11 +43,8 @@ where
     // started under the invocation's span, see `fetch` in `main.rs`.
     let name = attrs.metadata().name();
     let worker_span = match parent {
-      Some(parent) => parent.in_scope(|| Span::start(name)),
-      None => Span::start(name),
-    };
-    let Some(worker_span) = worker_span else {
-      return;
+      Some(parent) => parent.in_scope(|| observability::start_span(name)),
+      None => observability::start_span(name),
     };
     if worker_span.is_traced() {
       attrs.record(&mut Attributes(&worker_span));
@@ -129,7 +84,7 @@ where
       if let Some(message) = &message {
         worker_span.record_exception(message);
       }
-      worker_span.set_error_status(message);
+      worker_span.set_status(SpanStatus::Error(message));
     }
   }
 
@@ -152,7 +107,7 @@ impl Visit for Attributes<'_> {
       // only errors are passed on.
       "otel.status_code" => {
         if value == "error" {
-          self.0.set_error_status(None);
+          self.0.set_status(SpanStatus::Error(None));
         }
       }
       "otel.kind" => {}
@@ -226,5 +181,7 @@ pub fn in_current<R>(f: impl FnOnce() -> R) -> R {
 
 /// The trace id of the current span, if the request is being traced.
 pub fn current_trace_id() -> Option<String> {
-  current().filter(|span| span.is_traced())?.trace_id()
+  current()
+    .filter(|span| span.is_traced())
+    .map(|span| span.span_context().trace_id)
 }
