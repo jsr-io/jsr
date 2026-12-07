@@ -3,6 +3,7 @@
 //! the request's trace next to the runtime's own `fetch` and binding spans.
 
 use std::fmt::Debug;
+use std::future::Future;
 
 use tracing::Event;
 use tracing::Level;
@@ -176,6 +177,15 @@ pub fn in_current<R>(f: impl FnOnce() -> R) -> R {
   match current() {
     Some(span) => span.in_scope(f),
     None => f(),
+  }
+}
+
+pub fn instrument_current<F: Future>(
+  future: F,
+) -> observability::Instrumented<F> {
+  match current() {
+    Some(span) => span.instrument(future),
+    None => observability::in_current_span(future),
   }
 }
 

@@ -14,6 +14,7 @@ use std::task::Context;
 use std::task::Poll;
 
 use bytes::Bytes;
+use futures::StreamExt;
 use js_sys::Reflect;
 use js_sys::Uint8Array;
 use tokio::io::AsyncRead;
@@ -26,6 +27,7 @@ use worker::send::SendFuture;
 use worker::send::SendWrapper;
 
 use crate::worker_spans::in_current;
+use crate::worker_spans::instrument_current;
 
 thread_local! {
   // A `Cell`, not a `RefCell`: a JS exception or emscripten abort that
@@ -107,42 +109,29 @@ async fn resolve(
     .map_err(js_error)
 }
 
-fn object(entries: &[(&str, JsValue)]) -> Result<JsValue, String> {
-  let object = js_sys::Object::new();
-  for (key, value) in entries {
-    Reflect::set(&object, &(*key).into(), value).map_err(js_error)?;
-  }
-  Ok(object.into())
-}
-
-struct BodyReader(web_sys::ReadableStreamDefaultReader);
-
-impl Drop for BodyReader {
-  fn drop(&mut self) {
-    self.0.release_lock();
-  }
-}
-
 pub fn body_stream(
   stream: web_sys::ReadableStream,
 ) -> impl futures::Stream<Item = io::Result<Bytes>> + Send + 'static {
-  let reader = BodyReader(stream.get_reader().unchecked_into());
-  futures::stream::try_unfold(SendWrapper(reader), |reader| {
-    SendFuture::new(async move {
-      let chunk = resolve(Ok(reader.0.0.read()))
-        .await
-        .map_err(io::Error::other)?;
-      let field = |name: &str| {
-        Reflect::get(&chunk, &name.into())
-          .map_err(|err| io::Error::other(js_error(err)))
-      };
-      if field("done")?.is_truthy() {
-        return Ok(None);
-      }
-      let bytes = field("value")?.unchecked_into::<Uint8Array>().to_vec();
-      Ok(Some((Bytes::from(bytes), reader)))
-    })
-  })
+  futures::stream::try_unfold(
+    SendWrapper(worker::ByteStream::from(stream)),
+    |mut stream| {
+      SendFuture::new(async move {
+        match stream.0.next().await {
+          Some(Ok(chunk)) => Ok(Some((Bytes::from(chunk), stream))),
+          Some(Err(err)) => Err(io::Error::other(err.to_string())),
+          None => Ok(None),
+        }
+      })
+    },
+  )
+}
+
+fn latin1(bytes: &[u8]) -> String {
+  bytes.iter().map(|&byte| char::from(byte)).collect()
+}
+
+fn from_latin1(value: &str) -> Option<Vec<u8>> {
+  value.chars().map(|c| u8::try_from(c).ok()).collect()
 }
 
 /// Sends `request` with the runtime's `fetch`. A failure to get any response is
@@ -174,9 +163,9 @@ async fn fetch_inner(
 ) -> Result<reqwest::Response, String> {
   let headers = web_sys::Headers::new().map_err(js_error)?;
   for (name, value) in request.headers() {
-    if let Ok(value) = value.to_str() {
-      headers.append(name.as_str(), value).map_err(js_error)?;
-    }
+    headers
+      .append(name.as_str(), &latin1(value.as_bytes()))
+      .map_err(js_error)?;
   }
   if !request.headers().contains_key(hyper::header::USER_AGENT) {
     headers
@@ -211,8 +200,6 @@ async fn fetch_inner(
   })))
   .await?
   .unchecked_into();
-  let body = resolve(response.array_buffer()).await?;
-
   let mut builder = hyper::http::Response::builder().status(response.status());
   let entries = js_sys::try_iter(&response.headers())
     .map_err(js_error)?
@@ -220,18 +207,25 @@ async fn fetch_inner(
     .flatten();
   for entry in entries {
     let pair = js_sys::Array::from(&entry.map_err(js_error)?);
-    if let (Some(name), Some(value)) =
+    let (Some(name), Some(value)) =
       (pair.get(0).as_string(), pair.get(1).as_string())
+    else {
+      continue;
+    };
+    // `fetch` has already decoded the body.
+    if decode_body && (name == "content-encoding" || name == "content-length") {
+      continue;
+    }
+    if let Some(value) = from_latin1(&value)
+      .and_then(|value| hyper::http::HeaderValue::from_bytes(&value).ok())
     {
-      // `fetch` has already decoded the body.
-      if !decode_body
-        || (name != "content-encoding" && name != "content-length")
-      {
-        builder = builder.header(name, value);
-      }
+      builder = builder.header(name, value);
     }
   }
-  let body = Bytes::from(Uint8Array::new(&body).to_vec());
+  let body = match response.body() {
+    Some(stream) => reqwest::Body::wrap_stream(body_stream(stream)),
+    None => reqwest::Body::from(Bytes::new()),
+  };
   Ok(builder.body(body).map_err(|err| err.to_string())?.into())
 }
 
@@ -256,7 +250,7 @@ where
 
 /// The R2 binding for a bucket, named `R2_<bucket name with - as _>`.
 #[derive(Clone)]
-pub struct R2Bucket(SendWrapper<worker_sys::R2Bucket>);
+pub struct R2Bucket(SendWrapper<worker::Bucket>);
 
 impl R2Bucket {
   pub fn new(bucket_name: &str) -> Option<Self> {
@@ -271,23 +265,23 @@ impl R2Bucket {
     offset: Option<usize>,
   ) -> Result<Option<Bytes>, String> {
     retry(move || {
-      SendFuture::new(async move {
-        let options = match offset {
-          Some(offset) => object(&[(
-            "range",
-            object(&[("offset", (offset as f64).into())])?,
-          )])?,
-          None => JsValue::UNDEFINED,
-        };
-        let body =
-          resolve(in_current(|| self.0.0.get(key.into(), options))).await?;
-        if body.is_null() {
-          return Ok(None);
+      SendFuture::new(instrument_current(async move {
+        let mut get = self.0.get(key);
+        if let Some(offset) = offset {
+          get = get.range(worker::Range::OffsetToEnd {
+            offset: offset as u64,
+          });
         }
-        let body: worker_sys::R2ObjectBody = body.unchecked_into();
-        let bytes = resolve(body.array_buffer()).await?;
-        Ok(Some(Bytes::from(Uint8Array::new(&bytes).to_vec())))
-      })
+        let Some(object) = get.execute().await.map_err(|e| e.to_string())?
+        else {
+          return Ok(None);
+        };
+        let Some(body) = object.body() else {
+          return Ok(Some(Bytes::new()));
+        };
+        let bytes = body.bytes().await.map_err(|e| e.to_string())?;
+        Ok(Some(Bytes::from(bytes)))
+      }))
     })
     .await
   }
@@ -297,17 +291,22 @@ impl R2Bucket {
     key: &str,
   ) -> Result<Option<ResponseStream>, String> {
     retry(move || {
-      SendFuture::new(async move {
-        let body =
-          resolve(in_current(|| self.0.0.get(key.into(), JsValue::UNDEFINED)))
-            .await?;
-        if body.is_null() {
+      SendFuture::new(instrument_current(async move {
+        let Some(object) =
+          self.0.get(key).execute().await.map_err(|e| e.to_string())?
+        else {
           return Ok(None);
+        };
+        let Some(body) = object.body() else {
+          return Err(format!("R2 object {key} has no body"));
+        };
+        match body.response_body().map_err(|e| e.to_string())? {
+          worker::ResponseBody::Stream(stream) => {
+            Ok(Some(ResponseStream(SendWrapper(stream))))
+          }
+          _ => Err(format!("R2 object {key} has no body stream")),
         }
-        let body: worker_sys::R2ObjectBody = body.unchecked_into();
-        let stream = body.body().map_err(js_error)?;
-        Ok(Some(ResponseStream(SendWrapper(stream))))
-      })
+      }))
     })
     .await
   }
@@ -321,58 +320,52 @@ impl R2Bucket {
     content_encoding: &str,
   ) -> Result<(), String> {
     retry(move || {
-      SendFuture::new(async move {
-        let mut metadata = vec![("contentEncoding", content_encoding.into())];
-        if let Some(content_type) = content_type {
-          metadata.push(("contentType", content_type.into()));
-        }
-        if let Some(cache_control) = cache_control {
-          metadata.push(("cacheControl", cache_control.into()));
-        }
-        let options = object(&[("httpMetadata", object(&metadata)?)])?;
-        let value = Uint8Array::from(data).into();
-        resolve(in_current(|| self.0.0.put(key.into(), value, options)))
-          .await?;
+      SendFuture::new(instrument_current(async move {
+        self
+          .0
+          .put(key, data.to_vec())
+          .http_metadata(worker::HttpMetadata {
+            content_type: content_type.map(str::to_string),
+            cache_control: cache_control.map(str::to_string),
+            content_encoding: Some(content_encoding.to_string()),
+            ..Default::default()
+          })
+          .execute()
+          .await
+          .map_err(|e| e.to_string())?;
         Ok(())
-      })
+      }))
     })
     .await
   }
 
   pub async fn delete(&self, key: &str) -> Result<(), String> {
     retry(move || {
-      SendFuture::new(async move {
-        resolve(in_current(|| self.0.0.delete(key.into()))).await?;
-        Ok(())
-      })
+      SendFuture::new(instrument_current(async move {
+        self.0.delete(key).await.map_err(|e| e.to_string())
+      }))
     })
     .await
   }
 
   pub async fn list(&self, prefix: &str) -> Result<Vec<String>, String> {
     retry(move || {
-      SendFuture::new(async move {
+      SendFuture::new(instrument_current(async move {
         let mut keys = Vec::new();
         let mut cursor: Option<String> = None;
         loop {
-          let mut options = vec![("prefix", prefix.into())];
-          if let Some(cursor) = &cursor {
-            options.push(("cursor", cursor.as_str().into()));
+          let mut list = self.0.list().prefix(prefix);
+          if let Some(cursor) = cursor.take() {
+            list = list.cursor(cursor);
           }
-          let options = object(&options)?;
-          let page: worker_sys::R2Objects =
-            resolve(in_current(|| self.0.0.list(options)))
-              .await?
-              .unchecked_into();
-          for object in page.objects().map_err(js_error)? {
-            keys.push(object.key().map_err(js_error)?);
-          }
-          if !page.truncated().map_err(js_error)? {
+          let page = list.execute().await.map_err(|e| e.to_string())?;
+          keys.extend(page.objects().iter().map(|object| object.key()));
+          if !page.truncated() {
             return Ok(keys);
           }
-          cursor = page.cursor().map_err(js_error)?;
+          cursor = page.cursor();
         }
-      })
+      }))
     })
     .await
   }
