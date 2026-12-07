@@ -163,7 +163,11 @@ impl Bucket {
     &self.name
   }
 
-  pub fn new(client: &S3Client, name: String) -> Result<Self, S3Error> {
+  pub fn new(
+    client: &S3Client,
+    name: String,
+    #[cfg(target_arch = "wasm32")] env: &worker::Env,
+  ) -> Result<Self, S3Error> {
     let bucket = rusty_s3::Bucket::new(
       client.endpoint.clone(),
       rusty_s3::UrlStyle::Path,
@@ -175,7 +179,7 @@ impl Bucket {
       client: client.clone(),
       bucket: Arc::new(bucket),
       #[cfg(target_arch = "wasm32")]
-      r2: crate::worker_js::R2Bucket::new(&name),
+      r2: crate::worker_js::R2Bucket::new(env, &name),
       name,
     })
   }

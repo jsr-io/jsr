@@ -219,7 +219,10 @@ async fn setup_command() {
   setup(&database, config.service_account_token.as_deref()).await;
 }
 
-async fn build_router(config: Config) -> App {
+async fn build_router(
+  config: Config,
+  #[cfg(target_arch = "wasm32")] env: &::worker::Env,
+) -> App {
   // Treat a present-but-empty OTLP_ENDPOINT as unset: clap parses an empty env
   // var as Some(""), which would otherwise build a schemeless endpoint and
   // panic the exporter at boot. Filtering here means empty == export disabled.
@@ -250,6 +253,8 @@ async fn build_router(config: Config) -> App {
     config.database_pool_size,
     Duration::from_secs(15),
     db_tls,
+    #[cfg(target_arch = "wasm32")]
+    env,
   )
   .await
   .unwrap();
@@ -271,19 +276,49 @@ async fn build_router(config: Config) -> App {
     config.gcp_service_account_key.as_deref(),
   );
   let publishing_bucket = s3::BucketWithQueue::new(
-    s3::Bucket::new(&s3_client, config.publishing_bucket).unwrap(),
+    s3::Bucket::new(
+      &s3_client,
+      config.publishing_bucket,
+      #[cfg(target_arch = "wasm32")]
+      env,
+    )
+    .unwrap(),
   );
   let modules_bucket = s3::BucketWithQueue::new(
-    s3::Bucket::new(&s3_client, config.modules_bucket).unwrap(),
+    s3::Bucket::new(
+      &s3_client,
+      config.modules_bucket,
+      #[cfg(target_arch = "wasm32")]
+      env,
+    )
+    .unwrap(),
   );
   let docs_bucket = s3::BucketWithQueue::new(
-    s3::Bucket::new(&s3_client, config.docs_bucket).unwrap(),
+    s3::Bucket::new(
+      &s3_client,
+      config.docs_bucket,
+      #[cfg(target_arch = "wasm32")]
+      env,
+    )
+    .unwrap(),
   );
   let npm_bucket = s3::BucketWithQueue::new(
-    s3::Bucket::new(&s3_client, config.npm_bucket).unwrap(),
+    s3::Bucket::new(
+      &s3_client,
+      config.npm_bucket,
+      #[cfg(target_arch = "wasm32")]
+      env,
+    )
+    .unwrap(),
   );
   let ticket_attachments_bucket = s3::BucketWithQueue::new(
-    s3::Bucket::new(&s3_client, config.ticket_attachments_bucket).unwrap(),
+    s3::Bucket::new(
+      &s3_client,
+      config.ticket_attachments_bucket,
+      #[cfg(target_arch = "wasm32")]
+      env,
+    )
+    .unwrap(),
   );
   let buckets = Buckets {
     publishing_bucket,
@@ -552,8 +587,8 @@ mod worker {
     // Each request runs on its own tokio runtime, so nothing (the DB connection
     // included) can be reused across requests.
     env_into_process(&env);
-    shared::worker_js::set_env(env);
-    if let Some(url) = shared::worker_js::hyperdrive_database_url() {
+    let env: ::worker::Env = env.unchecked_into();
+    if let Some(url) = shared::worker_js::hyperdrive_database_url(&env) {
       // SAFETY: single-threaded emscripten worker; no other threads race here.
       unsafe { std::env::set_var("DATABASE_URL", url) };
     }
@@ -568,7 +603,7 @@ mod worker {
     // starts are parented under whichever span is active.
     ::worker::observability::in_current_span(
       shared::worker_js::with_background(async {
-        let app = build_router(config).await;
+        let app = build_router(config, &env).await;
         let hyper_req = to_hyper_request(request).await?;
         let Ok(hyper_resp) =
           TracedRouterService::new(app, true).oneshot(hyper_req).await;

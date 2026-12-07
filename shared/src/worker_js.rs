@@ -4,7 +4,6 @@
 //! `fetch` and R2 through bucket bindings. Those calls are made with the
 //! current span active, so the runtime's spans for them nest under it.
 
-use std::cell::Cell;
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
@@ -28,23 +27,6 @@ use worker::send::SendWrapper;
 
 use crate::worker_spans::in_current;
 use crate::worker_spans::instrument_current;
-
-thread_local! {
-  // A `Cell`, not a `RefCell`: a JS exception or emscripten abort that
-  // unwinds through wasm frames can skip Rust destructors (imports are
-  // nounwind), so a `RefCell` borrow could stay set and make every later
-  // `set_env` panic.
-  static ENV: Cell<Option<JsValue>> = const { Cell::new(None) };
-}
-
-/// The env of the request that most recently started on this isolate.
-fn env() -> Option<JsValue> {
-  ENV.with(|cell| {
-    let env = cell.take();
-    cell.set(env.clone());
-    env
-  })
-}
 
 tokio::task_local! {
   static BACKGROUND: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>;
@@ -80,18 +62,11 @@ pub async fn with_background<T>(fut: impl Future<Output = T>) -> T {
     .await
 }
 
-pub fn set_env(env: JsValue) {
-  ENV.with(|cell| cell.set(Some(env)));
-}
-
 /// The Hyperdrive binding's connection string. Only its credentials and
 /// database name are used: connections go through the binding's `connect()`
 /// (see [`WorkerConnect`]), never to the host in it.
-pub fn hyperdrive_database_url() -> Option<String> {
-  let binding = Reflect::get(&env()?, &"HYPERDRIVE".into()).ok()?;
-  Reflect::get(&binding, &"connectionString".into())
-    .ok()?
-    .as_string()
+pub fn hyperdrive_database_url(env: &worker::Env) -> Option<String> {
+  Some(env.hyperdrive("HYPERDRIVE").ok()?.connection_string())
 }
 
 pub(crate) fn js_error(err: JsValue) -> String {
@@ -244,10 +219,9 @@ where
 pub struct R2Bucket(SendWrapper<worker::Bucket>);
 
 impl R2Bucket {
-  pub fn new(bucket_name: &str) -> Option<Self> {
+  pub fn new(env: &worker::Env, bucket_name: &str) -> Option<Self> {
     let binding = format!("R2_{}", bucket_name.replace('-', "_"));
-    let value = Reflect::get(&env()?, &binding.into()).ok()?;
-    (!value.is_undefined()).then(|| Self(SendWrapper(value.unchecked_into())))
+    Some(Self(SendWrapper(env.bucket(&binding).ok()?)))
   }
 
   pub async fn get(
@@ -369,7 +343,13 @@ impl R2Bucket {
 ///
 /// Without a binding (`wrangler dev` against a local Postgres), connects over
 /// TCP to the host in `DATABASE_URL`, which has to be an IP address.
-pub struct WorkerConnect;
+pub struct WorkerConnect(Option<worker::Hyperdrive>);
+
+impl WorkerConnect {
+  pub fn new(env: &worker::Env) -> Self {
+    Self(env.hyperdrive("HYPERDRIVE").ok())
+  }
+}
 
 impl deadpool_postgres::Connect for WorkerConnect {
   fn connect(
@@ -388,11 +368,7 @@ impl deadpool_postgres::Connect for WorkerConnect {
   > {
     let pg_config = pg_config.clone();
     Box::pin(SendFuture::new(async move {
-      let binding = env()
-        .and_then(|env| Reflect::get(&env, &"HYPERDRIVE".into()).ok())
-        .filter(|binding| !binding.is_undefined());
-      if let Some(binding) = binding {
-        let hyperdrive: worker::Hyperdrive = binding.unchecked_into();
+      if let Some(hyperdrive) = &self.0 {
         match in_current(|| hyperdrive.connect()) {
           Ok(socket) => {
             let (client, connection) =
