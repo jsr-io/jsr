@@ -26,8 +26,8 @@ use wasm_bindgen::JsValue;
 use wasm_bindgen::closure::ScopedClosure;
 use wasm_bindgen::prelude::wasm_bindgen;
 
-use crate::worker_js::AssertSend;
 use crate::worker_js::js_error;
+use worker::send::SendWrapper;
 
 // Every binding is `catch`: the runtime can throw, for example when a span is
 // used from the async context of another request. An exception from an
@@ -189,7 +189,7 @@ impl Span {
 /// A future that is polled with a span active, see [`in_active_span`].
 #[pin_project]
 pub struct Instrumented<F> {
-  span: Option<AssertSend<Span>>,
+  span: Option<SendWrapper<Span>>,
   #[pin]
   inner: F,
 }
@@ -201,7 +201,7 @@ impl<F: Future> Future for Instrumented<F> {
     let this = self.project();
     match this.span {
       // The poll usually runs in a context that already carries the span.
-      Some(AssertSend(span)) if !span.is_active() => {
+      Some(SendWrapper(span)) if !span.is_active() => {
         span.in_scope(|| this.inner.poll(cx))
       }
       _ => this.inner.poll(cx),
@@ -214,13 +214,13 @@ impl<F: Future> Future for Instrumented<F> {
 /// spans that the future starts are parented under the active span.
 pub fn in_active_span<F: Future>(future: F) -> Instrumented<F> {
   Instrumented {
-    span: Span::active().map(AssertSend),
+    span: Span::active().map(SendWrapper),
     inner: future,
   }
 }
 
 /// The Workers span of a `tracing` span, kept in its extensions.
-struct WorkerSpan(AssertSend<Span>);
+struct WorkerSpan(SendWrapper<Span>);
 
 pub struct WorkerSpanLayer;
 
@@ -254,7 +254,7 @@ where
     }
     span
       .extensions_mut()
-      .insert(WorkerSpan(AssertSend(worker_span)));
+      .insert(WorkerSpan(SendWrapper(worker_span)));
   }
 
   fn on_record(
@@ -264,7 +264,7 @@ where
     ctx: Context<'_, S>,
   ) {
     let Some(span) = ctx.span(id) else { return };
-    if let Some(WorkerSpan(AssertSend(worker_span))) = span.extensions().get()
+    if let Some(WorkerSpan(SendWrapper(worker_span))) = span.extensions().get()
       && worker_span.is_traced()
     {
       values.record(&mut Attributes(worker_span));
@@ -278,7 +278,7 @@ where
     let Some(span) = ctx.event_span(event) else {
       return;
     };
-    if let Some(WorkerSpan(AssertSend(worker_span))) = span.extensions().get()
+    if let Some(WorkerSpan(SendWrapper(worker_span))) = span.extensions().get()
       && worker_span.is_traced()
     {
       let mut message = ErrorMessage::default();
@@ -293,7 +293,8 @@ where
 
   fn on_close(&self, id: span::Id, ctx: Context<'_, S>) {
     let Some(span) = ctx.span(&id) else { return };
-    if let Some(WorkerSpan(AssertSend(worker_span))) = span.extensions().get() {
+    if let Some(WorkerSpan(SendWrapper(worker_span))) = span.extensions().get()
+    {
       worker_span.end();
     }
   }

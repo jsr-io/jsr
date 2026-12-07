@@ -24,6 +24,8 @@ use tokio::io::ReadBuf;
 use wasm_bindgen::JsCast;
 use wasm_bindgen::JsValue;
 use wasm_bindgen_futures::JsFuture;
+use worker::send::SendFuture;
+use worker::send::SendWrapper;
 
 use crate::worker_spans::in_current;
 
@@ -92,20 +94,6 @@ pub fn hyperdrive_database_url() -> Option<String> {
     .as_string()
 }
 
-/// SAFETY: the worker is single-threaded (linked without `-pthread`), so
-/// nothing wrapped here can reach another thread.
-#[derive(Clone)]
-pub struct AssertSend<T>(pub T);
-unsafe impl<T> Send for AssertSend<T> {}
-unsafe impl<T> Sync for AssertSend<T> {}
-
-impl<F: Future> Future for AssertSend<F> {
-  type Output = F::Output;
-  fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
-    unsafe { self.map_unchecked_mut(|this| &mut this.0) }.poll(cx)
-  }
-}
-
 pub(crate) fn js_error(err: JsValue) -> String {
   err
     .dyn_ref::<js_sys::Error>()
@@ -141,8 +129,8 @@ pub fn body_stream(
   stream: web_sys::ReadableStream,
 ) -> impl futures::Stream<Item = io::Result<Bytes>> + Send + 'static {
   let reader = BodyReader(stream.get_reader().unchecked_into());
-  futures::stream::try_unfold(AssertSend(reader), |reader| {
-    AssertSend(async move {
+  futures::stream::try_unfold(SendWrapper(reader), |reader| {
+    SendFuture::new(async move {
       let chunk = resolve(Ok(reader.0.0.read()))
         .await
         .map_err(io::Error::other)?;
@@ -166,7 +154,9 @@ pub async fn fetch(
   follow_redirects: bool,
   decode_body: bool,
 ) -> reqwest::Response {
-  match AssertSend(fetch_inner(request, follow_redirects, decode_body)).await {
+  match SendFuture::new(fetch_inner(request, follow_redirects, decode_body))
+    .await
+  {
     Ok(response) => response,
     Err(err) => {
       tracing::error!("fetch failed: {err}");
@@ -248,7 +238,7 @@ async fn fetch_inner(
 }
 
 #[derive(Clone)]
-pub struct ResponseStream(pub AssertSend<web_sys::ReadableStream>);
+pub struct ResponseStream(pub SendWrapper<web_sys::ReadableStream>);
 
 async fn retry<T, Fut>(mut op: impl FnMut() -> Fut) -> Result<T, String>
 where
@@ -268,13 +258,13 @@ where
 
 /// The R2 binding for a bucket, named `R2_<bucket name with - as _>`.
 #[derive(Clone)]
-pub struct R2Bucket(AssertSend<worker_sys::R2Bucket>);
+pub struct R2Bucket(SendWrapper<worker_sys::R2Bucket>);
 
 impl R2Bucket {
   pub fn new(bucket_name: &str) -> Option<Self> {
     let binding = format!("R2_{}", bucket_name.replace('-', "_"));
     let value = Reflect::get(&env()?, &binding.into()).ok()?;
-    (!value.is_undefined()).then(|| Self(AssertSend(value.unchecked_into())))
+    (!value.is_undefined()).then(|| Self(SendWrapper(value.unchecked_into())))
   }
 
   pub async fn get(
@@ -283,7 +273,7 @@ impl R2Bucket {
     offset: Option<usize>,
   ) -> Result<Option<Bytes>, String> {
     retry(move || {
-      AssertSend(async move {
+      SendFuture::new(async move {
         let options = match offset {
           Some(offset) => object(&[(
             "range",
@@ -309,7 +299,7 @@ impl R2Bucket {
     key: &str,
   ) -> Result<Option<ResponseStream>, String> {
     retry(move || {
-      AssertSend(async move {
+      SendFuture::new(async move {
         let body =
           resolve(in_current(|| self.0.0.get(key.into(), JsValue::UNDEFINED)))
             .await?;
@@ -318,7 +308,7 @@ impl R2Bucket {
         }
         let body: worker_sys::R2ObjectBody = body.unchecked_into();
         let stream = body.body().map_err(js_error)?;
-        Ok(Some(ResponseStream(AssertSend(stream))))
+        Ok(Some(ResponseStream(SendWrapper(stream))))
       })
     })
     .await
@@ -333,7 +323,7 @@ impl R2Bucket {
     content_encoding: &str,
   ) -> Result<(), String> {
     retry(move || {
-      AssertSend(async move {
+      SendFuture::new(async move {
         let mut metadata = vec![("contentEncoding", content_encoding.into())];
         if let Some(content_type) = content_type {
           metadata.push(("contentType", content_type.into()));
@@ -353,7 +343,7 @@ impl R2Bucket {
 
   pub async fn delete(&self, key: &str) -> Result<(), String> {
     retry(move || {
-      AssertSend(async move {
+      SendFuture::new(async move {
         resolve(in_current(|| self.0.0.delete(key.into()))).await?;
         Ok(())
       })
@@ -363,7 +353,7 @@ impl R2Bucket {
 
   pub async fn list(&self, prefix: &str) -> Result<Vec<String>, String> {
     retry(move || {
-      AssertSend(async move {
+      SendFuture::new(async move {
         let mut keys = Vec::new();
         let mut cursor: Option<String> = None;
         loop {
@@ -415,7 +405,7 @@ impl deadpool_postgres::Connect for WorkerConnect {
     >,
   > {
     let pg_config = pg_config.clone();
-    Box::pin(AssertSend(async move {
+    Box::pin(SendFuture::new(async move {
       let has_binding = env().is_some_and(|env| {
         Reflect::get(&env, &"HYPERDRIVE".into())
           .is_ok_and(|binding| !binding.is_undefined())
@@ -449,7 +439,7 @@ impl deadpool_postgres::Connect for WorkerConnect {
 fn spawn_connection(
   connection: impl Future<Output = Result<(), tokio_postgres::Error>> + 'static,
 ) -> tokio::task::JoinHandle<()> {
-  tokio::spawn(AssertSend(async move {
+  tokio::spawn(SendFuture::new(async move {
     if let Err(err) = connection.await {
       tracing::error!("database connection failed: {err}");
     }
