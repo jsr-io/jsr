@@ -5,21 +5,15 @@
 //! current span active, so the runtime's spans for them nest under it.
 
 use std::cell::Cell;
-use std::cell::RefCell;
 use std::future::Future;
 use std::io;
-use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
-use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::task::Context;
 use std::task::Poll;
-use std::task::Waker;
-use std::task::ready;
 
 use bytes::Bytes;
-use js_sys::Function;
 use js_sys::Reflect;
 use js_sys::Uint8Array;
 use tokio::io::AsyncRead;
@@ -27,7 +21,7 @@ use tokio::io::AsyncWrite;
 use tokio::io::ReadBuf;
 use wasm_bindgen::JsCast;
 use wasm_bindgen::JsValue;
-use wasm_bindgen::closure::Closure;
+use wasm_bindgen_futures::JsFuture;
 
 use crate::worker_spans::in_current;
 
@@ -107,51 +101,6 @@ impl<F: Future> Future for AssertSend<F> {
   type Output = F::Output;
   fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
     unsafe { self.map_unchecked_mut(|this| &mut this.0) }.poll(cx)
-  }
-}
-
-#[derive(Default)]
-struct PromiseState {
-  result: Option<Result<JsValue, JsValue>>,
-  waker: Option<Waker>,
-}
-
-struct JsFuture(Rc<RefCell<PromiseState>>);
-
-impl From<js_sys::Promise> for JsFuture {
-  fn from(promise: js_sys::Promise) -> Self {
-    let state = Rc::new(RefCell::new(PromiseState::default()));
-    let settle = |ok: bool| {
-      let state = AssertUnwindSafe(Rc::downgrade(&state));
-      Closure::<dyn FnMut(JsValue)>::once_into_js(move |value: JsValue| {
-        let Some(state) = state.upgrade() else { return };
-        let waker = {
-          let mut state = state.borrow_mut();
-          state.result = Some(if ok { Ok(value) } else { Err(value) });
-          state.waker.take()
-        };
-        if let Some(waker) = waker {
-          waker.wake();
-        }
-      })
-    };
-    let _ = call2(&promise, "then", &settle(true), &settle(false));
-    Self(state)
-  }
-}
-
-impl Future for JsFuture {
-  type Output = Result<JsValue, JsValue>;
-
-  fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-    let mut state = self.0.borrow_mut();
-    match state.result.take() {
-      Some(result) => Poll::Ready(result),
-      None => {
-        state.waker = Some(cx.waker().clone());
-        Poll::Pending
-      }
-    }
   }
 }
 
@@ -465,14 +414,24 @@ impl deadpool_postgres::Connect for WorkerConnect {
   > {
     let pg_config = pg_config.clone();
     Box::pin(AssertSend(async move {
-      let has_binding = env().is_some_and(|env| {
-        Reflect::get(&env, &"HYPERDRIVE".into())
-          .is_ok_and(|binding| !binding.is_undefined())
-      });
-      if has_binding {
-        let (client, connection) = pg_config
-          .connect_raw(HyperdriveSocket::open(), tokio_postgres::NoTls)
-          .await?;
+      let binding = env()
+        .and_then(|env| Reflect::get(&env, &"HYPERDRIVE".into()).ok())
+        .filter(|binding| !binding.is_undefined());
+      if let Some(binding) = binding {
+        let hyperdrive: worker::Hyperdrive = binding.unchecked_into();
+        let (client, connection) = match in_current(|| hyperdrive.connect()) {
+          Ok(socket) => {
+            pg_config.connect_raw(socket, tokio_postgres::NoTls).await?
+          }
+          Err(err) => {
+            pg_config
+              .connect_raw(
+                FailedSocket(format!("Hyperdrive connect: {err}")),
+                tokio_postgres::NoTls,
+              )
+              .await?
+          }
+        };
         Ok((client, spawn_connection(connection)))
       } else {
         // A failure to connect is returned by the socket's first read, so it
@@ -529,7 +488,7 @@ impl AsyncRead for FailedSocket {
     _: &mut Context<'_>,
     _: &mut ReadBuf<'_>,
   ) -> Poll<io::Result<()>> {
-    Poll::Ready(Err(io_error(self.0.clone())))
+    Poll::Ready(Err(io::Error::other(self.0.clone())))
   }
 }
 
@@ -539,202 +498,20 @@ impl AsyncWrite for FailedSocket {
     _: &mut Context<'_>,
     _: &[u8],
   ) -> Poll<io::Result<usize>> {
-    Poll::Ready(Err(io_error(self.0.clone())))
+    Poll::Ready(Err(io::Error::other(self.0.clone())))
   }
 
   fn poll_flush(
     self: Pin<&mut Self>,
     _: &mut Context<'_>,
   ) -> Poll<io::Result<()>> {
-    Poll::Ready(Err(io_error(self.0.clone())))
+    Poll::Ready(Err(io::Error::other(self.0.clone())))
   }
 
   fn poll_shutdown(
     self: Pin<&mut Self>,
     _: &mut Context<'_>,
   ) -> Poll<io::Result<()>> {
-    Poll::Ready(Ok(()))
-  }
-}
-
-/// A socket from the Hyperdrive binding's `connect()`, read and written
-/// through its `readable` and `writable` streams.
-struct HyperdriveSocket {
-  /// Set when the socket could not be opened; returned from the first read or
-  /// write, so the failure surfaces as the connection's error.
-  error: Option<String>,
-  socket: JsValue,
-  reader: JsValue,
-  writer: JsValue,
-  read: Option<JsFuture>,
-  /// Bytes of the last chunk read that didn't fit the caller's buffer.
-  unread: Vec<u8>,
-  write: Option<JsFuture>,
-}
-
-fn call(target: &JsValue, method: &str) -> Result<JsValue, JsValue> {
-  Reflect::get(target, &method.into())?
-    .dyn_into::<Function>()?
-    .call0(target)
-}
-
-fn call1(
-  target: &JsValue,
-  method: &str,
-  arg: &JsValue,
-) -> Result<JsValue, JsValue> {
-  Reflect::get(target, &method.into())?
-    .dyn_into::<Function>()?
-    .call1(target, arg)
-}
-
-fn call2(
-  target: &JsValue,
-  method: &str,
-  a: &JsValue,
-  b: &JsValue,
-) -> Result<JsValue, JsValue> {
-  Reflect::get(target, &method.into())?
-    .dyn_into::<Function>()?
-    .call2(target, a, b)
-}
-
-fn io_error(err: impl Into<String>) -> io::Error {
-  io::Error::other(err.into())
-}
-
-fn promise(value: Result<JsValue, JsValue>) -> io::Result<JsFuture> {
-  let promise = value.map_err(|err| io_error(js_error(err)))?;
-  Ok(JsFuture::from(js_sys::Promise::from(promise)))
-}
-
-impl HyperdriveSocket {
-  /// The socket of a new Hyperdrive connection, with its reader and writer.
-  fn connect() -> Result<[JsValue; 3], String> {
-    let env = env().ok_or("no worker env")?;
-    let binding = Reflect::get(&env, &"HYPERDRIVE".into()).map_err(js_error)?;
-    let socket = in_current(|| call(&binding, "connect")).map_err(js_error)?;
-    let readable =
-      Reflect::get(&socket, &"readable".into()).map_err(js_error)?;
-    let writable =
-      Reflect::get(&socket, &"writable".into()).map_err(js_error)?;
-    let reader = call(&readable, "getReader").map_err(js_error)?;
-    let writer = call(&writable, "getWriter").map_err(js_error)?;
-    Ok([socket, reader, writer])
-  }
-
-  fn open() -> Self {
-    let (error, [socket, reader, writer]) = match Self::connect() {
-      Ok(socket) => (None, socket),
-      Err(err) => (
-        Some(format!("Hyperdrive connect: {err}")),
-        [JsValue::UNDEFINED, JsValue::UNDEFINED, JsValue::UNDEFINED],
-      ),
-    };
-    Self {
-      error,
-      socket,
-      reader,
-      writer,
-      read: None,
-      unread: Vec::new(),
-      write: None,
-    }
-  }
-
-  fn check(&self) -> io::Result<()> {
-    match &self.error {
-      Some(err) => Err(io_error(err.clone())),
-      None => Ok(()),
-    }
-  }
-
-  /// Waits for the last write to be accepted by the stream.
-  fn poll_write_done(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-    if let Some(write) = &mut self.write {
-      let result = ready!(Pin::new(write).poll(cx));
-      self.write = None;
-      result.map_err(|err| io_error(js_error(err)))?;
-    }
-    Poll::Ready(Ok(()))
-  }
-}
-
-// A read left pending holds the waker of the task that polled it, and through
-// it the request's runtime, so the socket is closed to settle it.
-impl Drop for HyperdriveSocket {
-  fn drop(&mut self) {
-    let _ = call(&self.socket, "close");
-  }
-}
-
-impl AsyncRead for HyperdriveSocket {
-  fn poll_read(
-    mut self: Pin<&mut Self>,
-    cx: &mut Context<'_>,
-    buf: &mut ReadBuf<'_>,
-  ) -> Poll<io::Result<()>> {
-    self.check()?;
-    loop {
-      if !self.unread.is_empty() {
-        let n = self.unread.len().min(buf.remaining());
-        buf.put_slice(&self.unread[..n]);
-        self.unread.drain(..n);
-        return Poll::Ready(Ok(()));
-      }
-
-      if self.read.is_none() {
-        self.read = Some(promise(call(&self.reader, "read"))?);
-      }
-      let result = ready!(Pin::new(self.read.as_mut().unwrap()).poll(cx));
-      self.read = None;
-      let chunk = result.map_err(|err| io_error(js_error(err)))?;
-
-      let done = Reflect::get(&chunk, &"done".into())
-        .map_err(|err| io_error(js_error(err)))?;
-      if done.is_truthy() {
-        // End of stream: returning without filling `buf` signals EOF.
-        return Poll::Ready(Ok(()));
-      }
-      let value = Reflect::get(&chunk, &"value".into())
-        .map_err(|err| io_error(js_error(err)))?;
-      self.unread = Uint8Array::new(&value).to_vec();
-    }
-  }
-}
-
-impl AsyncWrite for HyperdriveSocket {
-  fn poll_write(
-    mut self: Pin<&mut Self>,
-    cx: &mut Context<'_>,
-    buf: &[u8],
-  ) -> Poll<io::Result<usize>> {
-    self.check()?;
-    ready!(self.poll_write_done(cx))?;
-    // `Uint8Array::from` copies `buf`, so the stream never holds a view into
-    // wasm memory. Writes queue in order; the next write, flush or shutdown
-    // waits for this one.
-    let chunk = Uint8Array::from(buf);
-    self.write = Some(promise(call1(&self.writer, "write", &chunk))?);
-    Poll::Ready(Ok(buf.len()))
-  }
-
-  fn poll_flush(
-    mut self: Pin<&mut Self>,
-    cx: &mut Context<'_>,
-  ) -> Poll<io::Result<()>> {
-    self.check()?;
-    self.poll_write_done(cx)
-  }
-
-  fn poll_shutdown(
-    mut self: Pin<&mut Self>,
-    cx: &mut Context<'_>,
-  ) -> Poll<io::Result<()>> {
-    self.check()?;
-    ready!(self.poll_write_done(cx))?;
-    // Closing is best-effort: the connection is done either way.
-    let _ = call(&self.writer, "close");
     Poll::Ready(Ok(()))
   }
 }
