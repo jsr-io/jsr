@@ -197,16 +197,12 @@ pub fn rewrite_npm_and_jsr_specifier(specifier: &str) -> Option<String> {
   }
 }
 
-/// Rewrites the static prefix of a template literal specifier, like
-/// `jsr:@std/path@1/` in `` import(`jsr:@std/path@1/${name}`) ``.
 pub fn rewrite_template_prefix(prefix: &str) -> Option<String> {
   let package = prefix.strip_suffix('/')?;
   rewrite_npm_and_jsr_specifier(package)
     .map(|rewritten| format!("{rewritten}/"))
 }
 
-/// Rewrites the specifiers of the `@jsxImportSource` and
-/// `@jsxImportSourceTypes` pragmas in a comment.
 pub fn rewrite_jsx_import_source_pragmas(comment: &str) -> Option<String> {
   const PRAGMA: &str = "@jsxImportSource";
   let mut result = String::with_capacity(comment.len());
