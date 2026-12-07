@@ -20,6 +20,7 @@ use deno_ast::swc::ecma_visit::VisitWith;
 
 use super::specifiers::RewriteKind;
 use super::specifiers::SpecifierRewriter;
+use super::specifiers::rewrite_template_prefix;
 
 pub struct ImportRewriteTransformer<'a> {
   pub specifier_rewriter: SpecifierRewriter<'a>,
@@ -94,6 +95,22 @@ impl VisitMut for ImportRewriteTransformer<'_> {
           spread: None,
           expr: Box::new(replacer),
         };
+      }
+    } else if is_import
+      && let Some(arg) = node.args.first_mut()
+      && arg.spread.is_none()
+      && let Expr::Tpl(tpl) = &mut *arg.expr
+      && let Some(quasi) = tpl.quasis.first_mut()
+      && let Some(value) = quasi.cooked.as_ref().and_then(|c| c.as_str())
+    {
+      let rewritten = if tpl.exprs.is_empty() {
+        self.specifier_rewriter.rewrite(value, self.kind)
+      } else {
+        rewrite_template_prefix(value)
+      };
+      if let Some(rewritten) = rewritten {
+        quasi.raw = rewritten.clone().into();
+        quasi.cooked = Some(rewritten.into());
       }
     }
   }

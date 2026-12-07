@@ -12,12 +12,14 @@ use deno_ast::SourceMapOption;
 use deno_ast::TranspileOptions;
 use deno_ast::emit;
 use deno_ast::fold_program;
+use deno_ast::swc::common::comments::SingleThreadedComments;
 use deno_ast::swc::ecma_visit::VisitMutWith;
 use deno_graph::FastCheckTypeModule;
 use url::Url;
 
 use crate::import_transform::ImportRewriteTransformer;
 use crate::specifiers::relative_import_specifier;
+use crate::specifiers::rewrite_jsx_import_source_pragmas;
 
 use super::specifiers::RewriteKind;
 use super::specifiers::SpecifierRewriter;
@@ -50,6 +52,7 @@ pub fn transpile_to_js(
   assert_eq!(1, source.range().start.as_byte_pos().0);
   // we need the comments to be mutable, so make it single threaded
   let comments = source.comments().as_single_threaded();
+  rewrite_jsx_import_source_comments(&comments);
   source.globals().with(|marks| {
     let mut import_rewrite_transformer = ImportRewriteTransformer {
       specifier_rewriter,
@@ -97,6 +100,7 @@ pub fn transpile_to_dts(
   let source_map = SourceMap::single(file_name, source.text().to_string());
 
   let comments = dts.comments.as_single_threaded();
+  rewrite_jsx_import_source_comments(&comments);
 
   let mut program = dts.program.clone();
 
@@ -108,6 +112,15 @@ pub fn transpile_to_dts(
 
   let emitted = emit((&program).into(), &comments, &source_map, &emit_options)?;
   Ok(finish_emit(emitted, basename))
+}
+
+fn rewrite_jsx_import_source_comments(comments: &SingleThreadedComments) {
+  let (mut leading, mut trailing) = comments.borrow_all_mut();
+  for comment in leading.values_mut().chain(trailing.values_mut()).flatten() {
+    if let Some(text) = rewrite_jsx_import_source_pragmas(&comment.text) {
+      comment.text = text.into();
+    }
+  }
 }
 
 fn source_map_option(source_maps: bool) -> SourceMapOption {

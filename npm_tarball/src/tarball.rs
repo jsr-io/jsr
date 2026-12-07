@@ -16,6 +16,7 @@ use deno_graph::ModuleSpecifier;
 use deno_graph::PositionRange;
 use deno_graph::Resolution;
 use deno_graph::analysis::DependencyDescriptor;
+use deno_graph::analysis::DynamicTemplatePart;
 use deno_graph::analysis::ModuleInfo;
 use deno_graph::ast::EsParser;
 use deno_graph::ast::ParseOptions;
@@ -40,6 +41,8 @@ use crate::specifiers::follow_specifier;
 use crate::specifiers::jsr_to_npm_package_name;
 use crate::specifiers::relative_import_specifier;
 use crate::specifiers::rewrite_file_specifier;
+use crate::specifiers::rewrite_npm_and_jsr_specifier;
+use crate::specifiers::rewrite_template_prefix;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DependencyKind {
@@ -540,7 +543,37 @@ fn rewrite_specifiers(
             add_text_change(&mut text_changes, specifier, &desc.argument_range);
           }
         }
-        deno_graph::analysis::DynamicArgument::Template(_) => {}
+        deno_graph::analysis::DynamicArgument::Template(parts) => {
+          if let [DynamicTemplatePart::String { value: specifier }] =
+            parts.as_slice()
+          {
+            if let Some(specifier) = specifier_rewriter.rewrite(specifier, kind)
+            {
+              add_text_change(
+                &mut text_changes,
+                specifier,
+                &desc.argument_range,
+              );
+            }
+          } else if let Some(DynamicTemplatePart::String { value: prefix }) =
+            parts.first()
+            && let Some(new_text) = rewrite_template_prefix(prefix)
+          {
+            let start = desc
+              .argument_range
+              .start
+              .as_source_pos(source_text_info)
+              .as_byte_index(file_start_pos)
+              + 1;
+            let end = start + prefix.len();
+            if source_text_info.text_str().get(start..end) == Some(prefix) {
+              text_changes.push(TextChange {
+                new_text,
+                range: start..end,
+              });
+            }
+          }
+        }
         deno_graph::analysis::DynamicArgument::Expr => {}
       },
     }
@@ -606,6 +639,18 @@ fn rewrite_specifiers(
       specifier_rewriter.rewrite(&s.specifier.text, RewriteKind::Declaration)
     {
       add_text_change(&mut text_changes, specifier, &s.specifier.range);
+    }
+  }
+
+  for s in [
+    &module_info.jsx_import_source,
+    &module_info.jsx_import_source_types,
+  ]
+  .into_iter()
+  .flatten()
+  {
+    if let Some(specifier) = rewrite_npm_and_jsr_specifier(&s.text) {
+      add_text_change(&mut text_changes, specifier, &s.range);
     }
   }
 

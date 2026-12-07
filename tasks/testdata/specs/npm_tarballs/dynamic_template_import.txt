@@ -1,0 +1,73 @@
+# mod.ts
+export async function load(name: string): Promise<unknown> {
+  await import(`jsr:@std/path@^1.0.0/${name}`);
+  await import(`npm:lodash@^4.17.0/${name}`);
+  await import(`npm:lodash@^4.17.0`);
+  return await import(`./locales/${name}.js`);
+}
+
+# jsr.json
+{
+  "name": "@scope/foo",
+  "version": "0.0.1",
+  "exports": {
+    ".": "./mod.ts"
+  }
+}
+
+# npm:lodash@^4.17.0
+<external>
+
+# output
+== /_dist/mod.d.ts ==
+export declare function load(name: string): Promise<unknown>;
+//# sourceMappingURL=mod.d.ts.map
+
+== /_dist/mod.d.ts.map ==
+{"version":3,"file":"mod.d.ts","sources":["../mod.ts"],"names":[],"mappings":"AAAA,OAAO,iBAAe,KAAK,MAAM,MAAM,GAAG,QAAQ,OAAO"}
+
+== /jsr.json ==
+{
+  "name": "@scope/foo",
+  "version": "0.0.1",
+  "exports": {
+    ".": "./mod.ts"
+  }
+}
+
+== /mod.js ==
+export async function load(name) {
+  await import(`@jsr/std__path/${name}`);
+  await import(`lodash/${name}`);
+  await import(`lodash`);
+  return await import(`./locales/${name}.js`);
+}
+//# sourceMappingURL=mod.js.map
+
+== /mod.js.map ==
+{"version":3,"file":"mod.js","sources":["./mod.ts"],"names":[],"mappings":"AAAA,OAAO,eAAe,KAAK,IAAY;EACrC,MAAM,MAAM,CAAC,CAAC,eAAqB,EAAE,MAAM;EAC3C,MAAM,MAAM,CAAC,CAAC,OAAmB,EAAE,MAAM;EACzC,MAAM,MAAM,CAAC,CAAC,MAAkB,CAAC;EACjC,OAAO,MAAM,MAAM,CAAC,CAAC,UAAU,EAAE,KAAK,GAAG,CAAC;AAC5C"}
+
+== /mod.ts ==
+export async function load(name: string): Promise<unknown> {
+  await import(`@jsr/std__path/${name}`);
+  await import(`lodash/${name}`);
+  await import(`lodash`);
+  return await import(`./locales/${name}.js`);
+}
+
+== /package.json ==
+{
+  "name": "@jsr/scope__foo",
+  "version": "0.0.1",
+  "homepage": "http://jsr.test/@scope/foo",
+  "type": "module",
+  "dependencies": {},
+  "exports": {
+    ".": {
+      "types": "./_dist/mod.d.ts",
+      "default": "./mod.js"
+    }
+  },
+  "_jsr_revision": 0
+}
+
