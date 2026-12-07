@@ -11,7 +11,6 @@ use shared::ids::{PackageName, ScopeName, Version};
 use shared::models::{GithubRepository, ReadmeSource, RuntimeCompat};
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::io::Read;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -95,6 +94,42 @@ fn listing_rows_exceed_limit(
   false
 }
 
+struct CodeBlockAdapter;
+
+impl comrak::adapters::SyntaxHighlighterAdapter for CodeBlockAdapter {
+  fn write_highlighted(
+    &self,
+    output: &mut dyn std::fmt::Write,
+    _lang: Option<&str>,
+    code: &str,
+  ) -> std::fmt::Result {
+    comrak::html::escape(output, code)
+  }
+
+  fn write_pre_tag(
+    &self,
+    output: &mut dyn std::fmt::Write,
+    attributes: std::collections::HashMap<&'static str, Cow<'_, str>>,
+  ) -> std::fmt::Result {
+    comrak::html::write_opening_tag(output, "pre", attributes)
+  }
+
+  fn write_code_tag(
+    &self,
+    output: &mut dyn std::fmt::Write,
+    mut attributes: std::collections::HashMap<&'static str, Cow<'_, str>>,
+  ) -> std::fmt::Result {
+    let lang = attributes.remove("class").and_then(|class| {
+      let lang = class.strip_prefix("language-")?.split(',').next()?.trim();
+      (!lang.is_empty()).then(|| lang.to_string())
+    });
+    if let Some(lang) = lang {
+      attributes.insert("data-lang", Cow::Owned(lang));
+    }
+    comrak::html::write_opening_tag(output, "code", attributes)
+  }
+}
+
 thread_local! {
   static CURRENT_FILE: RefCell<Option<Option<ShortPath>>> = const { RefCell::new(None) };
   static URL_REWRITER: RefCell<Option<URLRewriter>> = const { RefCell::new(None) };
@@ -172,7 +207,7 @@ lazy_static::lazy_static! {
       .url_relative(ammonia::UrlRelative::Custom(Box::new(
         AmmoniaRelativeUrlEvaluator(),
       )))
-      .add_allowed_classes("span", crate::tree_sitter::CLASSES);
+      .add_tag_attributes("code", ["data-lang"]);
 
     ammonia_builder
   };
@@ -340,14 +375,15 @@ static WEB_TYPES: OnceLock<
 fn deserialize_doc_nodes_v2(
   bytes: &[u8],
 ) -> Result<ParseOutput, DocNodeCacheError> {
-  let mut decoder = GzDecoder::new(bytes);
-  let mut decompressed = Vec::new();
-  decoder
-    .read_to_end(&mut decompressed)
-    .map_err(DocNodeCacheError::Decompress)?;
-  let stored: shared::docs::StoredDocNodes =
-    rmp_serde::from_slice(&decompressed)
-      .map_err(|e| DocNodeCacheError::Deserialize(e.to_string()))?;
+  let decoder = std::io::BufReader::new(GzDecoder::new(bytes));
+  let stored: shared::docs::StoredDocNodes = rmp_serde::from_read(decoder)
+    .map_err(|e| match e {
+      rmp_serde::decode::Error::InvalidMarkerRead(e)
+      | rmp_serde::decode::Error::InvalidDataRead(e) => {
+        DocNodeCacheError::Decompress(e)
+      }
+      e => DocNodeCacheError::Deserialize(e.to_string()),
+    })?;
   if stored.version != shared::docs::DOC_NODES_VERSION {
     return Err(DocNodeCacheError::UnsupportedVersion(stored.version));
   }
@@ -459,20 +495,8 @@ async fn download_doc_nodes_sized(
 #[allow(clippy::too_many_arguments)]
 #[instrument(
   name = "get_generate_ctx",
-  skip(
-    documents_by_url,
-    main_entrypoint,
-    rewrite_map,
-    scope,
-    package,
-    version,
-    version_is_latest,
-    has_readme,
-    runtime_compat,
-    has_create_export,
-    registry_url,
-    diff
-  )
+  skip_all,
+  fields(doc_base = %doc_base, github_repository = ?github_repository)
 )]
 pub fn get_generate_ctx(
   doc_base: String,
@@ -497,7 +521,7 @@ pub fn get_generate_ctx(
     get_url_rewriter(url_rewriter_base, github_repository, has_readme);
 
   let markdown_renderer = deno_doc::html::comrak::create_renderer(
-    Some(Arc::new(super::tree_sitter::ComrakAdapter::new(false))),
+    Some(Arc::new(CodeBlockAdapter)),
     Some(Box::new(match_node_value)),
     Some(Box::new(|html| AMMONIA.clean(&html).to_string())),
   );
@@ -722,27 +746,35 @@ fn resolve_doc_node_references(
   }
 
   let mut nodes = Vec::new();
-  for decl in &node.declarations {
-    if let Some(reference) = decl.reference_def() {
-      nodes.extend(
-        ctx
-          .resolve_reference(node.parent.as_deref(), &reference.target)
-          .map(|resolved| resolved.into_owned()),
-      );
+  let mut seen_targets = std::collections::HashSet::new();
+  let mut pending = vec![node];
+  while let Some(node) = pending.pop() {
+    for decl in &node.declarations {
+      if let Some(reference) = decl.reference_def()
+        && seen_targets.insert(reference.target.clone())
+      {
+        pending.extend(
+          ctx
+            .resolve_reference(node.parent.as_deref(), &reference.target)
+            .map(|resolved| resolved.into_owned()),
+        );
+      }
     }
-  }
 
-  let non_reference_decls = node
-    .declarations
-    .iter()
-    .filter(|decl| decl.reference_def().is_none())
-    .cloned()
-    .collect::<Vec<_>>();
-  if !non_reference_decls.is_empty() {
-    let mut stripped = node;
-    std::sync::Arc::make_mut(&mut stripped.inner).declarations =
-      non_reference_decls;
-    nodes.push(stripped);
+    let non_reference_decls = node
+      .declarations
+      .iter()
+      .filter(|decl| decl.reference_def().is_none())
+      .cloned()
+      .collect::<Vec<_>>();
+    if non_reference_decls.len() == node.declarations.len() {
+      nodes.push(node);
+    } else if !non_reference_decls.is_empty() {
+      let mut stripped = node;
+      std::sync::Arc::make_mut(&mut stripped.inner).declarations =
+        non_reference_decls;
+      nodes.push(stripped);
+    }
   }
 
   nodes
@@ -1024,6 +1056,11 @@ fn generate_symbol_page(
       }
     }
     std::sync::Arc::make_mut(&mut merged.inner).declarations = declarations;
+    if merged.namespace_children.is_none() {
+      merged.namespace_children = doc_nodes
+        .iter()
+        .find_map(|node| node.namespace_children.clone());
+    }
     merged
   };
 
@@ -1062,7 +1099,7 @@ pub fn render_markdown_file(
   path: &str,
 ) -> Option<String> {
   let renderer = deno_doc::html::comrak::create_renderer(
-    Some(Arc::new(super::tree_sitter::ComrakAdapter::new(false))),
+    Some(Arc::new(CodeBlockAdapter)),
     Some(Box::new(match_node_value)),
     Some(Box::new(|html| AMMONIA.clean(&html).to_string())),
   );
@@ -1313,6 +1350,179 @@ mod tests {
   use shared::ids::{PackageName, ScopeName, Version};
   use shared::models::GithubRepository;
 
+  async fn symbol_docs(
+    files: &[(&str, &str)],
+    symbol: &str,
+  ) -> Option<GeneratedDocsOutput> {
+    use deno_graph::source::MemoryLoader;
+    use deno_graph::source::Source;
+
+    let loader = MemoryLoader::new(
+      files
+        .iter()
+        .map(|(specifier, content)| {
+          (
+            specifier.to_string(),
+            Source::Module {
+              specifier: specifier.to_string(),
+              maybe_headers: None,
+              content: content.to_string(),
+            },
+          )
+        })
+        .collect(),
+      vec![],
+    );
+    let main = ModuleSpecifier::parse(files[0].0).unwrap();
+    let analyzer = deno_graph::ast::CapturingModuleAnalyzer::default();
+    let mut graph = deno_graph::ModuleGraph::new(deno_graph::GraphKind::All);
+    graph
+      .build(
+        vec![main.clone()],
+        vec![],
+        &loader,
+        deno_graph::BuildOptions {
+          module_analyzer: &analyzer,
+          ..Default::default()
+        },
+      )
+      .await;
+    graph.valid().unwrap();
+
+    let doc_nodes =
+      shared::docs::generate_docs(vec![main.clone()], &graph, &analyzer)
+        .unwrap();
+    render_symbol_docs(doc_nodes, main, symbol)
+  }
+
+  fn render_symbol_docs(
+    doc_nodes: ParseOutput,
+    main: ModuleSpecifier,
+    symbol: &str,
+  ) -> Option<GeneratedDocsOutput> {
+    let mut rewrite_map = IndexMap::new();
+    rewrite_map.insert(main.clone(), ".".to_string());
+    let ctx = get_generate_ctx(
+      "/@scope/foo/1.2.3".to_string(),
+      doc_nodes,
+      Some(main.clone()),
+      rewrite_map,
+      ScopeName::try_from("scope").unwrap(),
+      PackageName::try_from("foo").unwrap(),
+      Version::try_from("1.2.3").unwrap(),
+      true,
+      None,
+      false,
+      RuntimeCompat {
+        browser: None,
+        deno: None,
+        node: None,
+        workerd: None,
+        bun: None,
+      },
+      false,
+      "http://jsr.test".to_string(),
+      None,
+    );
+    render_docs_html(
+      &ctx,
+      DocsRequest::Symbol(main, symbol.to_string()),
+      None,
+      ReadmeSource::Readme,
+    )
+    .unwrap()
+  }
+
+  #[tokio::test]
+  async fn symbol_reexported_through_two_star_exports() {
+    let output = symbol_docs(
+      &[
+        (
+          "file:///mod.ts",
+          "export * from \"./types.ts\";\nexport * from \"./parse.ts\";\n",
+        ),
+        (
+          "file:///types.ts",
+          "/** parse options interface */\nexport interface ParseOptions {\n  strict?: boolean;\n}\n",
+        ),
+        (
+          "file:///parse.ts",
+          "import type { ParseOptions } from \"./types.ts\";\nexport type { ParseOptions } from \"./types.ts\";\n\n/** parse function */\nexport function parse(input: string, options?: ParseOptions): string {\n  return options?.strict ? input : input.trim();\n}\n",
+        ),
+      ],
+      "ParseOptions",
+    )
+    .await;
+    let Some(GeneratedDocsOutput::Docs(GeneratedDocs {
+      main: GeneratedDocsContent::Symbol(symbol),
+      ..
+    })) = output
+    else {
+      panic!("expected a symbol page");
+    };
+    let main = serde_json::to_string(&symbol).unwrap();
+    assert!(main.contains("parse options interface"), "{main}");
+  }
+
+  #[test]
+  fn namespace_import_exported_alongside_same_named_type() {
+    let location = |line: usize| {
+      serde_json::json!({
+        "filename": "file:///mod.ts",
+        "line": line,
+        "col": 0,
+        "byteIndex": 0,
+      })
+    };
+    let doc_nodes: ParseOutput = serde_json::from_value(serde_json::json!({
+      "file:///mod.ts": {
+        "symbols": [
+          {
+            "name": "Point",
+            "declarations": [{
+              "location": location(1),
+              "declarationKind": "export",
+              "kind": "typeAlias",
+              "def": {
+                "tsType": { "repr": "number", "kind": "keyword", "value": "number" },
+              },
+            }],
+          },
+          {
+            "name": "Point",
+            "declarations": [{
+              "location": location(0),
+              "declarationKind": "export",
+              "kind": "namespace",
+              "def": {
+                "elements": [{
+                  "name": "origin",
+                  "declarations": [{
+                    "location": location(2),
+                    "declarationKind": "export",
+                    "kind": "variable",
+                    "def": { "kind": "const" },
+                  }],
+                }],
+              },
+            }],
+          },
+        ],
+      },
+    }))
+    .unwrap();
+    let main = ModuleSpecifier::parse("file:///mod.ts").unwrap();
+    let Some(GeneratedDocsOutput::Docs(GeneratedDocs {
+      main: GeneratedDocsContent::Symbol(symbol),
+      ..
+    })) = render_symbol_docs(doc_nodes, main, "Point")
+    else {
+      panic!("expected a symbol page");
+    };
+    let main = serde_json::to_string(&symbol).unwrap();
+    assert!(main.contains("origin"), "{main}");
+  }
+
   #[test]
   fn one_module_under_the_per_module_limit_is_allowed() {
     // The common case: a single entrypoint, however symbol-heavy, is capped by
@@ -1402,8 +1612,36 @@ mod tests {
       html.contains(r#"src="/@scope/pkg/1.0.0/docs/image.png""#),
       "{html}"
     );
-    // code fences go through the tree-sitter highlighter
-    assert!(html.contains("<span class="), "{html}");
+    assert!(
+      html.contains(
+        r#"<pre class="highlight"><code data-lang="ts">const x: number = 1;
+</code>"#
+      ),
+      "{html}"
+    );
+  }
+
+  #[test]
+  fn code_blocks_carry_their_language_for_the_frontend() {
+    let html = render_markdown_file(
+      "```ts, no-eval\nconst s = \"<a & 'b'>\";\n```\n\n```\nplain\n```\n",
+      &ScopeName::new("scope".to_string()).unwrap(),
+      &PackageName::new("pkg".to_string()).unwrap(),
+      &Version::new("1.0.0").unwrap(),
+      None,
+      "/README.md",
+    )
+    .unwrap();
+    assert!(
+      html.contains(
+        r#"<pre class="highlight"><code data-lang="ts">const s = "&lt;a &amp; 'b'&gt;";"#
+      ),
+      "{html}"
+    );
+    assert!(
+      html.contains(r#"<pre class="highlight"><code>plain"#),
+      "{html}"
+    );
   }
 
   #[test]

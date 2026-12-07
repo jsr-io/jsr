@@ -9,9 +9,7 @@ use axum::routing::delete;
 use axum::routing::get;
 use axum::routing::patch;
 use axum::routing::post;
-use bytes::Bytes;
 use chrono::Utc;
-use comrak::adapters::SyntaxHighlighterAdapter;
 use deno_ast::MediaType;
 use deno_ast::ModuleSpecifier;
 use deno_error::JsErrorBox;
@@ -46,6 +44,7 @@ use std::collections::HashSet;
 use std::io;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use tracing::Instrument;
@@ -100,6 +99,7 @@ use super::ApiPublishingTask;
 use super::ApiSource;
 use super::ApiSourceDirEntry;
 use super::ApiSourceDirEntryKind;
+use super::ApiSourceLink;
 use super::ApiUpdatePackageGithubRepositoryRequest;
 use shared::db::CreatePackageResult;
 use shared::db::CreatePublishingTaskResult;
@@ -769,7 +769,7 @@ async fn update_description(
 }
 
 #[allow(clippy::too_many_arguments)]
-#[instrument(skip(db, scope, package, github_oauth2_client, req), err, fields(repo.owner = req.owner, repo.name = req.name))]
+#[instrument(skip(db, scope, package, github_oauth2_client, req), fields(repo.owner = req.owner, repo.name = req.name))]
 async fn update_github_repository(
   actor_id: &Uuid,
   is_sudo: bool,
@@ -1148,9 +1148,10 @@ pub async fn version_publish_handler(
     if let Some(tarball_hash) = access_restriction.tarball_hash
       && tarball_hash != hash
     {
-      error!(
+      tracing::warn!(
         "Tarball hash mismatch: expected {}, got {}",
-        tarball_hash, hash
+        tarball_hash,
+        hash
       );
       return Err(ApiError::MissingPermission);
     }
@@ -1900,6 +1901,22 @@ pub async fn get_docs_search_structured_handler(
   Ok(search)
 }
 
+const SOURCE_VIEW_MAX_BYTES: usize = 512 * 1024;
+
+fn trim_source_view(text: &str, max_bytes: usize) -> &str {
+  if text.len() <= max_bytes {
+    return text;
+  }
+  let mut end = max_bytes;
+  while !text.is_char_boundary(end) {
+    end -= 1;
+  }
+  match text[..end].rfind('\n') {
+    Some(newline) => &text[..=newline],
+    None => &text[..end],
+  }
+}
+
 #[instrument(
   name = "GET /api/scopes/:scope/packages/:package/versions/:version/source",
   skip(req),
@@ -1974,47 +1991,34 @@ pub async fn get_source_handler(
 
   let source = if let Some(file) = file {
     let size = file.len();
+    let text = std::str::from_utf8(&file).ok();
+    let truncated = text.is_some_and(|text| text.len() > SOURCE_VIEW_MAX_BYTES);
+    let text = text.map(|text| trim_source_view(text, SOURCE_VIEW_MAX_BYTES));
 
-    let view = if let Ok(file) = String::from_utf8(file.to_vec()) {
-      let links = source_specifier_links(
-        &scope,
-        &package,
-        &version.version,
-        &path,
-        &file,
-        buckets,
-        req.data::<crate::object_cache::ObjectCache>().unwrap(),
-        req.data::<RegistryUrl>().unwrap().0.as_str(),
-      )
-      .await;
-
-      let mut adapter = crate::tree_sitter::ComrakAdapter::new(true);
-      adapter.links = links;
-      let highlighter = deno_doc::html::comrak::ComrakHighlightWrapperAdapter(
-        Some(Arc::new(adapter)),
-      );
-
-      let mut out = String::new();
-      highlighter.write_pre_tag(&mut out, Default::default())?;
-      highlighter.write_code_tag(&mut out, Default::default())?;
-      highlighter.write_highlighted(
-        &mut out,
-        path_buf
-          .extension()
-          .map(|ext| ext.to_string_lossy())
-          .as_deref()
-          .map(|ext| match ext {
-            "mts" | "cts" => "ts",
-            "mjs" | "cjs" => "js",
-            ext => ext,
-          }),
-        &file,
-      )?;
-      out.push_str("</code></pre>");
-
-      Some(out)
-    } else {
-      None
+    let links = match text {
+      Some(text) => {
+        let mut links = source_specifier_links(
+          &scope,
+          &package,
+          &version.version,
+          &path,
+          text,
+          buckets,
+          req.data::<crate::object_cache::ObjectCache>().unwrap(),
+          req.data::<RegistryUrl>().unwrap().0.as_str(),
+        )
+        .await;
+        links.retain(|link| link.range.end <= text.len());
+        crate::source_links::to_utf16_ranges(text, links)
+          .into_iter()
+          .map(|link| ApiSourceLink {
+            start: link.range.start,
+            end: link.range.end,
+            href: link.href,
+          })
+          .collect()
+      }
+      None => Vec::new(),
     };
 
     // Markdown files additionally get a rendered form so the frontend can
@@ -2023,7 +2027,7 @@ pub async fn get_source_handler(
       .extension()
       .is_some_and(|ext| matches!(&*ext.to_string_lossy(), "md" | "markdown"))
     {
-      std::str::from_utf8(&file).ok().and_then(|md| {
+      text.and_then(|md| {
         crate::docs::render_markdown_file(
           md,
           &scope,
@@ -2039,8 +2043,10 @@ pub async fn get_source_handler(
 
     ApiSource::File {
       size,
-      view,
+      content: text.map(str::to_owned),
+      links,
       rendered,
+      truncated,
     }
   } else {
     let files = db
@@ -2116,7 +2122,7 @@ async fn source_specifier_links(
   buckets: &Buckets,
   object_cache: &crate::object_cache::ObjectCache,
   registry_url: &str,
-) -> Vec<crate::tree_sitter::SourceLink> {
+) -> Vec<crate::source_links::SourceLink> {
   if !crate::source_links::is_module_path(path) {
     return Vec::new();
   }
@@ -2536,12 +2542,12 @@ pub struct RegistryMetadataCache {
   /// `<version>_meta.json`. Published once and never rewritten (it goes up with
   /// `CACHE_CONTROL_IMMUTABLE`), so the only reason to expire it is to give the
   /// memory back.
-  version: moka::sync::Cache<Arc<str>, Bytes>,
+  version: moka::sync::Cache<Arc<str>, Arc<[u8]>>,
   /// `meta.json`, the package's version list. Rewritten by every publish, and
   /// it decides which version a `jsr:` range resolves to — so it is held only
   /// briefly, and a newly published version starts being picked up within
   /// [`PACKAGE_METADATA_TTL`].
-  package: moka::sync::Cache<Arc<str>, Bytes>,
+  package: moka::sync::Cache<Arc<str>, Arc<[u8]>>,
 }
 
 /// Ceiling on the metadata held in memory. Documents average ~12KB, so this is
@@ -2567,10 +2573,12 @@ const VERSION_METADATA_TTL: std::time::Duration =
 
 impl RegistryMetadataCache {
   pub fn new() -> Self {
-    fn build(ttl: std::time::Duration) -> moka::sync::Cache<Arc<str>, Bytes> {
+    fn build(
+      ttl: std::time::Duration,
+    ) -> moka::sync::Cache<Arc<str>, Arc<[u8]>> {
       moka::sync::Cache::builder()
         .max_capacity(REGISTRY_METADATA_CACHE_BYTES)
-        .weigher(|_key: &Arc<str>, value: &Bytes| {
+        .weigher(|_key: &Arc<str>, value: &Arc<[u8]>| {
           value.len().try_into().unwrap_or(u32::MAX)
         })
         .time_to_live(ttl)
@@ -2593,7 +2601,7 @@ impl RegistryMetadataCache {
     kind: MetadataKind,
     path: Arc<str>,
     bucket: &shared::s3::BucketWithQueue,
-  ) -> Result<Option<Bytes>, shared::s3::S3Error> {
+  ) -> Result<Option<Arc<[u8]>>, shared::s3::S3Error> {
     let cache = match kind {
       MetadataKind::Version => &self.version,
       MetadataKind::Package => &self.package,
@@ -2601,7 +2609,10 @@ impl RegistryMetadataCache {
     if let Some(hit) = cache.get(&path) {
       return Ok(Some(hit));
     }
-    let bytes = bucket.download(path.clone()).await?;
+    let bytes = bucket
+      .download(path.clone())
+      .await?
+      .map(|bytes| Arc::<[u8]>::from(&*bytes));
     if let Some(bytes) = &bytes {
       cache.insert(path, bytes.clone());
     }
@@ -2672,6 +2683,7 @@ struct DepTreeLoader {
   root_module_info: Arc<HashMap<String, ModuleInfo>>,
   metadata_sizes: MetadataSizes,
   metadata_cache: RegistryMetadataCache,
+  transient_failure: Arc<AtomicBool>,
 }
 
 impl DepTreeLoader {
@@ -2692,6 +2704,7 @@ impl DepTreeLoader {
         let package = self.package.clone();
         let version = self.version.clone();
         let bucket = self.bucket.clone();
+        let transient_failure = self.transient_failure.clone();
 
         async move {
           let Some(bytes) = bucket
@@ -2700,13 +2713,16 @@ impl DepTreeLoader {
                 .into(),
             )
             .await
-            .map_err(|e| LoadError::Other(Arc::new(JsErrorBox::from_err(e))))?
+            .map_err(|e| {
+              transient_failure.store(true, Ordering::Relaxed);
+              LoadError::Other(Arc::new(JsErrorBox::from_err(e)))
+            })?
           else {
             return Ok(None);
           };
 
           Ok(Some(deno_graph::source::LoadResponse::Module {
-            content: bytes.to_vec().into(),
+            content: Arc::from(&*bytes),
             mtime: None,
             specifier: specifier.clone(),
             maybe_headers: None,
@@ -2722,9 +2738,17 @@ impl DepTreeLoader {
         let fallback_packages = self.fallback_packages.clone();
         let metadata_sizes = self.metadata_sizes.clone();
         let metadata_cache = self.metadata_cache.clone();
+        let transient_failure = self.transient_failure.clone();
 
         async move {
-          let jsr_matches = JSR_DEP_PATH_RE.captures(specifier.path()).unwrap();
+          let Some(jsr_matches) = specifier
+            .as_str()
+            .strip_prefix(registry_url.as_str())
+            .filter(|rest| rest.starts_with('@'))
+            .and_then(|_| JSR_DEP_PATH_RE.captures(specifier.path()))
+          else {
+            return Ok(None);
+          };
 
           let scope = jsr_matches.name("scope").unwrap();
           let package = jsr_matches.name("package").unwrap();
@@ -2781,9 +2805,15 @@ impl DepTreeLoader {
                 .get_or_download(kind, full_path.clone(), &bucket)
                 .await
             }
-            None => bucket.download(full_path.clone()).await,
+            None => bucket
+              .download(full_path.clone())
+              .await
+              .map(|bytes| bytes.map(|bytes| Arc::<[u8]>::from(&*bytes))),
           }
-          .map_err(|e| LoadError::Other(Arc::new(JsErrorBox::from_err(e))))?;
+          .map_err(|e| {
+            transient_failure.store(true, Ordering::Relaxed);
+            LoadError::Other(Arc::new(JsErrorBox::from_err(e)))
+          })?;
 
           let mut from_fallback = false;
 
@@ -2807,17 +2837,28 @@ impl DepTreeLoader {
                 .get(&fallback_specifier)
                 .timeout(DEP_TREE_FALLBACK_REQUEST_TIMEOUT)
                 .fetch()
-                .await
-                .ok();
-              if let Some(response) = response
-                && response.status().is_success()
-                // Only a fully-read body counts as served by the fallback: a
-                // mid-body failure must not taint the package as
-                // fallback-hosted below.
-                && let Ok(body) = response.bytes().await
-              {
-                bytes = Some(body);
-                from_fallback = true;
+                .await;
+              match response {
+                Ok(response) if response.status().is_success() => {
+                  // Only a fully-read body counts as served by the fallback: a
+                  // mid-body failure must not taint the package as
+                  // fallback-hosted below.
+                  match response.bytes().await {
+                    Ok(body) => {
+                      bytes = Some(Arc::from(&*body));
+                      from_fallback = true;
+                    }
+                    Err(_) => transient_failure.store(true, Ordering::Relaxed),
+                  }
+                }
+                Ok(response)
+                  if response.status().is_server_error()
+                    || response.status() == StatusCode::TOO_MANY_REQUESTS =>
+                {
+                  transient_failure.store(true, Ordering::Relaxed)
+                }
+                Ok(_) => {}
+                Err(_) => transient_failure.store(true, Ordering::Relaxed),
               }
             } else {
               tracing::warn!(
@@ -2848,10 +2889,14 @@ impl DepTreeLoader {
             let version = captures.name("version").unwrap();
             // The bytes may have come from the fallback registry over HTTP, so
             // a parse failure is a load error, not a programmer error.
-            let meta = serde_json::from_slice::<VersionMetadata>(&bytes)
+            let meta = serde_json::from_slice::<DepVersionMetadata>(&bytes)
               .map_err(|e| {
                 LoadError::Other(Arc::new(JsErrorBox::from_err(e)))
               })?;
+            let module_paths = meta
+              .module_graph_2
+              .or(meta.module_graph_1)
+              .unwrap_or_default();
 
             // Record what this metadata lets us answer without ever fetching
             // the files it describes: their sizes. Restricted to files
@@ -2860,16 +2905,15 @@ impl DepTreeLoader {
             // parsed, and so still needs downloading.
             let mut sizes = metadata_sizes.lock().await;
             for (path, entry) in &meta.manifest {
-              let path = path.to_string();
-              if meta.module_graph_2.contains_key(&path) {
+              if module_paths.contains_key(path) {
                 sizes.insert(
                   metadata_size_key(
                     scope.as_str(),
                     package.as_str(),
                     version.as_str(),
-                    &path,
+                    path,
                   ),
-                  entry.size as u64,
+                  entry.size,
                 );
               }
             }
@@ -2888,7 +2932,7 @@ impl DepTreeLoader {
           }
 
           Ok(Some(deno_graph::source::LoadResponse::Module {
-            content: bytes.to_vec().into(),
+            content: bytes,
             mtime: None,
             specifier: specifier.clone(),
             maybe_headers: None,
@@ -2954,6 +2998,41 @@ impl deno_graph::source::Loader for DepTreeLoader {
     }
 
     self.load_inner(specifier)
+  }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DepVersionMetadata {
+  manifest: HashMap<String, DepManifestEntry>,
+  #[serde(default)]
+  module_graph_2: Option<HashMap<String, serde::de::IgnoredAny>>,
+  #[serde(default)]
+  module_graph_1: Option<HashMap<String, serde::de::IgnoredAny>>,
+  exports: IndexMap<String, String>,
+}
+
+#[derive(Deserialize)]
+struct DepManifestEntry {
+  size: u64,
+}
+
+#[cfg(target_arch = "wasm32")]
+struct DepTreeExecutor;
+
+#[cfg(target_arch = "wasm32")]
+impl deno_graph::Executor for DepTreeExecutor {
+  fn execute(
+    &self,
+    fut: std::pin::Pin<Box<dyn std::future::Future<Output = ()>>>,
+  ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()>>> {
+    use futures::FutureExt;
+    let handle =
+      tokio::spawn(shared::worker_js::AssertSend(fut.in_current_span()));
+    async move {
+      let _ = handle.await;
+    }
+    .boxed_local()
   }
 }
 
@@ -3098,6 +3177,7 @@ async fn analyze_deps_tree(
     root_module_info,
     metadata_sizes: Default::default(),
     metadata_cache,
+    transient_failure: Default::default(),
   };
   graph
     .build(
@@ -3115,6 +3195,9 @@ async fn analyze_deps_tree(
         resolver: Some(&JsrResolver { member }),
         npm_resolver: None,
         reporter: None,
+        #[cfg(target_arch = "wasm32")]
+        executor: &DepTreeExecutor,
+        #[cfg(not(target_arch = "wasm32"))]
         executor: Default::default(),
         locker: None,
         skip_dynamic_deps: false,
@@ -3128,14 +3211,14 @@ async fn analyze_deps_tree(
       },
     )
     .await;
-  graph.valid()?;
+  if loader.transient_failure.load(Ordering::Relaxed) {
+    graph.valid()?;
+  }
 
   let mut index = 0;
   let mut dependencies = Default::default();
 
-  let exports_by_identifier = Arc::into_inner(loader.exports)
-    .unwrap()
-    .into_inner()
+  let exports_by_identifier = std::mem::take(&mut *loader.exports.lock().await)
     .into_iter()
     .map(|(p, exports)| {
       // flips export keys->filepaths mapping, and removes leading . in filepaths
@@ -3154,8 +3237,9 @@ async fn analyze_deps_tree(
     })
     .collect();
 
-  let fallback_packages_set = loader.fallback_packages.lock().await.clone();
-  let metadata_sizes = loader.metadata_sizes.lock().await.clone();
+  let fallback_packages_set =
+    std::mem::take(&mut *loader.fallback_packages.lock().await);
+  let metadata_sizes = std::mem::take(&mut *loader.metadata_sizes.lock().await);
 
   let mut collector = GraphDependencyCollector {
     graph: &graph,
@@ -3199,8 +3283,34 @@ impl GraphDependencyCollector<'_> {
   /// every walk adds to.
   pub fn collect_root(&mut self, root: &ModuleSpecifier) {
     self.visited = Default::default();
-    let root_module = self.graph.try_get(root).unwrap().unwrap();
-    self.build_module_info(root_module).unwrap();
+    match self.graph.try_get(root) {
+      Ok(Some(module)) => {
+        self.build_module_info(module);
+      }
+      Err(err) => {
+        self.build_error_info(err.to_string());
+      }
+      Ok(None) => {}
+    }
+  }
+
+  fn build_error_info(&mut self, error: String) -> usize {
+    let dependency = DependencyKind::Error { error };
+    if let Some(info) = self.dependencies.get(&dependency) {
+      return info.id;
+    }
+    let id = *self.id_index;
+    *self.id_index += 1;
+    self.dependencies.insert(
+      dependency,
+      DependencyInfo {
+        id,
+        children: Default::default(),
+        size: None,
+        media_type: None,
+      },
+    );
+    id
   }
 
   fn build_module_info(&mut self, module: &Module) -> Option<usize> {
@@ -3211,11 +3321,19 @@ impl GraphDependencyCollector<'_> {
     // is a stub, so there is nothing to measure.
     let (dependency, published_size) = match module {
       Module::Js(_) | Module::Json(_) => {
-        if let Some(jsr_matches) = JSR_DEP_PATH_RE.captures(specifier.as_str())
+        if specifier.scheme() == "file" {
+          (
+            DependencyKind::Root {
+              path: specifier.path().to_string(),
+            },
+            self.root_sizes.get(specifier.path()).copied(),
+          )
+        } else if let Some(jsr_matches) =
+          JSR_DEP_PATH_RE.captures(specifier.as_str())
+          && let Some(version) = jsr_matches.name("version")
         {
           let scope = jsr_matches.name("scope").unwrap();
           let package = jsr_matches.name("package").unwrap();
-          let version = jsr_matches.name("version").unwrap();
           let path = jsr_matches.name("path").unwrap();
 
           let identifier = format!(
@@ -3262,12 +3380,10 @@ impl GraphDependencyCollector<'_> {
               .copied(),
           )
         } else {
-          (
-            DependencyKind::Root {
-              path: specifier.path().to_string(),
-            },
-            self.root_sizes.get(specifier.path()).copied(),
-          )
+          return Some(
+            self
+              .build_error_info(format!("Unsupported module \"{specifier}\"")),
+          );
         }
       }
       Module::Wasm(_)
@@ -3357,29 +3473,12 @@ impl GraphDependencyCollector<'_> {
         let resolved_specifier = self.graph.resolve(specifier);
         match self.graph.try_get(resolved_specifier) {
           Ok(Some(module)) => self.build_module_info(module),
-          Err(err) => {
-            let id = *self.id_index;
-
-            self.dependencies.insert(
-              DependencyKind::Error {
-                error: err.to_string(),
-              },
-              DependencyInfo {
-                id,
-                children: Default::default(),
-                size: None,
-                media_type: None,
-              },
-            );
-
-            *self.id_index += 1;
-
-            Some(id)
-          }
+          Err(err) => Some(self.build_error_info(err.to_string())),
           Ok(None) => None,
         }
       }
-      _ => None,
+      Resolution::Err(err) => Some(self.build_error_info(err.to_string())),
+      Resolution::None => None,
     }
   }
 }
@@ -4125,7 +4224,7 @@ ggHohNAjhbzDaY2iBW/m3NC5dehGUP4T2GBo/cwGhg==
       .await
       .unwrap();
     resp
-      .expect_err_code(StatusCode::INTERNAL_SERVER_ERROR, "internalServerError")
+      .expect_err_code(StatusCode::BAD_REQUEST, "invalidProvenanceBundle")
       .await;
 
     let mut resp = t
@@ -4149,13 +4248,13 @@ ggHohNAjhbzDaY2iBW/m3NC5dehGUP4T2GBo/cwGhg==
     );
     let mut resp = t
       .http()
-      .post("/api/scopes/scope/packages/foo/versions/1.0.1/provenance")
+      .post("/api/scopes/scope/packages/foo/versions/1.0.0/provenance")
       .body_json(serde_json::json!({ "bundle": bundle }))
       .call()
       .await
       .unwrap();
     resp
-      .expect_err_code(StatusCode::INTERNAL_SERVER_ERROR, "internalServerError")
+      .expect_err_code(StatusCode::BAD_REQUEST, "invalidProvenanceBundle")
       .await;
 
     // Invalid certificate.
@@ -4165,6 +4264,17 @@ ggHohNAjhbzDaY2iBW/m3NC5dehGUP4T2GBo/cwGhg==
       .x509_certificate_chain
       .certificates[0]
       .raw_bytes = "invalid".to_string();
+    let mut resp = t
+      .http()
+      .post("/api/scopes/scope/packages/foo/versions/1.0.0/provenance")
+      .body_json(serde_json::json!({ "bundle": bundle }))
+      .call()
+      .await
+      .unwrap();
+    resp
+      .expect_err_code(StatusCode::BAD_REQUEST, "invalidProvenanceBundle")
+      .await;
+
     let mut resp = t
       .http()
       .post("/api/scopes/scope/packages/foo/versions/1.0.1/provenance")
@@ -5546,6 +5656,168 @@ ggHohNAjhbzDaY2iBW/m3NC5dehGUP4T2GBo/cwGhg==
   }
 
   #[tokio::test]
+  async fn test_package_dependencies_graph_unknown_export() {
+    let mut t = TestSetup::new().await;
+
+    let task = process_tarball_setup(&t, create_mock_tarball("ok")).await;
+    assert_eq!(task.status, PublishingTaskStatus::Success, "{:?}", task);
+    let task = process_tarball_setup2(
+      &t,
+      create_mock_tarball("depends_on_ok"),
+      &PackageName::try_from("bar").unwrap(),
+      &Version::try_from("1.2.3").unwrap(),
+      false,
+    )
+    .await;
+    assert_eq!(task.status, PublishingTaskStatus::Success, "{:?}", task);
+
+    let bucket = t.buckets.modules_bucket.clone();
+    let mut meta: serde_json::Value = serde_json::from_slice(
+      &bucket
+        .download("@scope/foo/1.2.3_meta.json".into())
+        .await
+        .unwrap()
+        .unwrap(),
+    )
+    .unwrap();
+    meta["exports"] = json!({ "./other": "./mod.ts" });
+    bucket
+      .upload(
+        "@scope/foo/1.2.3_meta.json".into(),
+        UploadTaskBody::Bytes(serde_json::to_vec(&meta).unwrap().into()),
+        S3UploadOptions {
+          content_type: Some("application/json".into()),
+          cache_control: None,
+          gzip_encoded: false,
+        },
+      )
+      .await
+      .unwrap();
+
+    let mut resp = t
+      .http()
+      .get("/api/scopes/scope/packages/bar/versions/1.2.3/dependencies/graph")
+      .call()
+      .await
+      .unwrap();
+    let deps: Vec<ApiDependencyGraphItem> = resp.expect_ok().await;
+    assert_eq!(deps.len(), 2, "{deps:?}");
+    let error = deps
+      .iter()
+      .find(|dep| {
+        matches!(
+          &dep.dependency,
+          super::DependencyKind::Error { error }
+            if error.contains("Unknown export '.' for '@scope/foo@1.2.3'")
+        )
+      })
+      .unwrap_or_else(|| panic!("no unknown export error node: {deps:?}"));
+    let root = deps
+      .iter()
+      .find(|dep| matches!(dep.dependency, super::DependencyKind::Root { .. }))
+      .unwrap();
+    assert_eq!(root.children, IndexSet::from([error.id]));
+  }
+
+  #[tokio::test]
+  async fn test_package_dependencies_graph_non_package_urls() {
+    let mut t = TestSetup::new().await;
+
+    let task = process_tarball_setup(&t, create_mock_tarball("ok")).await;
+    assert_eq!(task.status, PublishingTaskStatus::Success, "{:?}", task);
+    let task = process_tarball_setup2(
+      &t,
+      create_mock_tarball("depends_on_ok"),
+      &PackageName::try_from("bar").unwrap(),
+      &Version::try_from("1.2.3").unwrap(),
+      false,
+    )
+    .await;
+    assert_eq!(task.status, PublishingTaskStatus::Success, "{:?}", task);
+
+    let bucket = t.buckets.modules_bucket.clone();
+    let mut meta: serde_json::Value = serde_json::from_slice(
+      &bucket
+        .download("@scope/foo/1.2.3_meta.json".into())
+        .await
+        .unwrap()
+        .unwrap(),
+    )
+    .unwrap();
+    let range = json!([[0, 0], [0, 1]]);
+    meta["moduleGraph2"]["/mod.ts"]["dependencies"] = json!([
+      {
+        "type": "static",
+        "kind": "importType",
+        "specifier": "../../../node_modules/undici/index.d.ts",
+        "specifierRange": range,
+      },
+      {
+        "type": "static",
+        "kind": "import",
+        "specifier": "../../../other/pkg/1.0.0/mod.ts",
+        "specifierRange": range,
+      },
+      {
+        "type": "static",
+        "kind": "import",
+        "specifier": "https://deno.land/std@0.200.0/path/mod.ts",
+        "specifierRange": range,
+      },
+      {
+        "type": "static",
+        "kind": "import",
+        "specifier": "../meta.json",
+        "specifierRange": range,
+        "importAttributes": { "known": { "type": "json" } },
+      },
+    ]);
+    bucket
+      .upload(
+        "@scope/foo/1.2.3_meta.json".into(),
+        UploadTaskBody::Bytes(serde_json::to_vec(&meta).unwrap().into()),
+        S3UploadOptions {
+          content_type: Some("application/json".into()),
+          cache_control: None,
+          gzip_encoded: false,
+        },
+      )
+      .await
+      .unwrap();
+
+    let mut resp = t
+      .http()
+      .get("/api/scopes/scope/packages/bar/versions/1.2.3/dependencies/graph")
+      .call()
+      .await
+      .unwrap();
+    let deps: Vec<ApiDependencyGraphItem> = resp.expect_ok().await;
+    let errors = deps
+      .iter()
+      .filter_map(|dep| match &dep.dependency {
+        super::DependencyKind::Error { error } => Some(error.as_str()),
+        _ => None,
+      })
+      .collect::<Vec<_>>();
+    assert_eq!(
+      errors,
+      vec![
+        "Module not found \"http://jsr-tests.test/node_modules/undici/index.d.ts\".",
+        "JSR package version not found: other/pkg@1.0.0",
+        "Importing JSR packages via HTTPS specifiers for type checking is not supported for performance reasons. If you would like types, import via a `jsr:` specifier instead or else use a non-statically analyzable dynamic import.\n  Importing: http://jsr-tests.test/other/pkg/1.0.0/mod.ts",
+        "Module not found \"https://deno.land/std@0.200.0/path/mod.ts\".",
+        "Unsupported module \"http://jsr-tests.test/@scope/foo/meta.json\"",
+      ],
+      "{deps:?}"
+    );
+    let foo = deps
+      .iter()
+      .find(|dep| matches!(dep.dependency, super::DependencyKind::Jsr { .. }))
+      .unwrap();
+    assert_eq!(foo.children.len(), 5, "{deps:?}");
+  }
+
+  #[tokio::test]
   async fn package_delete() {
     let mut t: TestSetup = TestSetup::new().await;
 
@@ -5828,15 +6100,19 @@ ggHohNAjhbzDaY2iBW/m3NC5dehGUP4T2GBo/cwGhg==
 
     let ApiSource::File {
       size,
-      view,
+      content,
       rendered,
+      truncated,
+      ..
     } = body.source
     else {
       panic!();
     };
 
+    assert!(!truncated);
+
     assert_eq!(size, 124);
-    assert!(view.is_some());
+    assert_eq!(content.map(|content| content.len()), Some(124));
     assert!(rendered.is_none());
 
     let url = format!(
@@ -5848,16 +6124,36 @@ ggHohNAjhbzDaY2iBW/m3NC5dehGUP4T2GBo/cwGhg==
 
     let ApiSource::File {
       size,
-      view,
+      content,
+      links,
       rendered,
+      truncated,
     } = body.source
     else {
       panic!();
     };
 
+    assert!(!truncated);
+
     assert_eq!(size, 1000);
-    assert!(view.is_none());
+    assert!(content.is_none());
+    assert!(links.is_empty());
     assert!(rendered.is_none());
+  }
+
+  #[test]
+  fn trim_source_view_keeps_small_files_whole() {
+    assert_eq!(super::trim_source_view("a\nb", 3), "a\nb");
+  }
+
+  #[test]
+  fn trim_source_view_cuts_at_the_last_full_line() {
+    assert_eq!(super::trim_source_view("one\ntwo\nthree", 10), "one\ntwo\n");
+  }
+
+  #[test]
+  fn trim_source_view_without_newline_respects_char_boundaries() {
+    assert_eq!(super::trim_source_view("aé", 2), "a");
   }
 
   #[tokio::test]

@@ -58,6 +58,7 @@ postgres-types = { version = "0.2.14", features = [
     "with-serde_json-1",
 ] }
 deadpool-postgres = "0.14.2"
+jsr_npm_tarball = { path = "../npm_tarball" }
 const_format = { version = "0.2", features = ["const_generics"] }
 pin-project = "1.1.3"
 postmark = { version = "2", features = ["reqwest-rustls-tls"] }
@@ -65,8 +66,6 @@ rusty-s3 = "0.10.2"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-# For `worker::observability`, see `worker_spans.rs`.
-worker.workspace = true
 worker-sys.workspace = true
 wasm-bindgen.workspace = true
 wasm-bindgen-futures.workspace = true

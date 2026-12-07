@@ -159,7 +159,6 @@ shared/
 - **rusty-s3** — Cloudflare R2 / S3 integration (native; the Worker uses R2
   bindings)
 - **workers-rs / wasm-bindgen** — the Worker's bindings to the Workers runtime
-- **tree-sitter** — syntax highlighting for source code
 - **opentelemetry** — distributed tracing (native only)
 - **jemalloc** — memory allocator (native only, with profiling support)
 
@@ -182,6 +181,10 @@ In production the frontend ships as its own Cloudflare Worker:
   forwarded to the Workers ASSETS binding.
 - Static files are served by the Workers Assets binding (asset-first routing).
   Dynamic routes fall through to the worker.
+- Syntax highlighting happens here, server-side, with Prism
+  (`utils/source_highlight.ts`): the file view highlights the raw source the API
+  returns, and docs code blocks, which the API emits unhighlighted with a
+  `data-lang` attribute, are highlighted as the docs payload is loaded.
 
 Environment variables (`API_ROOT`, `FRONTEND_ROOT`, the `ALGOLIA_*` keys, etc.)
 are configured as `plain_text` bindings on the worker by Terraform; no

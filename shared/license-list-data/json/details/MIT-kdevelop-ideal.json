@@ -1,0 +1,25 @@
+{
+  "isDeprecatedLicenseId": false,
+  "licenseText": "Permission to use, copy, modify, distribute, and sell this software and its\ndocumentation for any purpose is hereby granted without fee, provided that\nthe above copyright notice appear in all copies and that both that\ncopyright notice and this permission notice appear in supporting\ndocumentation.\n\nThe above copyright notice and this permission notice shall be included in\nall copies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\nIMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\nFITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL THE\nKDEVELOP TEAM BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN\nAN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN\nCONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.\n",
+  "standardLicenseTemplate": "Permission to use, copy, modify, distribute, and sell this software and its documentation for any purpose is hereby granted without fee, provided that the above copyright notice appear in all copies and that both that copyright notice and this permission notice appear in supporting documentation.\n\nThe above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL \u003c\u003cvar;name\u003d\"name\";original\u003d\"THE KDEVELOP TEAM\";match\u003d\".+\"\u003e\u003e BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.\n\n",
+  "name": "MIT KDevelop Ideal variant",
+  "licenseComments": "Closely similar to MIT-open-group, excluding its final paragraph.",
+  "comment": "Closely similar to MIT-open-group, excluding its final paragraph.",
+  "licenseId": "MIT-kdevelop-ideal",
+  "crossRef": [
+    {
+      "match": "N/A",
+      "url": "https://invent.kde.org/kdevelop/kdevelop/-/blob/2a137503fa9989cf4984575d887858576a61c911/LICENSES/LicenseRef-MIT-KDevelop-Ideal.txt",
+      "isValid": true,
+      "isLive": false,
+      "timestamp": "2026-11-25T23:37:35Z",
+      "isWayBackLink": false,
+      "order": 0
+    }
+  ],
+  "seeAlso": [
+    "https://invent.kde.org/kdevelop/kdevelop/-/blob/2a137503fa9989cf4984575d887858576a61c911/LICENSES/LicenseRef-MIT-KDevelop-Ideal.txt"
+  ],
+  "isOsiApproved": false,
+  "licenseTextHtml": "\n            \u003cp\u003e\n                Permission to use, copy, modify, distribute, and sell this software and its\n                documentation for any purpose is hereby granted without fee, provided that\n                the above copyright notice appear in all copies and that both that\n                copyright notice and this permission notice appear in supporting\n                documentation.\n            \u003c/p\u003e\n\n            \u003cp\u003e\n                The above copyright notice and this permission notice shall be included in\n                all copies or substantial portions of the Software.\n            \u003c/p\u003e\n\n            \u003cp\u003e\n                THE SOFTWARE IS PROVIDED \u0026quot;AS IS\u0026quot;, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\n                IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\n                FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL \u003cvar class\u003d\"replaceable-license-text\"\u003e\u003cspan title\u003d\"can be replaced with the pattern .+\"\u003e THE\n                KDEVELOP TEAM\u003c/span\u003e\u003c/var\u003e BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN\n                AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN\n                CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.\n            \u003c/p\u003e\n\n        "
+}

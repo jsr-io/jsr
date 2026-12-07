@@ -3572,17 +3572,41 @@ components:
             size:
               type: integer
               description: Size of the file in bytes.
-            view:
+            content:
               type: string
               nullable: true
-              description: HTML-rendered source code view. Null for binary files.
+              description: The file's text, cut short at a line boundary when the file is too large to display in full. Null for binary files.
+            links:
+              type: array
+              description: Import and export specifiers in the content that link elsewhere, as UTF-16 code unit offsets into it.
+              items:
+                $ref: "#/components/schemas/SourceLink"
             rendered:
               type: string
               nullable: true
               description: Rendered HTML, present for markdown files.
+            truncated:
+              type: boolean
+              description: Whether the file was too large to display in full, so content and rendered only cover its beginning.
           required:
             - kind
             - size
+            - links
+            - truncated
+
+    SourceLink:
+      type: object
+      properties:
+        start:
+          type: integer
+        end:
+          type: integer
+        href:
+          type: string
+      required:
+        - start
+        - end
+        - href
 
     SourceDirEntry:
       type: object

@@ -11,16 +11,16 @@
       "url": "https://fedoraproject.org/wiki/Licensing/Open_Public_License",
       "isValid": true,
       "isLive": true,
-      "timestamp": "2026-08-27T17:07:39Z",
+      "timestamp": "2026-11-25T23:40:15Z",
       "isWayBackLink": false,
       "order": 1
     },
     {
-      "match": "N/A",
+      "match": "false",
       "url": "http://old.koalateam.com/jackaroo/OPL_1_0.TXT",
       "isValid": true,
-      "isLive": false,
-      "timestamp": "2026-08-27T17:07:40Z",
+      "isLive": true,
+      "timestamp": "2026-11-25T23:40:15Z",
       "isWayBackLink": false,
       "order": 0
     }

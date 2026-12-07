@@ -8,31 +8,31 @@
   "licenseId": "any-OSI-perl-modules",
   "crossRef": [
     {
-      "match": "N/A",
-      "url": "https://metacpan.org/release/JUERD/Exporter-Tidy-0.09/view/Tidy.pm#LICENSE",
+      "match": "false",
+      "url": "https://metacpan.org/pod/Qmail::Deliverable::Client#LICENSE",
       "isValid": true,
-      "isLive": false,
-      "timestamp": "2026-08-27T17:07:42Z",
+      "isLive": true,
+      "timestamp": "2026-11-25T23:39:11Z",
       "isWayBackLink": false,
-      "order": 0
+      "order": 1
     },
     {
-      "match": "N/A",
+      "match": "true",
       "url": "https://metacpan.org/pod/Net::MQTT::Simple#LICENSE",
       "isValid": true,
-      "isLive": false,
-      "timestamp": "2026-08-27T17:07:42Z",
+      "isLive": true,
+      "timestamp": "2026-11-25T23:39:11Z",
       "isWayBackLink": false,
       "order": 2
     },
     {
-      "match": "N/A",
-      "url": "https://metacpan.org/pod/Qmail::Deliverable::Client#LICENSE",
+      "match": "true",
+      "url": "https://metacpan.org/release/JUERD/Exporter-Tidy-0.09/view/Tidy.pm#LICENSE",
       "isValid": true,
-      "isLive": false,
-      "timestamp": "2026-08-27T17:07:42Z",
+      "isLive": true,
+      "timestamp": "2026-11-25T23:39:12Z",
       "isWayBackLink": false,
-      "order": 1
+      "order": 0
     }
   ],
   "seeAlso": [

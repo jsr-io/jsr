@@ -286,7 +286,7 @@ fn extract_unverified_issuer(token: &str) -> ApiResult<String> {
   Ok(claims.iss)
 }
 
-#[instrument(name = "github::verify_oidc_token", err, skip(token))]
+#[instrument(name = "github::verify_oidc_token", skip(token))]
 pub async fn verify_oidc_token(token: &str) -> ApiResult<GitHubClaims> {
   // The issuer is needed before verification to know which JWKS endpoint to
   // fetch: enterprise-scoped issuers serve their keys from their own path.
@@ -306,7 +306,7 @@ pub struct GithubOidcTokenAud {
 /// Verify a GitHub Actions OIDC token and turn it into an [`IamInfo`].
 /// Records `repo.id` and (if the OIDC actor maps to a known JSR user)
 /// `user.id` on the provided span.
-#[instrument(name = "github::build_iam_info", err, skip(db, token, span))]
+#[instrument(name = "github::build_iam_info", skip(db, token, span))]
 pub async fn build_iam_info(
   db: &Database,
   token: &str,

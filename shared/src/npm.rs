@@ -13,15 +13,13 @@ use url::Url;
 use crate::db::Database;
 use crate::ids::PackageName;
 use crate::ids::ScopeName;
-use crate::ids::ScopedPackageName;
 use crate::ids::Version;
 use crate::models::DependencyKind;
 use crate::models::PackageVersionDependency;
 
 pub const NPM_TARBALL_REVISION: u32 = 11;
 
-// TODO: We don't have the @jsr scope on npm
-pub const NPM_SCOPE: &str = "jsr";
+pub use jsr_npm_tarball::NPM_SCOPE;
 
 pub struct NpmMappedJsrPackageName<'a> {
   pub scope: &'a ScopeName,
@@ -89,53 +87,13 @@ pub struct NpmPackageInfo<'a> {
   pub time: IndexMap<String, String>,
 }
 
-#[derive(Debug, Serialize)]
-pub struct NpmExportConditions {
-  #[serde(skip_serializing_if = "Option::is_none")]
-  pub types: Option<String>,
-  #[serde(skip_serializing_if = "Option::is_none")]
-  pub default: Option<String>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct NpmPackageJson<'a> {
-  pub name: NpmMappedJsrPackageName<'a>,
-  pub version: Version,
-  pub homepage: String,
-
-  #[serde(rename = "type")]
-  pub module_type: String,
-  pub dependencies: IndexMap<String, String>,
-  pub exports: IndexMap<String, NpmExportConditions>,
-
-  #[serde(rename = "_jsr_revision")]
-  pub revision: u32,
-}
-
-pub fn create_npm_dependencies<'a>(
-  dependencies: impl Iterator<Item = Cow<'a, (DependencyKind, PackageReqReference)>>,
-) -> Result<IndexMap<String, String>, anyhow::Error> {
-  let mut npm_dependencies = IndexMap::new();
-  for dep in dependencies {
-    let (kind, req) = &*dep;
-    match kind {
-      DependencyKind::Jsr => {
-        let jsr_name = ScopedPackageName::new(req.req.name.to_string())?;
-        let npm_name = NpmMappedJsrPackageName {
-          scope: &jsr_name.scope,
-          package: &jsr_name.package,
-        };
-        npm_dependencies
-          .insert(npm_name.to_string(), req.req.version_req.to_string());
-      }
-      DependencyKind::Npm => {
-        npm_dependencies
-          .insert(req.req.name.to_string(), req.req.version_req.to_string());
-      }
-    }
+pub fn npm_dependency_kind(
+  kind: DependencyKind,
+) -> jsr_npm_tarball::DependencyKind {
+  match kind {
+    DependencyKind::Jsr => jsr_npm_tarball::DependencyKind::Jsr,
+    DependencyKind::Npm => jsr_npm_tarball::DependencyKind::Npm,
   }
-  npm_dependencies.sort_keys();
-  Ok(npm_dependencies)
 }
 
 pub async fn generate_npm_version_manifest<'a>(
@@ -221,9 +179,13 @@ pub async fn generate_npm_version_manifest<'a>(
         name: StackString::from_string(dep.dependency_name),
         version_req,
       };
-      Cow::Owned((dep.dependency_kind, PackageReqReference { req, sub_path }))
+      Cow::Owned((
+        npm_dependency_kind(dep.dependency_kind),
+        PackageReqReference { req, sub_path },
+      ))
     });
-    let npm_dependencies = create_npm_dependencies(dependencies)?;
+    let npm_dependencies =
+      jsr_npm_tarball::create_npm_dependencies(dependencies)?;
 
     let tarball = Url::options()
       .base_url(Some(npm_url))

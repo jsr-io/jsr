@@ -78,6 +78,26 @@ impl Error {
   pub fn is_foreign_key_violation(&self) -> bool {
     self.code() == Some(&SqlState::FOREIGN_KEY_VIOLATION)
   }
+
+  fn is_connection_lost(&self) -> bool {
+    match self {
+      Error::Postgres(err) => {
+        err.is_closed()
+          || err
+            .as_db_error()
+            .is_some_and(|err| err.severity() == "FATAL")
+      }
+      _ => false,
+    }
+  }
+}
+
+fn is_read_only(sql: &str) -> bool {
+  let sql = sql.trim_start();
+  sql
+    .get(..6)
+    .is_some_and(|s| s.eq_ignore_ascii_case("select"))
+    && !sql.to_ascii_lowercase().contains("for update")
 }
 
 struct ErrorChain<'a>(&'a tokio_postgres::Error);
@@ -248,7 +268,14 @@ impl Executor for deadpool_postgres::Pool {
     sql: &str,
     params: Params<'_>,
   ) -> Result<Vec<Row>> {
-    self.get().await?.query_rows(sql, params).await
+    let client = self.get().await?;
+    match client.query_rows(sql, params).await {
+      Err(err) if err.is_connection_lost() && is_read_only(sql) => {
+        drop(deadpool_postgres::Client::take(client));
+        self.get().await?.query_rows(sql, params).await
+      }
+      res => res,
+    }
   }
 
   async fn execute(&self, sql: &str, params: Params<'_>) -> Result<u64> {
