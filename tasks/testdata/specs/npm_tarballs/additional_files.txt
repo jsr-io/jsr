@@ -26,7 +26,7 @@ export declare const foo: string;
 //# sourceMappingURL=foo.d.ts.map
 
 == /_dist/foo.d.ts.map ==
-{"version":3,"file":"foo.d.ts","sources":["../foo.ts"],"names":[],"mappings":"AAAA,OAAO,cAAM,KAAK,MAAM,CAAS"}
+{"version":3,"file":"foo.d.ts","names":[],"sources":["../foo.ts"],"mappings":"AAAA,OAAO,cAAM"}
 
 == /bar.json ==
 console.log('foo');
@@ -38,11 +38,11 @@ this is data
 // unrelated content is overwritten
 
 == /foo.js ==
-export const foo = 'bar';
+export const foo = "bar";
 //# sourceMappingURL=foo.js.map
 
 == /foo.js.map ==
-{"version":3,"file":"foo.js","sources":["./foo.ts"],"names":[],"mappings":"AAAA,OAAO,MAAM,MAAc,MAAM"}
+{"version":3,"file":"foo.js","names":[],"sources":["./foo.ts"],"mappings":"AAAA,OAAO,MAAM,MAAc"}
 
 == /foo.ts ==
 export const foo: string = 'bar';

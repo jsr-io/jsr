@@ -37,7 +37,7 @@ await import("npm:lit@^2.2.7")
 //# sourceMappingURL=baz.d.ts.map
 
 == /_dist/baz.d.ts.map ==
-{"version":3,"file":"baz.d.ts","sources":[],"names":[],"mappings":""}
+{"version":3,"file":"baz.d.ts","names":[],"sources":["../baz.ts"],"mappings":""}
 
 == /bar.mjs ==
 
@@ -51,7 +51,7 @@ await import("lit");
 //# sourceMappingURL=baz.js.map
 
 == /baz.js.map ==
-{"version":3,"file":"baz.js","sources":["./baz.ts"],"names":[],"mappings":"AAAA,SAAS,IAAI,cAAyB;AACtC;AACA,MAAM,MAAM,CAAC"}
+{"version":3,"file":"baz.js","names":[],"sources":["./baz.ts"],"mappings":"AAAA,SAAS,YAAY;AACrB,KAAK;AACL,MAAM,OAAO"}
 
 == /baz.ts ==
 import { html } from "lit";

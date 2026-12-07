@@ -28,7 +28,7 @@ export declare function bar(): string;
 //# sourceMappingURL=main.d.ts.map
 
 == /_dist/main.d.ts.map ==
-{"version":3,"file":"main.d.ts","sources":["../main.ts"],"names":[],"mappings":"AAAA,OAAO,cAAM,KAAK,MAAM,CAAS;AACjC,OAAO,cAAM,KAAM,MAAe;AAElC,iBAAiB;EACf,KAAK,MAAM;;AAGb,OAAO,iBAAS,OAAO,MAAM"}
+{"version":3,"file":"main.d.ts","names":[],"sources":["../main.ts"],"mappings":"AAAA,OAAO,cAAM;AACb,OAAO,cAAM,KAAM;AAEnB,iBAAiB,IAAI;EACnB;AACF;AAEA,OAAO,iBAAS"}
 
 == /jsr.json ==
 {
@@ -38,15 +38,15 @@ export declare function bar(): string;
 }
 
 == /main.js ==
-export const foo = 'foo';
+export const foo = "foo";
 export const bar = "bar";
 export function bar() {
-  return 'bar';
+  return "bar";
 }
 //# sourceMappingURL=main.js.map
 
 == /main.js.map ==
-{"version":3,"file":"main.js","sources":["./main.ts"],"names":[],"mappings":"AAAA,OAAO,MAAM,MAAc,MAAM;AACjC,OAAO,MAAM,MAAM,MAAe;AAMlC,OAAO,SAAS;EACd,OAAO;AACT"}
+{"version":3,"file":"main.js","names":[],"sources":["./main.ts"],"mappings":"AAAA,OAAO,MAAM,MAAc;AAC3B,OAAO,MAAM,MAAM;AAMnB,OAAO,SAAS,MAAc;EAC5B,OAAO;AACT"}
 
 == /main.ts ==
 export const foo: string = 'foo';

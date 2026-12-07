@@ -28,7 +28,7 @@ export * from "./sub/lib.js";
 //# sourceMappingURL=mod.js.map
 
 == /mod.js.map ==
-{"version":3,"file":"mod.js","sources":["./mod.ts"],"names":[],"mappings":"AAAA,cAAc,eAAe"}
+{"version":3,"file":"mod.js","names":[],"sources":["./mod.ts"],"mappings":"AAAA,cAAc"}
 
 == /mod.ts ==
 export * from "./sub/lib.js";

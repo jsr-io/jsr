@@ -15,6 +15,7 @@ use deno_ast::TranspileOptions;
 use deno_ast::emit;
 use deno_ast::oxc::allocator::Allocator;
 use deno_ast::oxc::ast_visit::VisitMut;
+use deno_ast::oxc::sourcemap::SourceMap;
 use deno_graph::FastCheckTypeModule;
 use url::Url;
 
@@ -112,8 +113,27 @@ pub fn transpile_to_dts(
   };
   import_rewrite_transformer.visit_program(parsed.program_mut());
 
-  let emitted = emit(parsed.program(), &text, &file_name, &emit_options)?;
+  let mut emitted = emit(parsed.program(), &text, &file_name, &emit_options)?;
+  // The map from `emit` points into `dts.program_text`. Compose it with the
+  // map deno_graph made from `program_text` to the original module, so the
+  // declaration map points into the original source.
+  if let Some(source_map) = emitted.source_map.take() {
+    emitted.source_map =
+      Some(compose_source_maps(&source_map, &dts.source_map)?);
+  }
   finish_emit(emitted, basename, &file_name)
+}
+
+/// Composes `generated` (a map from the emitted code to some intermediate
+/// code) with `input` (a map from that intermediate code to the original
+/// code), returning a map from the emitted code to the original code.
+fn compose_source_maps(
+  generated: &str,
+  input: &str,
+) -> Result<String, anyhow::Error> {
+  let generated = SourceMap::from_json_string(generated)?;
+  let input = SourceMap::from_json_string(input)?;
+  Ok(generated.compose(input).to_json_string())
 }
 
 fn source_map_option(source_maps: bool) -> SourceMapOption {
@@ -216,5 +236,57 @@ pub fn transpile_options_from_compiler_options(
     jsx,
     decorators,
     ..Default::default()
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use deno_ast::oxc::sourcemap::SourceMap;
+  use deno_ast::oxc::sourcemap::SourceMapBuilder;
+
+  use super::compose_source_maps;
+
+  fn map(tokens: &[(u32, u32, u32, u32)], source: &str) -> String {
+    let mut builder = SourceMapBuilder::default();
+    let source_id = builder.add_source_and_content(source, "");
+    for &(dst_line, dst_col, src_line, src_col) in tokens {
+      builder.add_token(
+        dst_line,
+        dst_col,
+        src_line,
+        src_col,
+        Some(source_id),
+        None,
+      );
+    }
+    builder.into_sourcemap().to_json_string()
+  }
+
+  #[test]
+  fn composes_dts_map_with_fast_check_map() {
+    // `emit` output -> `program_text` (columns shift on line 0, as when a
+    // specifier is rewritten).
+    let generated = map(&[(0, 0, 0, 0), (0, 30, 0, 27), (1, 0, 1, 0)], "a");
+    // `program_text` -> original module (lines move, as when statements
+    // without declarations are removed).
+    let input = map(&[(0, 0, 2, 0), (0, 27, 2, 40), (1, 0, 7, 0)], "mod.ts");
+    let composed = compose_source_maps(&generated, &input).unwrap();
+    let composed = SourceMap::from_json_string(&composed).unwrap();
+    assert_eq!(
+      composed.get_sources().collect::<Vec<_>>(),
+      vec![Some("mod.ts")]
+    );
+    let tokens = composed
+      .get_tokens()
+      .map(|t| {
+        (
+          t.get_dst_line(),
+          t.get_dst_col(),
+          t.get_src_line(),
+          t.get_src_col(),
+        )
+      })
+      .collect::<Vec<_>>();
+    assert_eq!(tokens, vec![(0, 0, 2, 0), (0, 30, 2, 40), (1, 0, 7, 0)]);
   }
 }

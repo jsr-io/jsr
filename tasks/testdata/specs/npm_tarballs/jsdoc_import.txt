@@ -24,13 +24,14 @@ export type Num = number;
 //# sourceMappingURL=foo.d.ts.map
 
 == /_dist/foo.d.ts.map ==
-{"version":3,"file":"foo.d.ts","sources":["../foo.ts"],"names":[],"mappings":"AAAA,YAAY,MAAM,MAAM"}
+{"version":3,"file":"foo.d.ts","names":[],"sources":["../foo.ts"],"mappings":"AAAA,YAAY"}
 
 == /foo.js ==
+export {};
 //# sourceMappingURL=foo.js.map
 
 == /foo.js.map ==
-{"version":3,"file":"foo.js","sources":[],"names":[],"mappings":""}
+{"version":3,"file":"foo.js","names":[],"sources":["./foo.ts"],"mappings":""}
 
 == /foo.ts ==
 export type Num = number;

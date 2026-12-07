@@ -32,7 +32,7 @@ export declare function defaultAlgorithm(): Algorithm;
 //# sourceMappingURL=mod.d.ts.map
 
 == /_dist/mod.d.ts.map ==
-{"version":3,"file":"mod.d.ts","sources":["../mod.ts"],"names":[],"mappings":"AAAA,YAAY,2BAA0B;AAEtC,YAAY,YAAY,KAAK;AAE7B,OAAO,iBAAS,oBAAoB"}
+{"version":3,"file":"mod.d.ts","names":[],"sources":["../mod.ts"],"mappings":"AAAA,YAAY,UAAU;AAEtB,YAAY,YAAY,KAAK;AAE7B,OAAO,iBAAS,oBAAoB"}
 
 == /jsr.json ==
 {
@@ -49,7 +49,7 @@ export function defaultAlgorithm() {
 //# sourceMappingURL=mod.js.map
 
 == /mod.js.map ==
-{"version":3,"file":"mod.js","sources":["./mod.ts"],"names":[],"mappings":"AAAA,YAAY,UAAU,gBAAgB;AAItC,OAAO,SAAS;EACd,OAAO,KAAK,iBAAiB;AAC/B"}
+{"version":3,"file":"mod.js","names":[],"sources":["./mod.ts"],"mappings":"AAAA,YAAY,UAAU;AAItB,OAAO,SAAS,mBAA8B;EAC5C,OAAO,KAAK,kBAAkB;AAChC"}
 
 == /mod.ts ==
 import * as wasm from "./wasm/lib.js";

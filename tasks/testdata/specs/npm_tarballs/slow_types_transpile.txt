@@ -21,7 +21,7 @@ export const foo = bar();
 //# sourceMappingURL=main.js.map
 
 == /main.js.map ==
-{"version":3,"file":"main.js","sources":["./main.ts"],"names":[],"mappings":"AAAA,OAAO,MAAM,MAAM,MAAM"}
+{"version":3,"file":"main.js","names":[],"sources":["./main.ts"],"mappings":"AAAA,OAAO,MAAM,MAAM,IAAI"}
 
 == /main.ts ==
 export const foo = bar();
