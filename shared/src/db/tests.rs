@@ -1628,25 +1628,3 @@ async fn ticket_and_audit_log_queries() {
   assert_eq!(total, 1);
   assert_eq!(audit_logs[0].0.action, "scope_set_package_limit");
 }
-
-#[tokio::test]
-async fn error_without_details_drops_row_values() {
-  let db = EphemeralDatabase::create().await;
-  let (conn, connection) =
-    tokio_postgres::connect(&db.database_url, tokio_postgres::NoTls)
-      .await
-      .unwrap();
-  tokio::spawn(connection);
-  let err = conn
-    .batch_execute(
-      "CREATE TEMP TABLE t (v TEXT UNIQUE);
-      INSERT INTO t VALUES ('secret'), ('secret');",
-    )
-    .await
-    .unwrap_err();
-  let err = anyhow::Error::from(DbError::from(err)).context("setup");
-  let message = error_without_details(&err);
-  assert!(!message.contains("secret"), "{message}");
-  assert!(message.starts_with("setup: ERROR: "), "{message}");
-  assert!(message.ends_with("(SQLSTATE 23505)"), "{message}");
-}

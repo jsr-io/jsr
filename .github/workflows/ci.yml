@@ -326,10 +326,6 @@ jobs:
       - name: terraform apply
         run: deno task tf:staging:apply
 
-      - name: Database setup log
-        if: always()
-        run: cat terraform/api-setup.log || true
-
       - name: Run e2e tests
         run: deno task e2e:staging
         env:
@@ -416,10 +412,6 @@ jobs:
 
       - name: terraform apply
         run: deno task tf:prod:apply
-
-      - name: Database setup log
-        if: always()
-        run: cat terraform/api-setup.log || true
 
       - name: Run e2e tests
         run: deno task e2e:prod

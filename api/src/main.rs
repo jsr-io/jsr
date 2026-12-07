@@ -238,10 +238,7 @@ async fn setup_command() {
   match result {
     Ok(Ok(())) => {}
     Ok(Err(err)) => {
-      eprintln!(
-        "database setup failed: {}",
-        shared::db::error_without_details(&err)
-      );
+      eprintln!("database setup failed: {err:?}");
       std::process::exit(1);
     }
     Err(_) => {
