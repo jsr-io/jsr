@@ -2,7 +2,7 @@
 
 // Migrates the database and upserts the service account token
 // (`registry_api setup`), from the machine running terraform, whenever the
-// API's worker version or the migrations change. Everything serving the API
+// API image, worker version or migrations change. Everything serving the API
 // depends on this, so a new version only starts serving once the schema is
 // migrated; nothing sets up on its own (`--setup=false`).
 
@@ -17,13 +17,20 @@ resource "terraform_data" "api_setup" {
   ]
 
   provisioner "local-exec" {
-    # Terraform hides the output of a command it gives secrets to, and the
-    # output can hold database values, so it goes to a private bucket instead.
-    # Only the one-line result, which holds no values, is left for CI to show.
+    # Setup's output can hold database values, so it goes to a private bucket.
+    # The script itself prints nothing: Terraform shows a failed command's
+    # output in the public CI log. Only api-setup-result.txt, which holds the
+    # binary's one-line result and the upload's key and status, is shown.
     interpreter = ["/bin/bash", "-c"]
     command     = <<-EOT
+      exec >/dev/null 2>&1
+      result_file="${abspath(path.module)}/api-setup-result.txt"
+      log_file=$(mktemp)
+      trap 'rm -f "$log_file"' EXIT
+      : >"$result_file"
+
       status=0
-      output=$(env -i \
+      env -i \
         DATABASE_URL="$DATABASE_URL" \
         DB_CLIENT_CERT="$DB_CLIENT_CERT" \
         DB_CLIENT_KEY="$DB_CLIENT_KEY" \
@@ -31,12 +38,27 @@ resource "terraform_data" "api_setup" {
         SERVICE_ACCOUNT_TOKEN= \
         NO_COLOR=true \
         "${abspath(path.module)}/../target/release/registry_api" setup \
-        2>&1 >"${abspath(path.module)}/api-setup-result.txt") || status=$?
+        >"$result_file" 2>"$log_file" || status=$?
+      if [ ! -s "$result_file" ]; then
+        echo "database setup exited with status $status" >"$result_file"
+      fi
       if [ "$status" = 0 ]; then result=ok; else result=failed; fi
-      printf '%s\n' "$${output:-database setup succeeded}" | aws s3 cp - \
-        "s3://${cloudflare_r2_bucket.setup_logs.name}/$(date -u +%Y-%m-%dT%H-%M-%SZ)-$result.log" \
-        --endpoint-url "https://${var.cloudflare_account_id}.r2.cloudflarestorage.com" \
-        --region auto --content-type text/plain || true
+
+      key="$(date -u +%Y-%m-%dT%H-%M-%SZ)-$${GITHUB_RUN_ID:-local}-$${GITHUB_RUN_ATTEMPT:-0}-$result.log"
+      # A new token can take up to a minute to work.
+      for attempt in 1 2 3 4 5 6 7; do
+        upload_status=0
+        AWS_REQUEST_CHECKSUM_CALCULATION=when_required aws s3 cp "$log_file" \
+          "s3://${cloudflare_r2_bucket.setup_logs.name}/$key" \
+          --endpoint-url "https://${var.cloudflare_account_id}.r2.cloudflarestorage.com" \
+          --region auto --content-type text/plain || upload_status=$?
+        case "$upload_status" in 0 | 127) break ;; esac
+        [ "$attempt" = 7 ] || sleep 10
+      done
+      echo "log ${cloudflare_r2_bucket.setup_logs.name}/$key, upload exited with status $upload_status" >>"$result_file"
+      if [ "$upload_status" != 0 ]; then
+        cp "$log_file" "${abspath(path.module)}/api-setup.log"
+      fi
       exit $status
     EOT
 
@@ -44,7 +66,7 @@ resource "terraform_data" "api_setup" {
       # Over the public IP, as Hyperdrive does: only a holder of the client
       # certificate can connect, and the server has to present a certificate
       # of the instance's CA.
-      DATABASE_URL   = "postgres://${google_sql_user.api.name}:${google_sql_user.api.password}@${google_sql_database_instance.main_pg15.public_ip_address}/${google_sql_database.database.name}?options=-c%20lock_timeout%3D10s%20-c%20statement_timeout%3D10min"
+      DATABASE_URL   = "postgres://${google_sql_user.api.name}:${google_sql_user.api.password}@${google_sql_database_instance.main_pg15.public_ip_address}/${google_sql_database.database.name}?options=-c%20lock_timeout%3D10s%20-c%20statement_timeout%3D9min"
       DB_CLIENT_CERT = google_sql_ssl_cert.api.cert
       DB_CLIENT_KEY  = google_sql_ssl_cert.api.private_key
       DB_SERVER_CA   = google_sql_database_instance.main_pg15.server_ca_cert[0].cert

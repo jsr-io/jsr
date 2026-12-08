@@ -249,7 +249,7 @@ jobs:
         with:
           name: api-setup
           path: registry_api
-          retention-days: 1
+          retention-days: 7
 
   staging:
     if: github.event_name == 'merge_group' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'test-on-staging'))
