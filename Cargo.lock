@@ -905,6 +905,7 @@ dependencies = [
 [[package]]
 name = "deno_ast"
 version = "0.53.3"
+source = "git+https://github.com/nathanwhit/deno_ast?branch=oxc-port#7055630deacccd231f3d1f2f3286322dd2f23269"
 dependencies = [
  "base64 0.22.1",
  "capacity_builder",
@@ -912,6 +913,7 @@ dependencies = [
  "deno_media_type",
  "deno_terminal",
  "oxc",
+ "oxc_sourcemap",
  "percent-encoding",
  "serde",
  "thiserror 2.0.20",
@@ -922,6 +924,7 @@ dependencies = [
 [[package]]
 name = "deno_doc"
 version = "0.210.0"
+source = "git+https://github.com/nathanwhit/deno_doc?branch=oxc-port#7fa6fd614f81f2121464d23f2ec4d004293b4f85"
 dependencies = [
  "anyhow",
  "cfg-if",
@@ -974,6 +977,7 @@ dependencies = [
 [[package]]
 name = "deno_graph"
 version = "0.111.1"
+source = "git+https://github.com/nathanwhit/deno_graph?branch=oxc-port#c1d205152b612c8a3156da592c3cb06bcdce6f20"
 dependencies = [
  "async-trait",
  "boxed_error",
@@ -2630,7 +2634,7 @@ version = "5.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "51e219e79014df21a225b1860a479e2dcd7cbd9130f4defd4bd0e191ea31d67d"
 dependencies = [
- "base64 0.21.7",
+ "base64 0.22.1",
  "chrono",
  "getrandom 0.2.17",
  "http",
