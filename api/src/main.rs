@@ -236,13 +236,29 @@ async fn setup_command() {
   })
   .await;
   match result {
-    Ok(Ok(())) => {}
+    Ok(Ok(())) => println!("database setup succeeded"),
     Ok(Err(err)) => {
+      use shared::db::MigrateError;
+      match err.downcast_ref::<MigrateError>() {
+        Some(MigrateError::Failed {
+          version,
+          description,
+          ..
+        }) => println!(
+          "database setup failed at migration {version} ({description})"
+        ),
+        Some(
+          err @ (MigrateError::Missing(_)
+          | MigrateError::Modified(_)
+          | MigrateError::Dirty(_)),
+        ) => println!("database setup failed: {err}"),
+        _ => println!("database setup failed"),
+      }
       eprintln!("database setup failed: {err:?}");
       std::process::exit(1);
     }
     Err(_) => {
-      eprintln!("database setup timed out");
+      println!("database setup timed out");
       std::process::exit(1);
     }
   }

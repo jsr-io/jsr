@@ -5,6 +5,7 @@ target/
 
 # terraform
 .terraform/
+api-setup-result.txt
 *.tfplan
 *.tfstate*
 *.secret.tfvars
