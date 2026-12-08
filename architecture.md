@@ -281,7 +281,7 @@ version serves. CI takes the binary from the API image; a local
 it goes to the private `<project>-setup-logs` R2 bucket, kept for 30 days. If
 the upload fails, a local apply keeps it in `terraform/api-setup.log`; in CI it
 is lost. The deploy log only shows a one-line result, the object's key and the
-upload's status. `cargo run` applies them at startup. Version columns use
+upload's status. `cargo run` applies the migrations at startup. Version columns
 natural collation so `1.10.0` sorts after `1.9.0`.
 
 ## Support tickets

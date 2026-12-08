@@ -274,9 +274,9 @@ pub struct Config {
 }
 
 /// The configuration of `registry_api setup`, which migrates the database
-/// and upserts the service account token, then exits. Takes the same
-/// database settings as [`Config`], and nothing else, so it can run without
-/// the service's other configuration.
+/// and upserts the service account token, then exits. Takes the database
+/// settings of [`Config`], plus the server's CA, and nothing else, so it can
+/// run without the service's other configuration.
 #[derive(Parser)]
 pub struct SetupConfig {
   #[clap(

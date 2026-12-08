@@ -243,9 +243,10 @@ async fn setup_command() {
         Some(MigrateError::Failed {
           version,
           description,
-          ..
+          source,
         }) => println!(
-          "database setup failed at migration {version} ({description})"
+          "database setup failed at migration {version} ({description}), SQLSTATE {}",
+          source.code().map_or("unknown", |code| code.code())
         ),
         Some(
           err @ (MigrateError::Missing(_)
