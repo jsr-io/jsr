@@ -1,7 +1,11 @@
 // Copyright 2024 the JSR authors. All rights reserved. MIT license.
+use bytes::Bytes;
+use hyper::http;
 use postmark::Query;
-use postmark::reqwest::PostmarkClient;
 use tracing::instrument;
+
+use crate::util::Fetch;
+use crate::util::shared_http_client;
 
 pub trait Email {
   fn subject(&self) -> String;
@@ -36,6 +40,52 @@ fn header(name: &str, value: &str) -> postmark::api::email::Header {
   }
 }
 
+pub struct PostmarkClient {
+  server_token: String,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum PostmarkClientError {
+  #[error(transparent)]
+  Url(#[from] url::ParseError),
+  #[error(transparent)]
+  Request(#[from] reqwest::Error),
+  #[error(transparent)]
+  Http(#[from] http::Error),
+}
+
+#[async_trait::async_trait]
+impl postmark::Client for PostmarkClient {
+  type Error = PostmarkClientError;
+
+  async fn execute(
+    &self,
+    req: http::Request<Bytes>,
+  ) -> Result<http::Response<Bytes>, Self::Error> {
+    let (parts, body) = req.into_parts();
+    let path = parts.uri.path_and_query().map_or("/", |p| p.as_str());
+    let url = url::Url::parse(postmark::POSTMARK_API_URL)?.join(path)?;
+    let response = shared_http_client()
+      .request(parts.method, url)
+      .headers(parts.headers)
+      .header("X-Postmark-Server-Token", &self.server_token)
+      .body(body)
+      .fetch()
+      .await?;
+    let mut builder = http::Response::builder().status(response.status());
+    for (name, value) in response.headers() {
+      builder = builder.header(name, value);
+    }
+    Ok(builder.body(response.bytes().await?)?)
+  }
+}
+
+impl std::fmt::Debug for PostmarkClient {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("PostmarkClient").finish_non_exhaustive()
+  }
+}
+
 #[derive(Debug)]
 pub struct EmailSender {
   postmark: PostmarkClient,
@@ -64,7 +114,9 @@ impl EmailSender {
     from_name: String,
   ) -> Self {
     Self::new(
-      PostmarkClient::builder().server_token(token).build(),
+      PostmarkClient {
+        server_token: token,
+      },
       from,
       from_name,
     )
