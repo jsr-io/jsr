@@ -1,12 +1,13 @@
 // Copyright 2024 the JSR authors. All rights reserved. MIT license.
 
-use hyper::Body;
+use crate::router::RequestExt;
+use axum::Router;
+use axum::body::Body;
+use axum::routing::get;
+use axum::routing::post;
 use hyper::Request;
 use hyper::Response;
 use hyper::StatusCode;
-use routerify::Router;
-use routerify::prelude::RequestExt;
-use routerify_query::RequestQueryExt;
 use std::borrow::Cow;
 use tracing::Span;
 use tracing::field;
@@ -14,12 +15,6 @@ use tracing::instrument;
 use uuid::Uuid;
 
 use crate::RegistryUrl;
-use crate::db::FullTicket;
-use crate::db::FullTicketMessage;
-use crate::db::NewTicket;
-use crate::db::NewTicketMessage;
-use crate::db::Ticket;
-use crate::db::{Database, UserPublic};
 use crate::emails;
 use crate::emails::EmailArgs;
 use crate::emails::EmailQueue;
@@ -31,6 +26,13 @@ use crate::util;
 use crate::util::ApiResult;
 use crate::util::RequestIdExt;
 use crate::util::decode_json;
+use shared::db::Database;
+use shared::models::FullTicket;
+use shared::models::FullTicketMessage;
+use shared::models::NewTicket;
+use shared::models::NewTicketMessage;
+use shared::models::Ticket;
+use shared::models::UserPublic;
 
 use super::ApiError;
 use super::ApiTicket;
@@ -38,18 +40,16 @@ use super::ApiTicketMessage;
 use super::ApiTicketMessageOrAuditLog;
 use super::ApiTicketOverview;
 
-pub fn tickets_router() -> Router<Body, ApiError> {
-  Router::builder()
-    .post("/", util::auth(util::json(post_handler)))
-    .get("/:id", util::auth(util::json(get_handler)))
-    .post("/:id", util::auth(util::json(post_message_handler)))
-    .post("/:id/claim", util::auth(util::json(claim_handler)))
-    .get(
-      "/:id/attachments/:attachment",
-      util::auth(get_attachment_handler),
+pub fn tickets_router() -> Router {
+  Router::new()
+    .route("/", post(util::auth(util::json(post_handler))))
+    .route("/{id}", get(util::auth(util::json(get_handler))))
+    .route("/{id}", post(util::auth(util::json(post_message_handler))))
+    .route("/{id}/claim", post(util::auth(util::json(claim_handler))))
+    .route(
+      "/{id}/attachments/{attachment}",
+      get(util::auth(get_attachment_handler)),
     )
-    .build()
-    .unwrap()
 }
 
 /// How the caller proved they are allowed to see a ticket.
@@ -116,7 +116,7 @@ fn thread_for<'a>(
 /// Generates a `Message-ID` for an email JSR is about to send. Recorded against
 /// the message it announces, so a reply pointing back at it can be threaded onto
 /// the right ticket.
-fn new_email_message_id(registry_url: &RegistryUrl) -> String {
+pub(super) fn new_email_message_id(registry_url: &RegistryUrl) -> String {
   let domain = registry_url.0.host_str().unwrap_or("jsr.io");
   format!("<{}@{}>", Uuid::new_v4(), domain)
 }
@@ -454,11 +454,11 @@ fn content_disposition_attachment(filename: &str) -> String {
 mod test {
   use crate::api::ApiTicket;
   use crate::api::ApiTicketMessage;
-  use crate::db::TicketKind;
   use crate::util::test::ApiResultExt;
   use crate::util::test::TestSetup;
   use hyper::StatusCode;
   use serde_json::json;
+  use shared::models::TicketKind;
 
   #[tokio::test]
   async fn test_ticket() {

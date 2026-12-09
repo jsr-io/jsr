@@ -2,20 +2,20 @@
 
 use crate::RegistryUrl;
 use crate::api::ApiError;
-use crate::db::*;
-use crate::external::cloudflare::Turnstile;
 use crate::iam::ReqIamExt;
+use crate::router::RequestExt;
 use crate::util::ApiResult;
+use crate::util::oauth2_http_request;
 use crate::util::sanitize_redirect_url;
-use hyper::Body;
+use axum::body::Body;
 use hyper::Request;
 use hyper::Response;
 use hyper::StatusCode;
 use hyper::header;
-use oauth2::reqwest::async_http_client;
 use oauth2::{AccessToken, RedirectUrl, RefreshToken, StandardRevocableToken};
-use routerify::ext::RequestExt;
-use routerify_query::RequestQueryExt;
+use shared::db::*;
+use shared::external::cloudflare::Turnstile;
+use shared::models::*;
 use std::borrow::Cow;
 use tracing::Span;
 use tracing::instrument;
@@ -73,7 +73,7 @@ const TURNSTILE_FIELD: &str = "cf-turnstile-response";
 async fn turnstile_token(
   req: &mut Request<Body>,
 ) -> Result<Option<String>, ApiError> {
-  let bytes = hyper::body::to_bytes(req.body_mut())
+  let bytes = axum::body::to_bytes(std::mem::take(req.body_mut()), usize::MAX)
     .await
     .map_err(anyhow::Error::from)?;
 
@@ -85,7 +85,7 @@ async fn turnstile_token(
   )
 }
 
-#[instrument(name = "POST /login/:service", skip(req), err, fields(redirect))]
+#[instrument(name = "POST /login/:service", skip(req), fields(redirect))]
 pub async fn login_handler(
   mut req: Request<Body>,
 ) -> ApiResult<Response<Body>> {
@@ -161,12 +161,7 @@ pub async fn login_handler(
   )
 }
 
-#[instrument(
-  name = "GET /login/callback/:service",
-  skip(req),
-  err,
-  fields(state)
-)]
+#[instrument(name = "GET /login/callback/:service", skip(req), fields(state))]
 pub async fn login_callback_handler(
   req: Request<Body>,
 ) -> ApiResult<Response<Body>> {
@@ -214,7 +209,7 @@ pub async fn login_callback_handler(
         .set_pkce_verifier(oauth2::PkceCodeVerifier::new(
           oauth_state.pkce_code_verifier,
         ))
-        .request_async(async_http_client)
+        .request_async(&oauth2_http_request)
         .await?;
 
       db.delete_oauth_state(&oauth_state.csrf_token).await?;
@@ -229,7 +224,7 @@ pub async fn login_callback_handler(
         .set_pkce_verifier(oauth2::PkceCodeVerifier::new(
           oauth_state.pkce_code_verifier,
         ))
-        .request_async(async_http_client)
+        .request_async(&oauth2_http_request)
         .await?;
 
       db.delete_oauth_state(&oauth_state.csrf_token).await?;
@@ -261,7 +256,7 @@ pub async fn login_callback_handler(
   Ok(res)
 }
 
-#[instrument(name = "GET /logout", skip(req), err, fields(redirect))]
+#[instrument(name = "GET /logout", skip(req), fields(redirect))]
 pub async fn logout_handler(req: Request<Body>) -> ApiResult<Response<Body>> {
   let mut redirect_url = req
     .query("redirect")
@@ -284,7 +279,7 @@ pub async fn logout_handler(req: Request<Body>) -> ApiResult<Response<Body>> {
   )
 }
 
-#[instrument(name = "GET /connect/:service", skip(req), err, fields(redirect))]
+#[instrument(name = "GET /connect/:service", skip(req), fields(redirect))]
 pub async fn connect_handler(req: Request<Body>) -> ApiResult<Response<Body>> {
   let service = service_param(&req)?;
 
@@ -359,12 +354,7 @@ pub async fn connect_handler(req: Request<Body>) -> ApiResult<Response<Body>> {
   )
 }
 
-#[instrument(
-  name = "GET /connect/callback/:service",
-  skip(req),
-  err,
-  fields(state)
-)]
+#[instrument(name = "GET /connect/callback/:service", skip(req), fields(state))]
 pub async fn connect_callback_handler(
   req: Request<Body>,
 ) -> ApiResult<Response<Body>> {
@@ -421,7 +411,7 @@ pub async fn connect_callback_handler(
             .parse("./connect/callback/github")
             .unwrap(),
         )))
-        .request_async(async_http_client)
+        .request_async(&oauth2_http_request)
         .await?;
 
       db.delete_oauth_state(&oauth_state.csrf_token).await?;
@@ -443,7 +433,7 @@ pub async fn connect_callback_handler(
             .parse("./connect/callback/gitlab")
             .unwrap(),
         )))
-        .request_async(async_http_client)
+        .request_async(&oauth2_http_request)
         .await?;
 
       db.delete_oauth_state(&oauth_state.csrf_token).await?;
@@ -462,7 +452,7 @@ pub async fn connect_callback_handler(
   Ok(res)
 }
 
-#[instrument(name = "GET /disconnect/:service", skip(req), err, fields(state))]
+#[instrument(name = "GET /disconnect/:service", skip(req), fields(state))]
 pub async fn disconnect_handler(
   req: Request<Body>,
 ) -> ApiResult<Response<Body>> {
@@ -504,14 +494,14 @@ pub async fn disconnect_handler(
           .revoke_token(StandardRevocableToken::RefreshToken(
             RefreshToken::new(identity.refresh_token.unwrap()),
           ))?
-          .request_async(async_http_client)
+          .request_async(&oauth2_http_request)
           .await?;
         gitlab_oauth2_client
           .0
           .revoke_token(StandardRevocableToken::AccessToken(AccessToken::new(
             identity.access_token.unwrap(),
           )))?
-          .request_async(async_http_client)
+          .request_async(&oauth2_http_request)
           .await?;
       }
     }
@@ -537,9 +527,9 @@ pub async fn disconnect_handler(
 #[cfg(test)]
 mod tests {
   use crate::api::ApiFullUser;
-  use crate::db::NewOauthState;
   use hyper::StatusCode;
   use serde_json::json;
+  use shared::models::NewOauthState;
 
   //use super::*;
   use crate::util::test::{ApiResultExt, TestSetup};
@@ -693,17 +683,16 @@ mod tests {
   #[tokio::test]
   async fn user_admin_api() {
     let mut t = TestSetup::new().await;
-    let mock_user_id: uuid::Uuid =
-      "00000000-0000-0000-0000-000000000000".try_into().unwrap();
+    let user_id = t.user1.user.id;
 
-    let user = t.db().get_user(mock_user_id).await.unwrap().unwrap();
+    let user = t.db().get_user(user_id).await.unwrap().unwrap();
     assert!(!user.is_staff);
     assert!(!user.is_blocked);
 
     let token = t.staff_user.token.clone();
     let resp = t
       .http()
-      .patch(format!("/api/admin/users/{}", mock_user_id))
+      .patch(format!("/api/admin/users/{}", user_id))
       .body_json(json!({
         "isStaff": true
       }))
@@ -712,18 +701,17 @@ mod tests {
       .await
       .unwrap();
 
-    eprintln!("resp status {}", resp.status());
     assert!(resp.status().is_success());
-    let user = t.db().get_user(mock_user_id).await.unwrap().unwrap();
+    let user = t.db().get_user(user_id).await.unwrap().unwrap();
     assert!(user.is_staff);
     assert!(!user.is_blocked);
 
     // Try again without authorization header
     let resp = t
       .http()
-      .patch(format!("/api/admin/users/{}", mock_user_id))
+      .patch(format!("/api/admin/users/{}", user_id))
       .body_json(json!({
-        "isStaff": true
+        "isStaff": false
       }))
       .token(None)
       .call()
@@ -735,7 +723,7 @@ mod tests {
 
     let resp = t
       .http()
-      .patch(format!("/api/admin/users/{}", mock_user_id))
+      .patch(format!("/api/admin/users/{}", user_id))
       .body_json(json!({
         "isStaff": false,
         "isBlocked": true,
@@ -746,10 +734,10 @@ mod tests {
       .await
       .unwrap();
     assert!(resp.status().is_success());
-    let user = t.db().get_user(mock_user_id).await.unwrap().unwrap();
+    let user = t.db().get_user(user_id).await.unwrap().unwrap();
     assert!(!user.is_staff);
     assert!(user.is_blocked);
-    assert_eq!(user.scope_limit, 30);
+    assert_eq!(user.scope_limit, Some(30));
   }
 
   #[tokio::test]

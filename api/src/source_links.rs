@@ -20,10 +20,43 @@ use deno_graph::analysis::TypeScriptReference;
 use deno_semver::RangeSetOrTag;
 use url::Url;
 
-use crate::ids::PackageName;
-use crate::ids::ScopeName;
-use crate::ids::Version;
-use crate::tree_sitter::SourceLink;
+use shared::ids::PackageName;
+use shared::ids::ScopeName;
+use shared::ids::Version;
+
+#[derive(Debug, Clone)]
+pub struct SourceLink {
+  pub range: std::ops::Range<usize>,
+  pub href: String,
+}
+
+pub fn to_utf16_ranges(
+  source: &str,
+  links: Vec<SourceLink>,
+) -> Vec<SourceLink> {
+  let mut byte = 0;
+  let mut utf16 = 0;
+  let mut chars = source.chars();
+  let mut advance_to = |target: usize| {
+    while byte < target {
+      let Some(c) = chars.next() else { break };
+      byte += c.len_utf8();
+      utf16 += c.len_utf16();
+    }
+    utf16
+  };
+  links
+    .into_iter()
+    .map(|link| {
+      let start = advance_to(link.range.start);
+      let end = advance_to(link.range.end);
+      SourceLink {
+        range: start..end,
+        href: link.href,
+      }
+    })
+    .collect()
+}
 
 /// Everything needed to turn a specifier into a URL on this site.
 pub struct LinkContext<'a> {
@@ -330,6 +363,20 @@ mod tests {
     assert_eq!(resolve("bun:test", FILES), None);
     assert_eq!(resolve("cloudflare:workers", FILES), None);
     assert_eq!(resolve("lodash", FILES), None);
+  }
+
+  #[test]
+  fn utf16_ranges_count_code_units() {
+    let source = "// é😀\nimport \"./a.ts\";";
+    let start = source.find('"').unwrap();
+    let links = vec![SourceLink {
+      range: start..start + "\"./a.ts\"".len(),
+      href: "/a".to_string(),
+    }];
+    let converted = to_utf16_ranges(source, links);
+    let utf16_start = source[..start].encode_utf16().count();
+    assert_eq!(converted[0].range, utf16_start..utf16_start + 8);
+    assert_eq!(utf16_start, start - 3);
   }
 
   #[test]

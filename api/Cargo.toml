@@ -5,144 +5,76 @@ edition = "2024"
 resolver = "2"
 
 [dependencies]
-sqlx = { version = "0.8.6", default-features = false, features = [
-    "runtime-tokio",
-    "tls-rustls",
-    "migrate",
-    "postgres",
-    "macros",
-    "uuid",
-    "chrono",
-    "json",
-    "ipnetwork",
-] }
-urlencoding = "2.1.3"
-anyhow = "1"
-base64 = "0.21"
-bytes = "1"
-chrono = { version = "0.4", features = ["serde"] }
-oauth2 = "4.4.1"
-futures = "0.3"
-hyper = { version = "0.14", features = [
-    "http1",
-    "http2",
-    "client",
-    "server",
-    "stream",
-] }
-once_cell = "1"
-percent-encoding = "2"
-rand = "0.8"
-ring = "0.17"
-sha2 = "0.10.7"
-crc32fast = "1.3.2"
-routerify = "3"
-routerify-query = "3"
-reqwest = { version = "0.11.18", default-features = false, features = [
-    "rustls-tls",
-    "stream",
-    "gzip",
-    "brotli",
-    "json",
-    "multipart",
-] }
-rmp-serde = "1"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-tokio = { version = "1", features = ["full"] }
-tokio-stream = "0.1"
-url = "2.5.4"
-uuid = { version = "1", features = ["v4", "serde"] }
-clap = { version = "4", default-features = false, features = [
-    "derive",
-    "std",
-    "env",
-    "help",
-    "usage",
-    "error-context",
-    "suggestions",
-] }
-dotenvy = "0.15.7"
-const_format = { version = "0.2", features = ["const_generics"] }
-tar = "0.4"
-tracing = "0.1"
-tracing-futures = "0.2"
-tracing-opentelemetry = "0.28"
-tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
-opentelemetry = { version = "0.27", features = ["trace", "logs"] }
-opentelemetry_sdk = { version = "0.27", features = [
-    "rt-tokio",
-    "trace",
-    "logs",
-] }
-# Bridges `tracing` events into OpenTelemetry log records so the same logs we
-# print to stdout are also exported over OTLP (to Grafana Cloud Loki).
-opentelemetry-appender-tracing = "0.27"
-# OTLP over HTTP/protobuf (not gRPC): the managed Grafana Cloud OTLP gateway only
-# speaks OTLP/HTTP. `reqwest-client` routes export through reqwest (its own
-# reqwest 0.12, separate from the app's reqwest 0.11). Default `grpc-tonic` is
-# off. `http-proto` enables trace+metrics; `logs` is listed explicitly because
-# it does not.
-opentelemetry-otlp = { version = "0.27", default-features = false, features = [
-    "trace",
-    "logs",
-    "http-proto",
-    "reqwest-client",
-] }
-rust-s3 = { version = "0.37.1", default-features = false, features = ["tokio-rustls-tls"] }
-deno_semver = "0.10.1"
-flate2 = "1"
-thiserror = "2"
-async-tar = "0.4.2"
-async-compression = { version = "0.4", features = ["futures-io", "gzip"] }
-deno_graph = "=0.110.2"
-deno_ast = { version = "0.53.0", features = ["view"] }
-# sync with frontend/deno.json
-deno_doc = { version = "=0.206.0", features = ["comrak"] }
-deno_error = "0.7.0"
-comrak = { version = "0.29.0", default-features = false }
-ammonia = "4.0.0"
-async-trait = "0.1.73"
-jsonwebkey = { version = "0.3.5", features = ["jsonwebtoken", "jwt-convert"] }
-jsonwebtoken = "8.3.0"
-indexmap = { version = "2.13.0", features = ["serde"] }
-pin-project = "1.1.3"
-regex = "1.10.2"
-postmark = { version = "=0.10.0", features = ["reqwest-rustls-tls"] }
-handlebars = "5.0.0"
-jsonc-parser = { version = "0.26.3", features = ["serde"] }
-sha1 = "0.10.6"
-infer = "0.15.0"
-x509-parser = { version = "0.15.1", features = ["verify"] }
-sitemap-rs = "0.2.1"
-askalono = "0.5.0"
-moka = { version = "0.12", features = ["future"] }
+anyhow.workspace = true
+async-trait.workspace = true
+axum.workspace = true
+base64.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+clap.workspace = true
+deno_ast.workspace = true
+deno_doc.workspace = true
+deno_error.workspace = true
+deno_graph.workspace = true
+deno_semver.workspace = true
+dotenvy.workspace = true
+flate2.workspace = true
+futures.workspace = true
+hyper.workspace = true
+indexmap.workspace = true
+moka.workspace = true
+once_cell.workspace = true
+percent-encoding.workspace = true
+rand.workspace = true
+regex.workspace = true
+reqwest.workspace = true
+rmp-serde.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tar.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tower.workspace = true
+tracing.workspace = true
+url.workspace = true
+uuid.workspace = true
 
-tree-sitter-highlight = "0.22.6"
-tree-sitter-javascript = "0.21.4"
-tree-sitter-typescript = "0.21.2"
-tree-sitter-json = "0.21.0"
-tree-sitter-regex = "0.21.0"
-tree-sitter-css = "0.21.0"
-tree-sitter-md = "0.2.3"
-tree-sitter-rust = "0.21.2"
-tree-sitter-html = "0.20.3"
-tree-sitter-bash = "0.21.0"
-tree-sitter-xml = "0.6.4"
-tree-sitter-toml-ng = "0.6.0"
-tree-sitter-yaml = "0.6.1"
-tree-sitter-c = "0.21.4"
+urlencoding = "2.1.3"
+# `default-features = false` leaves out oauth2's own reqwest client; the flows
+# go through `util::oauth2_http_request` on the app's reqwest instead.
+oauth2 = { version = "5", default-features = false }
+ring = "0.17"
+crc32fast.workspace = true
+tokio-stream = "0.1"
+comrak = { version = "0.56.0", default-features = false }
+ammonia = "4.0.0"
+handlebars = "5.0.0"
+x509-parser = { version = "0.18", features = ["verify"] }
+sitemap-rs = "0.2.1"
+
 lazy_static = "1.5.0"
+shared = { path = "../shared", package = "registry_api_shared" }
+registry_api_tasks = { path = "../tasks" }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+worker.workspace = true
+wasm-bindgen.workspace = true
+wasm-bindgen-futures.workspace = true
+js-sys.workspace = true
+web-sys.workspace = true
+worker-sys.workspace = true
+# aws-lc doesn't build for emscripten.
+jsonwebtoken = { version = "11", features = ["rust_crypto"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+tokio = { version = "1", features = ["full"] }
 tikv-jemallocator = { version = "0.6", features = ["profiling"] }
 tikv-jemalloc-ctl = { version = "0.6", features = ["stats"] }
-registry_api_macros = { path = "macros" }
-jsr_types = { path = "../crates/jsr_types", features = ["sqlx"] }
-
-[build-dependencies]
-askalono = "0.5.0"
+jsonwebtoken = { version = "11", features = ["aws_lc_rs"] }
 
 [dev-dependencies]
-flate2 = "1"
-deno_semver = "0.10.1"
-pretty_assertions = "1.4.0"
-jsr_types = { path = "../crates/jsr_types", features = ["sqlx", "testing"] }
+pretty_assertions.workspace = true
+shared = { path = "../shared", package = "registry_api_shared", features = [
+    "testing",
+] }

@@ -21,8 +21,9 @@ export interface FullUser extends User {
   email: string | null;
   isStaff: boolean;
   isBlocked: boolean;
+  deletionHold: boolean;
   scopeUsage: number;
-  scopeLimit: number;
+  scopeLimit: number | null;
   inviteCount: number;
   newerTicketMessagesCount: number;
 }
@@ -200,8 +201,16 @@ export interface SourceDir {
 export interface SourceFile {
   kind: "file";
   size: number;
-  view: string | null;
+  content: string | null;
+  links: SourceLink[];
   rendered: string | null;
+  truncated: boolean;
+}
+
+export interface SourceLink {
+  start: number;
+  end: number;
+  href: string;
 }
 
 export interface PackageVersionSource {
@@ -349,7 +358,9 @@ export type TicketKind =
   | "scope_quota_increase"
   | "scope_claim"
   | "package_report"
-  | "other";
+  | "other"
+  /// Opened by staff, addressed to the user who appears as its reporter.
+  | "staff_outreach";
 
 export interface NewTicket {
   kind: TicketKind;

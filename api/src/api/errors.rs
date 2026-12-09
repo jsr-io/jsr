@@ -1,13 +1,30 @@
 // Copyright 2024 the JSR authors. All rights reserved. MIT license.
-use hyper::Body;
-use hyper::Response;
 use std::borrow::Cow;
 
 use super::ApiPublishingTask;
-use crate::errors;
-use crate::s3::S3Error;
+use shared::db::DbError;
+use shared::errors::SharedError;
+use shared::s3::S3Error;
 
-errors!(
+shared::errors!(
+  ApiError:
+  InternalServerError {
+    status: INTERNAL_SERVER_ERROR,
+    "Internal Server Error",
+  },
+  MalformedRequest {
+    status: BAD_REQUEST,
+    fields: { msg: Cow<'static, str> },
+    ({ msg }) => "Malformed request: {msg}.",
+  },
+  PackageVersionNotFound {
+    status: NOT_FOUND,
+    "The requested package version was not found.",
+  },
+  PublishNotFound {
+    status: NOT_FOUND,
+    "The requested publish was not found.",
+  },
   TarballSizeLimitExceeded {
     status: PAYLOAD_TOO_LARGE,
     fields: { size: u64, max_size: u64 },
@@ -23,13 +40,21 @@ errors!(
     status: BAD_REQUEST,
     "The uploaded content must be gzip encoded, and the content-encoding header must be set to 'gzip'.",
   },
-  PublishNotFound {
-    status: NOT_FOUND,
-    "The requested publish was not found.",
-  },
   UserNotFound {
     status: NOT_FOUND,
     "The requested user was not found. Only users who have logged in to JSR at least once are visible.",
+  },
+  CannotDeleteServiceAccount {
+    status: BAD_REQUEST,
+    "The service account cannot be deleted.",
+  },
+  CannotModifyServiceAccount {
+    status: BAD_REQUEST,
+    "The service account cannot be modified.",
+  },
+  UserDeletionHeld {
+    status: CONFLICT,
+    "This account cannot be deleted at this time because it is subject to a deletion hold, for example due to a pending legal or moderation matter. Contact support for more information.",
   },
   ScopeNotFound {
     status: NOT_FOUND,
@@ -38,10 +63,6 @@ errors!(
   PackageNotFound {
     status: NOT_FOUND,
     "The requested package was not found.",
-  },
-  PackageVersionNotFound {
-    status: NOT_FOUND,
-    "The requested package version was not found.",
   },
   PackageAnalysisFailed {
     status: BAD_REQUEST,
@@ -60,6 +81,10 @@ errors!(
     status: NOT_FOUND,
     "Documentation is only available for the latest version of a package.",
   },
+  DocsSymbolListingTooLarge {
+    status: PAYLOAD_TOO_LARGE,
+    "This package has too many symbols to list them all at once.",
+  },
   EntrypointOrSymbolNotFound {
     status: NOT_FOUND,
     "The requested entrypoint or symbol was not found.",
@@ -71,15 +96,6 @@ errors!(
   TokenNotFound {
     status: NOT_FOUND,
     "The requested token was not found.",
-  },
-  InternalServerError {
-    status: INTERNAL_SERVER_ERROR,
-    "Internal Server Error",
-  },
-  MalformedRequest {
-    status: BAD_REQUEST,
-    fields: { msg: Cow<'static, str> },
-    ({ msg }) => "Malformed request: {msg}.",
   },
   GithubOauthError {
     status: BAD_REQUEST,
@@ -267,7 +283,15 @@ errors!(
   },
   DeleteVersionHasDependents {
     status: BAD_REQUEST,
-    "The requested package version has dependents. Only a version without dependents can be deleted.",
+    "The requested package version is depended on by other published packages, and no other version satisfies their version constraints. It cannot be deleted.",
+  },
+  DeleteVersionTooOld {
+    status: BAD_REQUEST,
+    "The requested package version was published more than 24 hours ago. Only versions published in the last 24 hours can be deleted.",
+  },
+  DeleteVersionTooManyDownloads {
+    status: BAD_REQUEST,
+    "The requested package version has already been downloaded too many times to be deleted.",
   },
   TicketNotFound {
     status: NOT_FOUND,
@@ -301,17 +325,34 @@ errors!(
     status: BAD_REQUEST,
     "You cannot disconnect the last connected service.",
   },
+  InvalidProvenanceBundle {
+    status: BAD_REQUEST,
+    fields: { msg: String },
+    ({ msg }) => "The provenance bundle could not be verified: {msg}.",
+  },
 );
 
-pub fn map_unique_violation(err: sqlx::Error, new_err: ApiError) -> ApiError {
-  if let Some(db_err) = err.as_database_error()
-    && let Some(code) = db_err.code()
-  {
-    // Code 23505 is unique_violation.
-    // See https://www.postgresql.org/docs/13/errcodes-appendix.html
-    if code == "23505" {
-      return new_err;
+impl From<SharedError> for ApiError {
+  fn from(error: SharedError) -> ApiError {
+    match error {
+      SharedError::InternalServerError => ApiError::InternalServerError,
+      SharedError::MalformedRequest { msg } => {
+        ApiError::MalformedRequest { msg }
+      }
+      SharedError::PackageVersionNotFound => ApiError::PackageVersionNotFound,
+      SharedError::PublishNotFound => ApiError::PublishNotFound,
+      SharedError::MissingTurnstileToken => ApiError::MissingTurnstileToken,
+      SharedError::InvalidTurnstileToken => ApiError::InvalidTurnstileToken,
+      SharedError::TurnstileVerificationFailed => {
+        ApiError::TurnstileVerificationFailed
+      }
     }
+  }
+}
+
+pub fn map_unique_violation(err: DbError, new_err: ApiError) -> ApiError {
+  if err.is_unique_violation() {
+    return new_err;
   }
   err.into()
 }
@@ -323,8 +364,19 @@ impl From<anyhow::Error> for ApiError {
   }
 }
 
-impl From<sqlx::Error> for ApiError {
-  fn from(error: sqlx::Error) -> ApiError {
+impl From<crate::provenance::ProvenanceError> for ApiError {
+  fn from(error: crate::provenance::ProvenanceError) -> ApiError {
+    match error {
+      crate::provenance::ProvenanceError::InvalidBundle(msg) => {
+        ApiError::InvalidProvenanceBundle { msg }
+      }
+      crate::provenance::ProvenanceError::Internal(error) => error.into(),
+    }
+  }
+}
+
+impl From<DbError> for ApiError {
+  fn from(error: DbError) -> ApiError {
     anyhow::Error::from(error).into()
   }
 }
@@ -353,58 +405,21 @@ impl From<serde_json::Error> for ApiError {
   }
 }
 
-impl From<oauth2::reqwest::Error<reqwest::Error>> for ApiError {
-  fn from(error: oauth2::reqwest::Error<reqwest::Error>) -> ApiError {
-    anyhow::Error::from(error).into()
-  }
-}
-
 impl
   From<
     oauth2::RequestTokenError<
-      oauth2::reqwest::Error<reqwest::Error>,
+      reqwest::Error,
       oauth2::basic::BasicErrorResponse,
     >,
   > for ApiError
 {
   fn from(
     error: oauth2::RequestTokenError<
-      oauth2::reqwest::Error<reqwest::Error>,
+      reqwest::Error,
       oauth2::basic::BasicErrorResponse,
     >,
   ) -> ApiError {
     anyhow::Error::from(error).into()
-  }
-}
-
-impl
-  From<
-    oauth2::RequestTokenError<
-      oauth2::reqwest::Error<reqwest::Error>,
-      oauth2::DeviceCodeErrorResponse,
-    >,
-  > for ApiError
-{
-  fn from(
-    error: oauth2::RequestTokenError<
-      oauth2::reqwest::Error<reqwest::Error>,
-      oauth2::DeviceCodeErrorResponse,
-    >,
-  ) -> ApiError {
-    anyhow::Error::from(error).into()
-  }
-}
-
-impl From<oauth2::RequestTokenError<ApiError, oauth2::DeviceCodeErrorResponse>>
-  for ApiError
-{
-  fn from(
-    error: oauth2::RequestTokenError<ApiError, oauth2::DeviceCodeErrorResponse>,
-  ) -> ApiError {
-    match error {
-      oauth2::RequestTokenError::Request(e) => e,
-      e => anyhow::Error::from(e).into(),
-    }
   }
 }
 
@@ -417,14 +432,14 @@ impl From<oauth2::ConfigurationError> for ApiError {
 impl
   From<
     oauth2::RequestTokenError<
-      oauth2::reqwest::Error<reqwest::Error>,
+      reqwest::Error,
       oauth2::basic::BasicRevocationErrorResponse,
     >,
   > for ApiError
 {
   fn from(
     error: oauth2::RequestTokenError<
-      oauth2::reqwest::Error<reqwest::Error>,
+      reqwest::Error,
       oauth2::basic::BasicRevocationErrorResponse,
     >,
   ) -> ApiError {
@@ -432,8 +447,20 @@ impl
   }
 }
 
-impl From<crate::docs::DocNodeCacheError> for ApiError {
-  fn from(error: crate::docs::DocNodeCacheError) -> ApiError {
+impl From<crate::object_cache::ObjectCacheError> for ApiError {
+  fn from(error: crate::object_cache::ObjectCacheError) -> ApiError {
+    anyhow::Error::from(error).into()
+  }
+}
+
+impl From<crate::docs::GenerateCtxCacheError> for ApiError {
+  fn from(error: crate::docs::GenerateCtxCacheError) -> ApiError {
+    anyhow::Error::from(error).into()
+  }
+}
+
+impl From<shared::docs::DocNodeCacheError> for ApiError {
+  fn from(error: shared::docs::DocNodeCacheError) -> ApiError {
     anyhow::Error::from(error).into()
   }
 }
@@ -450,8 +477,35 @@ impl From<std::io::Error> for ApiError {
   }
 }
 
+impl From<std::fmt::Error> for ApiError {
+  fn from(error: std::fmt::Error) -> ApiError {
+    anyhow::Error::from(error).into()
+  }
+}
+
 impl From<std::string::FromUtf8Error> for ApiError {
   fn from(error: std::string::FromUtf8Error) -> ApiError {
     anyhow::Error::from(error).into()
+  }
+}
+
+impl axum::response::IntoResponse for ApiError {
+  fn into_response(self) -> axum::response::Response {
+    let is_server_error = self.status_code().is_server_error();
+    let span = tracing::Span::current();
+    span.record(
+      "otel.status_code",
+      if is_server_error { "error" } else { "ok" },
+    );
+    // Only server errors (5xx) are logged. Client errors (4xx, e.g. 404s) are
+    // expected and would otherwise pollute error logs and trace error rates. The
+    // route handlers no longer carry `err` on their `#[instrument]`, so this is
+    // the single place a directly-constructed 5xx `ApiError` gets surfaced;
+    // anyhow-backed 5xx are additionally logged at their origin (leaf spans keep
+    // `err`).
+    if is_server_error {
+      tracing::error!(error = %self, status = self.status_code().as_u16());
+    }
+    self.json_response()
   }
 }

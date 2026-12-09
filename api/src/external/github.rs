@@ -1,11 +1,10 @@
 // Copyright 2024 the JSR authors. All rights reserved. MIT license.
 
+use crate::util::Fetch;
 use std::fmt::Display;
 use std::str::FromStr;
 
 use crate::api::ApiError;
-use crate::db::Database;
-use crate::db::Permissions;
 use crate::external::oidc;
 use crate::external::oidc::OidcProvider;
 use crate::external::oidc::OidcProviderKind;
@@ -13,9 +12,11 @@ use crate::iam::IamInfo;
 use crate::iam::Principal;
 use crate::util::ApiResult;
 use crate::util::shared_http_client;
-use hyper::StatusCode;
+use reqwest::StatusCode;
 use serde::Deserialize;
 use serde::Deserializer;
+use shared::db::Database;
+use shared::models::Permissions;
 use tracing::Span;
 use tracing::field;
 use tracing::instrument;
@@ -36,7 +37,7 @@ impl GitHubUserClient {
     let response = shared_http_client()
       .get(format!("https://api.github.com{}", path))
       .bearer_auth(&self.access_token)
-      .send()
+      .fetch()
       .await?;
     Ok(response)
   }
@@ -138,7 +139,7 @@ impl GitHubAppClient {
       ))
       .basic_auth(&self.id, Some(&self.secret))
       .json(&serde_json::json!({ "access_token": access_token }))
-      .send()
+      .fetch()
       .await?;
 
     let status = res.status();
@@ -285,7 +286,7 @@ fn extract_unverified_issuer(token: &str) -> ApiResult<String> {
   Ok(claims.iss)
 }
 
-#[instrument(name = "github::verify_oidc_token", err, skip(token))]
+#[instrument(name = "github::verify_oidc_token", skip(token))]
 pub async fn verify_oidc_token(token: &str) -> ApiResult<GitHubClaims> {
   // The issuer is needed before verification to know which JWKS endpoint to
   // fetch: enterprise-scoped issuers serve their keys from their own path.
@@ -305,7 +306,7 @@ pub struct GithubOidcTokenAud {
 /// Verify a GitHub Actions OIDC token and turn it into an [`IamInfo`].
 /// Records `repo.id` and (if the OIDC actor maps to a known JSR user)
 /// `user.id` on the provided span.
-#[instrument(name = "github::build_iam_info", err, skip(db, token, span))]
+#[instrument(name = "github::build_iam_info", skip(db, token, span))]
 pub async fn build_iam_info(
   db: &Database,
   token: &str,

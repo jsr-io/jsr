@@ -3,7 +3,7 @@ use clap::ArgAction;
 use clap::Parser;
 use url::Url;
 
-use crate::gcp::MetadataStrategy;
+use shared::gcp::MetadataStrategy;
 
 #[derive(Parser)]
 pub struct Config {
@@ -60,6 +60,10 @@ pub struct Config {
   )]
   /// The strategy to use to retrieve metadata from the GCP environment.
   pub metadata_strategy: MetadataStrategy,
+
+  #[clap(long = "gcp_service_account_key", env = "GCP_SERVICE_ACCOUNT_KEY")]
+  /// Service account key JSON for the `service_account_key` metadata strategy.
+  pub gcp_service_account_key: Option<String>,
 
   #[clap(
     long = "database_url",
@@ -245,6 +249,12 @@ pub struct Config {
   /// The size of the database connection pool.
   pub database_pool_size: u32,
 
+  #[clap(long = "service_account_token", env = "SERVICE_ACCOUNT_TOKEN")]
+  /// A static bearer token for the system service account
+  /// (00000000-0000-0000-0000-000000000000). When set, a token with this
+  /// value's hash is upserted into the database on startup.
+  pub service_account_token: Option<String>,
+
   #[clap(long = "db_client_cert", env = "DB_CLIENT_CERT")]
   /// PEM client certificate presented when connecting to the database over
   /// TLS. Required once the DB enforces `TRUSTED_CLIENT_CERTIFICATE_REQUIRED`;
@@ -253,6 +263,36 @@ pub struct Config {
 
   #[clap(long = "db_client_key", env = "DB_CLIENT_KEY")]
   /// PEM private key matching `db_client_cert`.
+  pub db_client_key: Option<String>,
+
+  #[clap(long = "setup", default_value_t = true, action = ArgAction::Set)]
+  /// Migrate the database and upsert the service account token on startup.
+  /// Off on the worker, which builds the app for every request, and on the
+  /// deployed Cloud Run services: deploys run `registry_api setup` once
+  /// instead.
+  pub setup: bool,
+}
+
+/// The configuration of `registry_api setup`, which migrates the database
+/// and upserts the service account token, then exits. Takes the same
+/// database settings as [`Config`], and nothing else, so it can run without
+/// the service's other configuration.
+#[derive(Parser)]
+pub struct SetupConfig {
+  #[clap(
+    long = "database_url",
+    env = "DATABASE_URL",
+    default_value = "postgres://user:password@localhost/registry"
+  )]
+  pub database_url: String,
+
+  #[clap(long = "service_account_token", env = "SERVICE_ACCOUNT_TOKEN")]
+  pub service_account_token: Option<String>,
+
+  #[clap(long = "db_client_cert", env = "DB_CLIENT_CERT")]
+  pub db_client_cert: Option<String>,
+
+  #[clap(long = "db_client_key", env = "DB_CLIENT_KEY")]
   pub db_client_key: Option<String>,
 }
 
@@ -263,6 +303,10 @@ impl std::fmt::Debug for Config {
       .field("publishing_bucket", &self.publishing_bucket)
       .field("modules_bucket", &self.modules_bucket)
       .field("metadata_strategy", &self.metadata_strategy)
+      .field(
+        "gcp_service_account_key",
+        &self.gcp_service_account_key.as_ref().map(|_| "***"),
+      )
       .field("database_url", &"***")
       .field("github_client_id", &self.github_client_id)
       .field("github_client_secret", &"***")
@@ -296,10 +340,15 @@ impl std::fmt::Debug for Config {
       .field("email_from", &self.email_from)
       .field("email_from_name", &self.email_from_name)
       .field(
+        "service_account_token",
+        &self.service_account_token.as_ref().map(|_| "***"),
+      )
+      .field(
         "db_client_cert",
         &self.db_client_cert.as_ref().map(|_| "***"),
       )
       .field("db_client_key", &self.db_client_key.as_ref().map(|_| "***"))
+      .field("setup", &self.setup)
       .finish()
   }
 }

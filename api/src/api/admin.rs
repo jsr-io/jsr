@@ -1,31 +1,38 @@
 // Copyright 2024 the JSR authors. All rights reserved. MIT license.
-use crate::FallbackRegistryUrl;
-use crate::NpmUrl;
-use crate::RegistryUrl;
-use crate::external::algolia::AlgoliaClient;
-use crate::s3::Buckets;
-use hyper::Body;
+use axum::Router;
+use axum::body::Body;
+use axum::routing::delete;
+use axum::routing::get;
+use axum::routing::patch;
+use axum::routing::post;
 use hyper::Request;
-use routerify::Router;
-use routerify::prelude::RequestExt;
-use routerify_query::RequestQueryExt;
+use registry_api_tasks::analysis::PackageAnalysisData;
+use registry_api_tasks::analysis::analyze_package;
+use registry_api_tasks::publish::publish_task;
+use shared::FallbackRegistryUrl;
+use shared::NpmUrl;
+use shared::RegistryUrl;
+use shared::external::algolia::AlgoliaClient;
+use shared::ids::PackagePath;
+use shared::router::RequestExt;
+use shared::s3::Buckets;
+use shared::util::LicenseStore;
 use tracing::Instrument;
 use tracing::Span;
 use tracing::field;
 use tracing::instrument;
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
-use crate::analysis::PackageAnalysisData;
-use crate::analysis::analyze_package;
-use crate::db::*;
+use crate::emails;
+use crate::emails::EmailArgs;
+use crate::emails::EmailQueue;
+use crate::emails::EmailSender;
+use crate::emails::EmailThread;
 use crate::iam::ReqIamExt;
-use crate::ids::PackagePath;
-use crate::ids::ScopeDescription;
-use crate::publish::publish_task;
 use crate::util;
 use crate::util::ApiResult;
-use crate::util::LicenseStore;
 use crate::util::RequestIdExt;
 use crate::util::decode_json;
 use crate::util::pagination;
@@ -33,35 +40,48 @@ use crate::util::search;
 use crate::util::sort;
 
 use super::ApiError;
-use super::PublishQueue;
 use super::map_unique_violation;
 use super::types::*;
+use shared::PublishQueue;
+use shared::db::*;
+use shared::errors::SharedError;
+use shared::ids::ScopeDescription;
+use shared::models::*;
 
-pub fn admin_router() -> Router<Body, ApiError> {
-  Router::builder()
-    .get("/users", util::auth(util::json(list_users)))
-    .patch("/users/:user_id", util::auth(util::json(update_user)))
-    .get("/scopes", util::auth(util::json(list_scopes)))
-    .post("/scopes", util::auth(util::json(assign_scope)))
-    .patch("/scopes/:scope", util::auth(util::json(patch_scopes)))
-    .get("/packages", util::auth(util::json(list_packages)))
-    .post(
-      "/packages/:scope/:package/:version/recompute_meta",
-      util::auth(util::json(recompute_package_version_meta)),
+pub fn admin_router() -> Router {
+  Router::new()
+    .route("/users", get(util::auth(util::json(list_users))))
+    .route(
+      "/users/{user_id}",
+      patch(util::auth(util::json(update_user))),
     )
-    .get(
+    .route("/users/{user_id}", delete(util::auth(delete_user_admin)))
+    .route(
+      "/users/{user_id}/tickets",
+      post(util::auth(util::json(create_outreach_ticket))),
+    )
+    .route("/scopes", get(util::auth(util::json(list_scopes))))
+    .route("/scopes", post(util::auth(util::json(assign_scope))))
+    .route(
+      "/scopes/{scope}",
+      patch(util::auth(util::json(patch_scopes))),
+    )
+    .route("/packages", get(util::auth(util::json(list_packages))))
+    .route(
+      "/packages/{scope}/{package}/{version}/recompute_meta",
+      post(util::auth(util::json(recompute_package_version_meta))),
+    )
+    .route(
       "/publishing_tasks",
-      util::auth(util::json(list_publishing_tasks)),
+      get(util::auth(util::json(list_publishing_tasks))),
     )
-    .post(
-      "/publishing_tasks/:publishing_task/requeue",
-      util::auth(util::json(requeue_publishing_tasks)),
+    .route(
+      "/publishing_tasks/{publishing_task}/requeue",
+      post(util::auth(util::json(requeue_publishing_tasks))),
     )
-    .get("/tickets", util::auth(util::json(list_tickets)))
-    .patch("/tickets/:id", util::auth(util::json(patch_ticket)))
-    .get("/audit_logs", util::auth(util::json(list_audit_logs)))
-    .build()
-    .unwrap()
+    .route("/tickets", get(util::auth(util::json(list_tickets))))
+    .route("/tickets/{id}", patch(util::auth(util::json(patch_ticket))))
+    .route("/audit_logs", get(util::auth(util::json(list_audit_logs))))
 }
 
 #[instrument(name = "GET /api/admin/users", skip(req))]
@@ -94,12 +114,17 @@ pub async fn update_user(mut req: Request<Body>) -> ApiResult<ApiFullUser> {
   let ApiAdminUpdateUserRequest {
     is_staff,
     is_blocked,
+    deletion_hold,
     scope_limit,
   } = decode_json(&mut req).await?;
   let db = req.data::<Database>().unwrap();
 
   let iam = req.iam();
   let staff = iam.check_admin_access()?;
+
+  if user_id == uuid::Uuid::nil() {
+    return Err(ApiError::CannotModifyServiceAccount);
+  }
 
   let mut updated_user = None;
 
@@ -109,6 +134,12 @@ pub async fn update_user(mut req: Request<Body>) -> ApiResult<ApiFullUser> {
   if let Some(is_blocked) = is_blocked {
     updated_user =
       Some(db.user_set_blocked(&staff.id, user_id, is_blocked).await?);
+  }
+  if let Some(deletion_hold) = deletion_hold {
+    updated_user = Some(
+      db.user_set_deletion_hold(&staff.id, user_id, deletion_hold)
+        .await?,
+    );
   }
   if let Some(scope_limit) = scope_limit {
     updated_user = Some(
@@ -121,9 +152,148 @@ pub async fn update_user(mut req: Request<Body>) -> ApiResult<ApiFullUser> {
     Ok(updated_user.into())
   } else {
     Err(ApiError::MalformedRequest {
-      msg: "missing 'is_staff', 'is_blocked' or 'scope_limit' parameter".into(),
+      msg: "missing 'is_staff', 'is_blocked', 'deletion_hold' or 'scope_limit' parameter"
+        .into(),
     })
   }
+}
+
+#[instrument(
+  name = "DELETE /api/admin/users/:user_id",
+  skip(req),
+  fields(user_id)
+)]
+pub async fn delete_user_admin(
+  req: Request<Body>,
+) -> ApiResult<hyper::Response<Body>> {
+  let user_id = req.param_uuid("user_id")?;
+  Span::current().record("user_id", field::display(&user_id));
+
+  let iam = req.iam();
+  let staff = iam.check_admin_access()?;
+
+  if user_id == uuid::Uuid::nil() {
+    return Err(ApiError::CannotDeleteServiceAccount);
+  }
+
+  let db = req.data::<Database>().unwrap();
+
+  match db.delete_user(&staff.id, true, user_id).await? {
+    UserDeleteResult::Deleted => {
+      let resp = hyper::Response::builder()
+        .status(hyper::StatusCode::NO_CONTENT)
+        .body(Body::empty())
+        .unwrap();
+      Ok(resp)
+    }
+    UserDeleteResult::NotFound => Err(ApiError::UserNotFound),
+    UserDeleteResult::Held => Err(ApiError::UserDeletionHeld),
+  }
+}
+
+/// Opens a ticket addressed to a user, so that staff can start a conversation
+/// rather than only answer one. The user is notified by email when they have
+/// one; either way the ticket shows up in their account and unread badge, and
+/// replying works exactly as on a ticket they opened themselves.
+#[instrument(name = "POST /api/admin/users/:user_id/tickets", skip(req))]
+pub async fn create_outreach_ticket(
+  mut req: Request<Body>,
+) -> ApiResult<ApiTicket> {
+  let user_id = req.param_uuid("user_id")?;
+  Span::current().record("user_id", field::display(&user_id));
+  let ApiAdminNewOutreachTicketRequest {
+    subject,
+    message,
+    meta,
+  } = decode_json(&mut req).await?;
+  let db = req.data::<Database>().unwrap();
+
+  let iam = req.iam();
+  let staff = iam.check_admin_access()?;
+
+  let subject = subject.trim();
+  if subject.is_empty() {
+    return Err(
+      SharedError::MalformedRequest {
+        msg: "'subject' must not be empty".into(),
+      }
+      .into(),
+    );
+  }
+  if message.trim().is_empty() {
+    return Err(ApiError::TicketMessageEmpty);
+  }
+  let meta = meta.unwrap_or_else(|| serde_json::json!({}));
+  if !meta.is_object() {
+    return Err(ApiError::TicketMetaNotValid);
+  }
+
+  let user = db.get_user(user_id).await?.ok_or(ApiError::UserNotFound)?;
+
+  let email_sender = req.data::<Option<EmailSender>>().unwrap();
+  let registry_url = req.data::<RegistryUrl>().unwrap();
+
+  // Generated before the insert so the stored row and the header on the email
+  // announcing it agree, which is what makes the user's reply threadable. Only
+  // recorded when an email actually goes out: a user with no address on file
+  // gets the ticket on the web alone.
+  let email_message_id = match (&email_sender, &user.email) {
+    (Some(_), Some(_)) => {
+      Some(super::tickets::new_email_message_id(registry_url))
+    }
+    _ => None,
+  };
+
+  let (ticket, user, message) = db
+    .create_staff_outreach_ticket(
+      &staff.id,
+      user_id,
+      subject,
+      meta,
+      &message,
+      email_message_id.as_deref(),
+    )
+    .await?;
+
+  if let Some(email) = &user.email
+    && let Some(email_sender) = email_sender
+    && let Some(email_message_id) = &email_message_id
+  {
+    let email_args = EmailArgs::SupportTicketOutreach {
+      name: Cow::Borrowed(&user.name),
+      ticket_id: Cow::Owned(ticket.id.to_string()),
+      ticket_number: Cow::Borrowed(&ticket.ticket_number),
+      subject: Cow::Borrowed(subject),
+      content: Cow::Borrowed(&message.0.message),
+      registry_url: Cow::Borrowed(registry_url.0.as_str()),
+      registry_name: Cow::Borrowed(&email_sender.from_name),
+      support_email: Cow::Borrowed(&email_sender.from),
+    };
+    // Logged rather than returned: the ticket is already open, and failing the
+    // request would have staff open a second one. The sweeper re-drives
+    // anything left unsent.
+    if let Err(err) = emails::enqueue(
+      db,
+      email_sender,
+      req.data::<EmailQueue>().unwrap(),
+      email.clone(),
+      email_args,
+      Some(EmailThread {
+        message_id: email_message_id,
+        in_reply_to: None,
+        references: vec![],
+      }),
+    )
+    .await
+    {
+      tracing::error!("failed to queue email: {:?}", err);
+    }
+  }
+
+  Ok(ApiTicket::for_viewer(
+    (ticket, Some(user), vec![message]),
+    true,
+  ))
 }
 
 #[instrument(name = "GET /api/admin/scopes", skip(req))]
@@ -276,12 +446,12 @@ pub async fn recompute_package_version_meta(
   let package_version = db
     .get_package_version(&scope, &package, &version)
     .await?
-    .ok_or(ApiError::PackageVersionNotFound)?;
+    .ok_or(SharedError::PackageVersionNotFound)?;
 
   let mut files = HashMap::new();
   for file in db.list_package_files(&scope, &package, &version).await? {
     let s3_path =
-      crate::s3_paths::file_path(&scope, &package, &version, &file.path);
+      shared::s3_paths::file_path(&scope, &package, &version, &file.path);
     let bytes = buckets
       .modules_bucket
       .download(s3_path.into())
@@ -315,7 +485,7 @@ pub async fn recompute_package_version_meta(
     exports: package_version.exports.clone(),
     files,
   };
-  let output = tokio::task::spawn_blocking(move || {
+  let output = crate::util::spawn_blocking(move || {
     analyze_package(
       span,
       registry_url,
@@ -387,7 +557,7 @@ pub async fn requeue_publishing_tasks(req: Request<Body>) -> ApiResult<()> {
   let task = db
     .get_publishing_task(publishing_task_id)
     .await?
-    .ok_or(ApiError::PublishNotFound)?;
+    .ok_or(SharedError::PublishNotFound)?;
 
   if task.0.status == PublishingTaskStatus::Processing {
     db.update_publishing_task_status(
@@ -419,7 +589,7 @@ pub async fn requeue_publishing_tasks(req: Request<Body>) -> ApiResult<()> {
     let fallback_registry_url =
       req.data::<FallbackRegistryUrl>().unwrap().0.clone();
     let cache_purge = req
-      .data::<crate::external::cloudflare::CachePurge>()
+      .data::<shared::external::cloudflare::CachePurge>()
       .unwrap()
       .clone();
 
@@ -437,7 +607,7 @@ pub async fn requeue_publishing_tasks(req: Request<Body>) -> ApiResult<()> {
       cache_purge,
     )
     .instrument(span);
-    tokio::spawn(fut);
+    crate::util::spawn_background(fut);
   }
 
   Ok(())
@@ -458,7 +628,7 @@ pub async fn list_tickets(req: Request<Body>) -> ApiResult<ApiList<ApiTicket>> {
   let maybe_status = match req.query("status").map(String::as_str) {
     None | Some("") => None,
     Some(status) => Some(status.parse::<TicketStatus>().map_err(|_| {
-      ApiError::MalformedRequest {
+      SharedError::MalformedRequest {
         msg: "unknown ticket status filter".into(),
       }
     })?),
@@ -492,9 +662,12 @@ pub async fn patch_ticket(mut req: Request<Body>) -> ApiResult<ApiTicket> {
   let ticket = if let Some(status) = status {
     db.update_ticket_status(&staff.id, id, status).await?
   } else {
-    return Err(ApiError::MalformedRequest {
-      msg: "missing 'status' parameter".into(),
-    });
+    return Err(
+      SharedError::MalformedRequest {
+        msg: "missing 'status' parameter".into(),
+      }
+      .into(),
+    );
   };
 
   Ok(ApiTicket::for_viewer(ticket, true))
@@ -535,6 +708,131 @@ mod tests {
   use crate::util::test::TestSetup;
   use hyper::StatusCode;
   use serde_json::json;
+
+  #[tokio::test]
+  async fn create_outreach_ticket() {
+    use crate::api::ApiTicket;
+    use crate::api::ApiTicketActor;
+    use crate::api::ApiTicketMessage;
+    use shared::models::TicketKind;
+    use shared::models::TicketMessageDirection;
+    use shared::models::TicketStatus;
+
+    let mut t = TestSetup::new().await;
+    let staff_token = t.staff_user.token.clone();
+    let user_token = t.user1.token.clone();
+    let user_id = t.user1.user.id;
+    let path = format!("/api/admin/users/{user_id}/tickets");
+
+    // Not for regular users.
+    t.http()
+      .post(&path)
+      .token(Some(&user_token))
+      .body_json(json!({ "subject": "Hi", "message": "hello" }))
+      .call()
+      .await
+      .unwrap()
+      .expect_err_code(StatusCode::FORBIDDEN, "actorNotAuthorized")
+      .await;
+
+    // An empty message opens nothing.
+    t.http()
+      .post(&path)
+      .token(Some(&staff_token))
+      .body_json(json!({ "subject": "Hi", "message": "  " }))
+      .call()
+      .await
+      .unwrap()
+      .expect_err_code(StatusCode::BAD_REQUEST, "ticketMessageEmpty")
+      .await;
+
+    // Nor does one addressed to nobody.
+    t.http()
+      .post(format!("/api/admin/users/{}/tickets", uuid::Uuid::new_v4()))
+      .token(Some(&staff_token))
+      .body_json(json!({ "subject": "Hi", "message": "hello" }))
+      .call()
+      .await
+      .unwrap()
+      .expect_err_code(StatusCode::NOT_FOUND, "userNotFound")
+      .await;
+
+    let ticket = t
+      .http()
+      .post(&path)
+      .token(Some(&staff_token))
+      .body_json(json!({
+        "subject": "About your scope",
+        "message": "hello from staff",
+        "meta": { "scope": "scope" },
+      }))
+      .call()
+      .await
+      .unwrap()
+      .expect_ok::<ApiTicket>()
+      .await;
+
+    assert_eq!(ticket.kind, TicketKind::StaffOutreach);
+    assert_eq!(ticket.subject.as_deref(), Some("About your scope"));
+    assert_eq!(ticket.status, TicketStatus::WaitingOnUser);
+    assert_eq!(ticket.meta, json!({ "scope": "scope" }));
+    let ApiTicketActor::User { user: reporter } = &ticket.reporter else {
+      panic!("expected a user reporter, got {:?}", ticket.reporter);
+    };
+    assert_eq!(reporter.id, user_id);
+    assert_eq!(ticket.messages.len(), 1);
+    assert_eq!(ticket.messages[0].message, "hello from staff");
+    assert_eq!(
+      ticket.messages[0].direction,
+      TicketMessageDirection::Outbound
+    );
+    let ApiTicketActor::User { user: author } = &ticket.messages[0].author
+    else {
+      panic!(
+        "expected a user author, got {:?}",
+        ticket.messages[0].author
+      );
+    };
+    assert_eq!(author.id, t.staff_user.user.id);
+
+    // The contacted user can see it and reply, and their reply is inbound
+    // like on any ticket they opened themselves.
+    let message = t
+      .http()
+      .post(format!("/api/tickets/{}", ticket.id))
+      .token(Some(&user_token))
+      .body_json(json!({ "message": "hello back" }))
+      .call()
+      .await
+      .unwrap()
+      .expect_ok::<ApiTicketMessage>()
+      .await;
+    assert_eq!(message.direction, TicketMessageDirection::Inbound);
+
+    let tickets = t
+      .http()
+      .get("/api/user/tickets")
+      .token(Some(&user_token))
+      .call()
+      .await
+      .unwrap()
+      .expect_ok::<Vec<ApiTicket>>()
+      .await;
+    assert_eq!(tickets.len(), 1);
+    assert_eq!(tickets[0].id, ticket.id);
+    assert_eq!(tickets[0].status, TicketStatus::WaitingOnSupport);
+
+    // Somebody else cannot.
+    let other_token = t.user2.token.clone();
+    t.http()
+      .get(format!("/api/tickets/{}", ticket.id))
+      .token(Some(&other_token))
+      .call()
+      .await
+      .unwrap()
+      .expect_err_code(StatusCode::NOT_FOUND, "ticketNotFound")
+      .await;
+  }
 
   #[tokio::test]
   async fn list_users() {
@@ -650,6 +948,94 @@ mod tests {
   }
 
   #[tokio::test]
+  async fn admin_delete_user() {
+    let mut t = TestSetup::new().await;
+
+    let staff_token = t.staff_user.token.clone();
+    let user2_id = t.user2.user.id;
+    let user2_token = t.user2.token.clone();
+
+    // Create a scope owned solely by user2
+    t.http()
+      .post("/api/scopes")
+      .body_json(json!({ "scope": "user2scope", "description": "" }))
+      .token(Some(&user2_token))
+      .call()
+      .await
+      .unwrap()
+      .expect_ok::<ApiScope>()
+      .await;
+
+    // Admin deletes user2
+    let path = format!("/api/admin/users/{user2_id}");
+    t.http()
+      .delete(&path)
+      .token(Some(&staff_token))
+      .call()
+      .await
+      .unwrap()
+      .expect_ok_no_content()
+      .await;
+
+    // User count decreased
+    let users = t
+      .http()
+      .get("/api/admin/users")
+      .token(Some(&staff_token))
+      .call()
+      .await
+      .unwrap()
+      .expect_ok::<ApiList<ApiFullUser>>()
+      .await;
+    assert_eq!(users.items.len(), 4);
+
+    // Orphaned scope is now owned by service account
+    let members: Vec<crate::api::ApiScopeMember> = t
+      .http()
+      .get("/api/scopes/user2scope/members")
+      .call()
+      .await
+      .unwrap()
+      .expect_ok()
+      .await;
+    assert_eq!(members.len(), 1);
+    assert_eq!(members[0].user.id, uuid::Uuid::nil());
+    assert!(members[0].is_admin);
+
+    // Deleting again returns not found
+    t.http()
+      .delete(&path)
+      .token(Some(&staff_token))
+      .call()
+      .await
+      .unwrap()
+      .expect_err_code(StatusCode::NOT_FOUND, "userNotFound")
+      .await;
+
+    // Cannot delete service account
+    let service_path = format!("/api/admin/users/{}", uuid::Uuid::nil());
+    t.http()
+      .delete(&service_path)
+      .token(Some(&staff_token))
+      .call()
+      .await
+      .unwrap()
+      .expect_err_code(StatusCode::BAD_REQUEST, "cannotDeleteServiceAccount")
+      .await;
+
+    // Cannot modify service account
+    t.http()
+      .patch(&service_path)
+      .token(Some(&staff_token))
+      .body_json(json!({ "isStaff": false }))
+      .call()
+      .await
+      .unwrap()
+      .expect_err_code(StatusCode::BAD_REQUEST, "cannotModifyServiceAccount")
+      .await;
+  }
+
+  #[tokio::test]
   async fn recompute_package_version_meta() {
     use std::io::Write as _;
 
@@ -658,10 +1044,10 @@ mod tests {
     use flate2::write::GzEncoder;
 
     use crate::api::ApiPackageScore;
-    use crate::db::PublishingTaskStatus;
-    use crate::ids::PackageName;
-    use crate::ids::ScopeName;
-    use crate::ids::Version;
+    use shared::ids::PackageName;
+    use shared::ids::ScopeName;
+    use shared::ids::Version;
+    use shared::models::PublishingTaskStatus;
 
     let mut t = TestSetup::new().await;
 
@@ -697,8 +1083,7 @@ mod tests {
     encoder.finish().unwrap();
 
     let task =
-      crate::publish::tests::process_tarball_setup(&t, Bytes::from(gz_bytes))
-        .await;
+      crate::util::test::process_tarball_setup(&t, Bytes::from(gz_bytes)).await;
     assert_eq!(
       task.status,
       PublishingTaskStatus::Success,
