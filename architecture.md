@@ -274,8 +274,14 @@ database — they live in R2.
 | `ticket_attachments`           | Files that arrived attached to an inbound email     |
 
 Migrations are in `shared/migrations/` and applied by `registry_api setup`
-(`shared/src/db/migrate.rs`), which a Cloud Run job runs once per deploy before
-the new version serves. `cargo run` applies them at startup. Version columns use
+(`shared/src/db/migrate.rs`), which the deploy runs from CI before the new
+version serves. CI takes the binary from the API image; a local
+`terraform apply` runs `target/release/registry_api`, so build it first with
+`cargo build --release -p registry_api`. Its output can hold database values, so
+it goes to the private `<project>-setup-logs` R2 bucket, kept for 30 days. If
+the upload fails, a local apply keeps it in `terraform/api-setup.log`; in CI it
+is lost. The deploy log only shows a one-line result, the object's key and the
+upload's status. `cargo run` applies the migrations at startup. Version columns
 natural collation so `1.10.0` sorts after `1.9.0`.
 
 ## Support tickets

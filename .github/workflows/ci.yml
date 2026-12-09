@@ -238,9 +238,23 @@ jobs:
             echo "image_id=${{ env.API_IMAGE_ID_BASE }}:${{ github.sha }}" >> $GITHUB_OUTPUT
           fi
 
+      # The binary deploys run as `registry_api setup`, see terraform/api_setup.tf.
+      - name: Copy API binary out of the image
+        run: |
+          container=$(docker create ${{ env.API_IMAGE_ID_BASE }}:${{ github.sha }})
+          docker cp $container:/registry_api registry_api
+          docker rm $container
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: api-setup
+          path: registry_api
+          retention-days: 7
+
   staging:
     if: github.event_name == 'merge_group' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'test-on-staging'))
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
     needs: [docker-images, api-wasm]
     environment:
       name: staging
@@ -282,6 +296,15 @@ jobs:
           name: api-wasm
           path: api/build
 
+      - name: Download API setup binary
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: api-setup
+          path: target/release
+
+      # Artifacts don't keep the executable bit.
+      - run: chmod +x target/release/registry_api
+
       - name: terraform plan
         run: |
           touch terraform/staging.secret.tfvars
@@ -303,6 +326,10 @@ jobs:
       - name: terraform apply
         run: deno task tf:staging:apply
 
+      - name: Database setup result
+        if: always()
+        run: cat terraform/api-setup-result.txt || true
+
       - name: Run e2e tests
         run: deno task e2e:staging
         env:
@@ -317,7 +344,8 @@ jobs:
 
   prod:
     if: github.event_name == 'push' || github.ref == 'refs/heads/main'
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
     needs: [docker-images, api-wasm]
     environment:
       name: prod
@@ -359,6 +387,15 @@ jobs:
           name: api-wasm
           path: api/build
 
+      - name: Download API setup binary
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: api-setup
+          path: target/release
+
+      # Artifacts don't keep the executable bit.
+      - run: chmod +x target/release/registry_api
+
       - name: terraform plan
         run: |
           touch terraform/prod.secret.tfvars
@@ -379,6 +416,10 @@ jobs:
 
       - name: terraform apply
         run: deno task tf:prod:apply
+
+      - name: Database setup result
+        if: always()
+        run: cat terraform/api-setup-result.txt || true
 
       - name: Run e2e tests
         run: deno task e2e:prod

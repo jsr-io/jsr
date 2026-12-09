@@ -10,7 +10,7 @@ terraform {
       source  = "hashicorp/google"
       version = ">= 6.0.0, < 7.0.0"
     }
-    # For `run_execution_token` on the setup job, see cloud_run_api.tf.
+    # Only so this apply can destroy the old setup job, removed in #1590.
     google-beta = {
       source  = "hashicorp/google-beta"
       version = ">= 6.0.0, < 7.0.0"

@@ -55,6 +55,7 @@ use shared::traced_router::TracedRouterService;
 use shared::tracing::TracingExportTarget;
 use shared::tracing::setup_tracing;
 
+use anyhow::Context;
 use axum::Router;
 use axum::routing::get;
 use axum::routing::post;
@@ -188,8 +189,11 @@ pub(crate) fn main_router(
 }
 
 /// Migrates the database and upserts the service account token.
-async fn setup(database: &Database, service_account_token: Option<&str>) {
-  database.migrate().await.expect("database schema error");
+async fn setup(
+  database: &Database,
+  service_account_token: Option<&str>,
+) -> anyhow::Result<()> {
+  database.migrate().await.context("database schema error")?;
   database
     .upsert_service_account_token(
       service_account_token
@@ -197,26 +201,68 @@ async fn setup(database: &Database, service_account_token: Option<&str>) {
         .map(token::hash),
     )
     .await
-    .expect("failed to upsert service account token");
+    .context("failed to upsert service account token")?;
+  Ok(())
 }
 
 /// `registry_api setup`: runs [`setup`] and exits. Deploys run this once
-/// before the new version serves, see `terraform/cloud_run_api.tf`.
+/// before the new version serves, see `terraform/api_setup.tf`.
 #[cfg(not(target_arch = "wasm32"))]
 async fn setup_command() {
   let config = config::SetupConfig::parse_from(std::env::args().skip(1));
-  let tls = match (config.db_client_cert, config.db_client_key) {
-    (Some(client_cert), Some(client_key)) => Some(shared::db::DbTls {
-      client_cert,
-      client_key,
-    }),
+  let tls = match (
+    config.db_client_cert,
+    config.db_client_key,
+    config.db_server_ca,
+  ) {
+    (Some(client_cert), Some(client_key), server_ca) => {
+      Some(shared::db::DbTls {
+        client_cert,
+        client_key,
+        server_ca,
+      })
+    }
+    (_, _, Some(_)) => {
+      eprintln!("DB_SERVER_CA requires DB_CLIENT_CERT and DB_CLIENT_KEY");
+      std::process::exit(1);
+    }
     _ => None,
   };
-  let database =
-    Database::connect(&config.database_url, 1, Duration::from_secs(15), tls)
-      .await
-      .unwrap();
-  setup(&database, config.service_account_token.as_deref()).await;
+  let result = tokio::time::timeout(Duration::from_secs(600), async {
+    let database =
+      Database::connect(&config.database_url, 1, Duration::from_secs(15), tls)
+        .await?;
+    setup(&database, config.service_account_token.as_deref()).await
+  })
+  .await;
+  match result {
+    Ok(Ok(())) => println!("database setup succeeded"),
+    Ok(Err(err)) => {
+      use shared::db::MigrateError;
+      match err.downcast_ref::<MigrateError>() {
+        Some(MigrateError::Failed {
+          version,
+          description,
+          source,
+        }) => println!(
+          "database setup failed at migration {version} ({description}), SQLSTATE {}",
+          source.code().map_or("unknown", |code| code.code())
+        ),
+        Some(
+          err @ (MigrateError::Missing(_)
+          | MigrateError::Modified(_)
+          | MigrateError::Dirty(_)),
+        ) => println!("database setup failed: {err}"),
+        _ => println!("database setup failed"),
+      }
+      eprintln!("database setup failed: {err:?}");
+      std::process::exit(1);
+    }
+    Err(_) => {
+      println!("database setup timed out");
+      std::process::exit(1);
+    }
+  }
 }
 
 async fn build_router(config: Config) -> App {
@@ -241,6 +287,7 @@ async fn build_router(config: Config) -> App {
     (Some(client_cert), Some(client_key)) => Some(shared::db::DbTls {
       client_cert,
       client_key,
+      server_ca: None,
     }),
     _ => None,
   };
@@ -255,7 +302,9 @@ async fn build_router(config: Config) -> App {
   .unwrap();
 
   if config.setup {
-    setup(&database, config.service_account_token.as_deref()).await;
+    setup(&database, config.service_account_token.as_deref())
+      .await
+      .unwrap();
   }
 
   let s3_client = s3::S3Client::new(

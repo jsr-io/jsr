@@ -274,9 +274,9 @@ pub struct Config {
 }
 
 /// The configuration of `registry_api setup`, which migrates the database
-/// and upserts the service account token, then exits. Takes the same
-/// database settings as [`Config`], and nothing else, so it can run without
-/// the service's other configuration.
+/// and upserts the service account token, then exits. Takes the database
+/// settings of [`Config`], plus the server's CA, and nothing else, so it can
+/// run without the service's other configuration.
 #[derive(Parser)]
 pub struct SetupConfig {
   #[clap(
@@ -294,6 +294,11 @@ pub struct SetupConfig {
 
   #[clap(long = "db_client_key", env = "DB_CLIENT_KEY")]
   pub db_client_key: Option<String>,
+
+  #[clap(long = "db_server_ca", env = "DB_SERVER_CA")]
+  /// PEM certificate authority of the database server. Set when connecting
+  /// over a network that isn't trusted, as deploys do.
+  pub db_server_ca: Option<String>,
 }
 
 impl std::fmt::Debug for Config {
