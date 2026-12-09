@@ -101,6 +101,8 @@ resource "cloudflare_worker" "jsr_api" {
 }
 
 resource "cloudflare_worker_version" "jsr_api" {
+  depends_on = [cloudflare_workers_deployment.jsr_api_tasks]
+
   account_id          = var.cloudflare_account_id
   worker_id           = cloudflare_worker.jsr_api.id
   main_module         = "index.js"
