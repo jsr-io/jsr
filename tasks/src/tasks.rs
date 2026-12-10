@@ -19,6 +19,7 @@ use shared::router::RequestExt;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::str::FromStr;
+use std::sync::Arc;
 use tracing::Span;
 use tracing::error;
 use tracing::field;
@@ -233,7 +234,7 @@ pub async fn recompute_version_meta_handler(
         );
         SharedError::InternalServerError
       })?;
-    files.insert(file.path, bytes.to_vec());
+    files.insert(file.path, Arc::<[u8]>::from(&bytes[..]));
   }
 
   // the config file path is only used in analysis error messages; the

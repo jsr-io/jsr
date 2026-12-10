@@ -3077,7 +3077,7 @@ impl deno_graph::analysis::ModuleAnalyzer for DepTreeAnalyzer {
     #[cfg(test)]
     MODULES_PARSED.lock().unwrap().push(specifier.to_string());
 
-    ParserModuleAnalyzer::new(&ModuleParser::default())
+    ParserModuleAnalyzer::new(&ModuleParser)
       .analyze(specifier, source, media_type)
       .await
   }

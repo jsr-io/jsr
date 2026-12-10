@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::io;
 use std::io::Read;
+use std::sync::Arc;
 use std::sync::OnceLock;
 
 use bytes::Bytes;
@@ -359,7 +360,7 @@ pub async fn process_tarball(
     }
     case_insensitive_paths.insert(case_insensitive_path.to_owned());
 
-    if files.insert(path.clone(), bytes).is_some() {
+    if files.insert(path.clone(), Arc::from(bytes)).is_some() {
       unreachable!("duplicate path: {:?}", path);
     }
 
@@ -662,7 +663,7 @@ pub async fn process_tarball(
 
   let mut uploads = futures::stream::iter(files)
     .map(|(path, data)| {
-      let bytes = Bytes::from(data);
+      let bytes = Bytes::from_owner(data);
       let media_type = MediaType::from_str(&path);
       let maybe_content_type = media_type
         .as_content_type()

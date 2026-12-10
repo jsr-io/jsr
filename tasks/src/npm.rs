@@ -1,6 +1,7 @@
 // Copyright 2024 the JSR authors. All rights reserved. MIT license.
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use deno_graph::ModuleGraph;
 use deno_graph::ast::CapturingModuleAnalyzer;
@@ -23,7 +24,7 @@ use shared::s3::BucketWithQueue;
 pub use jsr_npm_tarball::NpmTarball;
 
 pub enum NpmTarballFiles<'a> {
-  WithBytes(&'a HashMap<PackagePath, Vec<u8>>),
+  WithBytes(&'a HashMap<PackagePath, Arc<[u8]>>),
   FromBucket {
     files: &'a HashSet<PackagePath>,
     modules_bucket: &'a BucketWithQueue,
@@ -124,7 +125,7 @@ impl PackageFiles for RegistryFiles<'_> {
     match &self.files {
       NpmTarballFiles::WithBytes(files) => files
         .get(&path)
-        .cloned()
+        .map(|bytes| bytes.to_vec())
         .ok_or_else(|| anyhow::anyhow!("file missing: {path}")),
       NpmTarballFiles::FromBucket { modules_bucket, .. } => {
         let s3_path = shared::s3_paths::file_path(
@@ -214,7 +215,7 @@ mod tests {
       if specifier.scheme() == "file" {
         files.insert(
           PackagePath::new(specifier.path().to_string()).unwrap(),
-          file.text.as_bytes().to_vec(),
+          std::sync::Arc::<[u8]>::from(file.text.as_bytes()),
         );
       }
     }

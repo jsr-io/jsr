@@ -61,7 +61,7 @@ use shared::s3_paths;
 
 pub struct PackageAnalysisData {
   pub exports: ExportsMap,
-  pub files: HashMap<PackagePath, Vec<u8>>,
+  pub files: HashMap<PackagePath, Arc<[u8]>>,
 }
 
 pub struct PackageAnalysisOutput {
@@ -317,7 +317,7 @@ static INDENTED_CODE_BLOCK_RE: Lazy<BytesRegex> =
 fn generate_score(
   main_entrypoint: Option<ModuleSpecifier>,
   documents_by_url: &ParseOutput,
-  readme: &Option<(&PackagePath, &Vec<u8>)>,
+  readme: &Option<(&PackagePath, &Arc<[u8]>)>,
   all_fast_check: bool,
   exports: &ExportsMap,
 ) -> PackageVersionMeta {
@@ -375,21 +375,101 @@ fn generate_score(
 /// are not counted: they are part of their parent symbol, not separate entries
 /// in the listings.
 fn count_symbols(ctx: &deno_doc::html::GenerateCtx) -> u32 {
-  let mut seen = HashSet::new();
+  use deno_doc::html::DocNodeWithContext;
+  use std::borrow::Cow;
 
-  for (short_path, nodes) in &ctx.doc_nodes {
-    for node in deno_doc::html::partition::flatten_namespace(
-      ctx,
-      nodes.iter().map(std::borrow::Cow::Borrowed),
-    ) {
-      if node.is_internal(ctx) {
-        continue;
+  fn visit<'a>(
+    ctx: &'a deno_doc::html::GenerateCtx,
+    path: &str,
+    seen: &mut HashSet<(String, String)>,
+    parent_node: Option<&'a DocNodeWithContext>,
+    nodes: Box<dyn Iterator<Item = Cow<'a, DocNodeWithContext>> + 'a>,
+    visited_refs: &mut HashSet<deno_doc::Location>,
+  ) {
+    for node in nodes {
+      let mut has_reference = false;
+
+      for decl in &node.declarations {
+        if matches!(decl.def, deno_doc::node::DeclarationDef::Namespace(..)) {
+          let children = node.namespace_children.clone().unwrap();
+          let node = Arc::new(node.clone().into_owned());
+          visit_owned(ctx, path, seen, &node, &children, visited_refs);
+        }
+
+        if let Some(reference) = decl.reference_def() {
+          has_reference = true;
+          if visited_refs.insert(reference.target.clone()) {
+            visit(
+              ctx,
+              path,
+              seen,
+              parent_node,
+              Box::new(ctx.resolve_reference(parent_node, &reference.target)),
+              visited_refs,
+            );
+            visited_refs.remove(&reference.target);
+          }
+        }
       }
-      seen.insert((
-        short_path.path.clone(),
-        node.get_qualified_name().to_string(),
-      ));
+
+      if has_reference {
+        let non_ref_decls: Vec<_> = node
+          .declarations
+          .iter()
+          .filter(|d| d.reference_def().is_none())
+          .cloned()
+          .collect();
+        if !non_ref_decls.is_empty() {
+          let mut stripped = (*node).clone();
+          Arc::make_mut(&mut stripped.inner).declarations = non_ref_decls;
+          record(ctx, path, seen, &stripped);
+        }
+      } else {
+        record(ctx, path, seen, &node);
+      }
     }
+  }
+
+  fn visit_owned(
+    ctx: &deno_doc::html::GenerateCtx,
+    path: &str,
+    seen: &mut HashSet<(String, String)>,
+    parent_node: &Arc<DocNodeWithContext>,
+    children: &Arc<Vec<DocNodeWithContext>>,
+    visited_refs: &mut HashSet<deno_doc::Location>,
+  ) {
+    visit(
+      ctx,
+      path,
+      seen,
+      Some(parent_node),
+      Box::new(children.iter().map(Cow::Borrowed)),
+      visited_refs,
+    );
+  }
+
+  fn record(
+    ctx: &deno_doc::html::GenerateCtx,
+    path: &str,
+    seen: &mut HashSet<(String, String)>,
+    node: &DocNodeWithContext,
+  ) {
+    if node.is_internal(ctx) {
+      return;
+    }
+    seen.insert((path.to_string(), node.get_qualified_name().to_string()));
+  }
+
+  let mut seen = HashSet::new();
+  for (short_path, nodes) in &ctx.doc_nodes {
+    visit(
+      ctx,
+      &short_path.path,
+      &mut seen,
+      None,
+      Box::new(nodes.iter().map(Cow::Borrowed)),
+      &mut HashSet::new(),
+    );
   }
 
   seen.len() as u32
@@ -520,7 +600,7 @@ fn percentage_of_symbols_with_docs(documents_by_url: &ParseOutput) -> f32 {
 }
 
 struct SyncLoader<'a> {
-  files: &'a HashMap<PackagePath, Vec<u8>>,
+  files: &'a HashMap<PackagePath, Arc<[u8]>>,
 }
 
 impl SyncLoader<'_> {
@@ -537,7 +617,7 @@ impl SyncLoader<'_> {
           return Ok(None);
         };
         Ok(Some(deno_graph::source::LoadResponse::Module {
-          content: bytes.into(),
+          content: bytes,
           mtime: None,
           specifier: specifier.clone(),
           maybe_headers: None,
@@ -774,7 +854,7 @@ impl Default for ModuleAnalyzer {
   fn default() -> Self {
     Self {
       analyzer: CapturingModuleAnalyzer::new(
-        Some(Box::new(ModuleParser::default())),
+        Some(Box::new(ModuleParser)),
         None,
       ),
       module_info: Default::default(),
