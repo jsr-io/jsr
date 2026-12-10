@@ -94,9 +94,12 @@ someone with a legitimate use from using it (e.g. to sell it to them).
 
 ## How do I report a security vulnerability in JSR?
 
-Please follow the Deno Company's
-[security policy](https://docs.deno.com/deploy/manual/security) to report
-security vulnerabilities in JSR infrastructure.
+To report a security vulnerability in JSR itself (the registry, its API or this
+website), please open a private
+[security advisory](https://github.com/jsr-io/jsr/security/advisories/new) on
+GitHub. Do not open a public issue or send an email. The Deno Company's
+[responsible disclosure policy](https://docs.deno.com/deploy/security/)
+describes what you can expect from us.
 
 You may also report security vulnerabilities in individual packages to the
 package's scope owner. If the scope owner is unresponsive, please reach out to
