@@ -68,7 +68,6 @@ pub struct PackageAnalysisOutput {
   pub data: PackageAnalysisData,
   pub module_graph_2: HashMap<String, ModuleInfo>,
   pub doc_nodes_bytes: Bytes,
-  pub doc_search_json: serde_json::Value,
   pub dependencies: HashSet<(DependencyKind, PackageReqReference)>,
   pub npm_tarball: NpmTarball,
   pub readme_path: Option<PackagePath>,
@@ -171,19 +170,11 @@ async fn analyze_package_inner(
         prefer_cached_jsr_versions: false,
       },
     )
+    .instrument(tracing::info_span!("build_graph"))
     .await;
   graph
     .valid()
     .map_err(|e| PublishError::GraphError(Box::new(e)))?;
-  graph.build_fast_check_type_graph(BuildFastCheckTypeGraphOptions {
-    fast_check_cache: None,
-    fast_check_dts: true,
-    jsr_url_provider: &PassthroughJsrUrlProvider,
-    es_parser: Some(&module_analyzer.analyzer),
-    resolver: Default::default(),
-    workspace_fast_check: WorkspaceFastCheckOption::Enabled(&workspace_members),
-  });
-
   let dependencies = collect_dependencies(&graph)?;
 
   for module in graph.modules() {
@@ -202,7 +193,51 @@ async fn analyze_package_inner(
     }
   }
 
-  let all_fast_check = graph
+  let doc_nodes = shared::docs::generate_docs(
+    roots.clone(),
+    &graph,
+    &module_analyzer.analyzer,
+  )
+  .map_err(PublishError::DocError)?;
+
+  let (mut meta, readme_path) = {
+    let readme = files
+      .iter()
+      .find(|file| file.0.case_insensitive().is_readme());
+
+    (
+      tracing::info_span!("generate_score").in_scope(|| {
+        generate_score(
+          main_entrypoint.clone(),
+          &doc_nodes,
+          &readme,
+          false,
+          &exports,
+        )
+      }),
+      readme.map(|readme| readme.0.clone()),
+    )
+  };
+
+  let doc_nodes_bytes = tracing::info_span!("serialize_doc_nodes")
+    .in_scope(|| shared::docs::serialize_doc_nodes(&doc_nodes));
+
+  drop(doc_nodes);
+
+  tracing::info_span!("build_fast_check_type_graph").in_scope(|| {
+    graph.build_fast_check_type_graph(BuildFastCheckTypeGraphOptions {
+      fast_check_cache: None,
+      fast_check_dts: true,
+      jsr_url_provider: &PassthroughJsrUrlProvider,
+      es_parser: Some(&module_analyzer.analyzer),
+      resolver: Default::default(),
+      workspace_fast_check: WorkspaceFastCheckOption::Enabled(
+        &workspace_members,
+      ),
+    })
+  });
+
+  meta.all_fast_check = graph
     .modules()
     .filter_map(|module| {
       if roots.contains(module.specifier()) {
@@ -214,10 +249,6 @@ async fn analyze_package_inner(
     .all(|js| {
       js.maybe_types_dependency.is_some() || js.fast_check_module().is_some()
     });
-
-  let doc_nodes =
-    shared::docs::generate_docs(roots, &graph, &module_analyzer.analyzer)
-      .map_err(PublishError::DocError)?;
 
   let module_graph_2 = module_analyzer.take_module_graph_2();
   let npm_tarball = create_npm_tarball(NpmTarballOptions {
@@ -231,30 +262,16 @@ async fn analyze_package_inner(
     files: NpmTarballFiles::WithBytes(&files),
     dependencies: dependencies.iter(),
   })
+  .instrument(tracing::info_span!("create_npm_tarball"))
   .await
   .map_err(PublishError::NpmTarballError)?;
-
-  let (mut meta, readme_path) = {
-    let readme = files
-      .iter()
-      .find(|file| file.0.case_insensitive().is_readme());
-
-    (
-      generate_score(
-        main_entrypoint.clone(),
-        &doc_nodes,
-        &readme,
-        all_fast_check,
-        &exports,
-      ),
-      readme.map(|readme| readme.0.clone()),
-    )
-  };
-
-  let doc_nodes_bytes = shared::docs::serialize_doc_nodes(&doc_nodes);
+  drop(graph);
+  drop(module_analyzer);
 
   let info = shared::docs::get_docs_info(&exports, None);
 
+  let doc_nodes = shared::docs::deserialize_doc_nodes_v2(&doc_nodes_bytes)
+    .map_err(|e| PublishError::DocError(e.into()))?;
   let ctx = shared::docs::get_generate_ctx(
     "/doc".to_string(),
     doc_nodes,
@@ -276,24 +293,17 @@ async fn analyze_package_inner(
     None,
     Default::default(),
     Default::default(),
-    // only the search index is taken from this ctx, so a plain markdown
+    // only symbols are counted from this ctx, so a plain markdown
     // renderer without highlighting or sanitizing is enough
     deno_doc::html::comrak::create_renderer(None, None, None),
   );
-  meta.symbol_count = Some(count_symbols(&ctx));
-  let search_index = deno_doc::html::generate_search_index(&ctx);
-  let doc_search_json = if let serde_json::Value::Object(mut obj) = search_index
-  {
-    obj.remove("nodes").unwrap()
-  } else {
-    unreachable!()
-  };
+  meta.symbol_count =
+    Some(tracing::info_span!("count_symbols").in_scope(|| count_symbols(&ctx)));
 
   Ok(PackageAnalysisOutput {
     data: PackageAnalysisData { exports, files },
     module_graph_2,
     doc_nodes_bytes,
-    doc_search_json,
     dependencies,
     npm_tarball,
     readme_path,

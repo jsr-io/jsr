@@ -245,8 +245,8 @@ pub async fn publish_task(
   }
 }
 
-// `algolia_client`/`doc_search_json` are unused while symbol indexing is
-// disabled; keep them so re-enabling is just uncommenting the block below.
+// `algolia_client` is unused while symbol indexing is
+// disabled; keep it so re-enabling is just uncommenting the block below.
 #[allow(unused_variables)]
 async fn process_publishing_task(
   db: &Database,
@@ -353,7 +353,6 @@ async fn process_publishing_task(
     npm_tarball_info,
     readme_path,
     meta,
-    doc_search_json,
     license,
   } = output;
 
