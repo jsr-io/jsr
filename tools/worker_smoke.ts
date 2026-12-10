@@ -5,6 +5,7 @@
 // the paths that only exist on the worker: the request and response bridge,
 // the Hyperdrive socket and the R2 bindings.
 
+import { DatabaseSync } from "node:sqlite";
 import { Client } from "postgres";
 
 const ADMIN_DATABASE_URL = Deno.env.get("DATABASE_URL") ??
@@ -165,7 +166,7 @@ async function tarball(): Promise<Uint8Array<ArrayBuffer>> {
   return stdout;
 }
 
-async function run() {
+async function run(persistTo: string) {
   await json("POST", "/scopes", { scope: "scope", description: "smoke" });
   await json("POST", "/scopes/scope/packages", { package: "foo" });
   await json("POST", "/scopes/scope/packages", { package: "empty" });
@@ -228,13 +229,55 @@ async function run() {
       assertEquals(resp.status, 200, `GET /scopes/scope (request ${i})`);
     }
   }
+
+  const prefix = "@scope/foo/1.2.3/";
+  const before = countR2Objects(persistTo, prefix);
+  if (before === 0) throw new Error(`no R2 objects under ${prefix}`);
+  const deletedVersion = await api(
+    "DELETE",
+    "/scopes/scope/packages/foo/versions/1.2.3",
+  );
+  assertEquals(
+    deletedVersion.status,
+    204,
+    `DELETE version (${await deletedVersion.text()})`,
+  );
+  assertEquals(
+    countR2Objects(persistTo, prefix),
+    0,
+    `R2 objects under ${prefix} after the delete`,
+  );
+}
+
+function countR2Objects(persistTo: string, prefix: string): number {
+  const dir = `${persistTo}/v3/r2/miniflare-R2BucketObject`;
+  let count = 0;
+  for (const entry of Deno.readDirSync(dir)) {
+    if (!entry.name.endsWith(".sqlite")) continue;
+    const db = new DatabaseSync(`${dir}/${entry.name}`, { readOnly: true });
+    try {
+      const table = db
+        .prepare(
+          "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_mf_objects'",
+        )
+        .get();
+      if (!table) continue;
+      const row = db
+        .prepare("SELECT count(*) AS n FROM _mf_objects WHERE key LIKE ?")
+        .get(`${prefix}%`) as { n: number };
+      count += row.n;
+    } finally {
+      db.close();
+    }
+  }
+  return count;
 }
 
 await setupDatabase();
 const persistTo = await Deno.makeTempDir();
 const worker = await startWorker(persistTo);
 try {
-  await run();
+  await run(persistTo);
   console.log("worker smoke test passed");
 } finally {
   await stopWorker(worker);

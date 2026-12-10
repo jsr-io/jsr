@@ -4,22 +4,16 @@
 //! `fetch` and R2 through bucket bindings. Those calls are made with the
 //! current span active, so the runtime's spans for them nest under it.
 
-use std::cell::Cell;
-use std::cell::RefCell;
 use std::future::Future;
 use std::io;
-use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
-use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::task::Context;
 use std::task::Poll;
-use std::task::Waker;
-use std::task::ready;
 
 use bytes::Bytes;
-use js_sys::Function;
+use futures::StreamExt;
 use js_sys::Reflect;
 use js_sys::Uint8Array;
 use tokio::io::AsyncRead;
@@ -27,26 +21,12 @@ use tokio::io::AsyncWrite;
 use tokio::io::ReadBuf;
 use wasm_bindgen::JsCast;
 use wasm_bindgen::JsValue;
-use wasm_bindgen::closure::Closure;
+use wasm_bindgen_futures::JsFuture;
+use worker::send::SendFuture;
+use worker::send::SendWrapper;
 
 use crate::worker_spans::in_current;
-
-thread_local! {
-  // A `Cell`, not a `RefCell`: a JS exception or emscripten abort that
-  // unwinds through wasm frames can skip Rust destructors (imports are
-  // nounwind), so a `RefCell` borrow could stay set and make every later
-  // `set_env` panic.
-  static ENV: Cell<Option<JsValue>> = const { Cell::new(None) };
-}
-
-/// The env of the request that most recently started on this isolate.
-fn env() -> Option<JsValue> {
-  ENV.with(|cell| {
-    let env = cell.take();
-    cell.set(env.clone());
-    env
-  })
-}
+use crate::worker_spans::instrument_current;
 
 tokio::task_local! {
   static BACKGROUND: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>;
@@ -82,77 +62,11 @@ pub async fn with_background<T>(fut: impl Future<Output = T>) -> T {
     .await
 }
 
-pub fn set_env(env: JsValue) {
-  ENV.with(|cell| cell.set(Some(env)));
-}
-
 /// The Hyperdrive binding's connection string. Only its credentials and
 /// database name are used: connections go through the binding's `connect()`
 /// (see [`WorkerConnect`]), never to the host in it.
-pub fn hyperdrive_database_url() -> Option<String> {
-  let binding = Reflect::get(&env()?, &"HYPERDRIVE".into()).ok()?;
-  Reflect::get(&binding, &"connectionString".into())
-    .ok()?
-    .as_string()
-}
-
-/// SAFETY: the worker is single-threaded (linked without `-pthread`), so
-/// nothing wrapped here can reach another thread.
-#[derive(Clone)]
-pub struct AssertSend<T>(pub T);
-unsafe impl<T> Send for AssertSend<T> {}
-unsafe impl<T> Sync for AssertSend<T> {}
-
-impl<F: Future> Future for AssertSend<F> {
-  type Output = F::Output;
-  fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
-    unsafe { self.map_unchecked_mut(|this| &mut this.0) }.poll(cx)
-  }
-}
-
-#[derive(Default)]
-struct PromiseState {
-  result: Option<Result<JsValue, JsValue>>,
-  waker: Option<Waker>,
-}
-
-struct JsFuture(Rc<RefCell<PromiseState>>);
-
-impl From<js_sys::Promise> for JsFuture {
-  fn from(promise: js_sys::Promise) -> Self {
-    let state = Rc::new(RefCell::new(PromiseState::default()));
-    let settle = |ok: bool| {
-      let state = AssertUnwindSafe(Rc::downgrade(&state));
-      Closure::<dyn FnMut(JsValue)>::once_into_js(move |value: JsValue| {
-        let Some(state) = state.upgrade() else { return };
-        let waker = {
-          let mut state = state.borrow_mut();
-          state.result = Some(if ok { Ok(value) } else { Err(value) });
-          state.waker.take()
-        };
-        if let Some(waker) = waker {
-          waker.wake();
-        }
-      })
-    };
-    let _ = call2(&promise, "then", &settle(true), &settle(false));
-    Self(state)
-  }
-}
-
-impl Future for JsFuture {
-  type Output = Result<JsValue, JsValue>;
-
-  fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-    let mut state = self.0.borrow_mut();
-    match state.result.take() {
-      Some(result) => Poll::Ready(result),
-      None => {
-        state.waker = Some(cx.waker().clone());
-        Poll::Pending
-      }
-    }
-  }
+pub fn hyperdrive_database_url(env: &worker::Env) -> Option<String> {
+  Some(env.hyperdrive("HYPERDRIVE").ok()?.connection_string())
 }
 
 pub(crate) fn js_error(err: JsValue) -> String {
@@ -170,42 +84,21 @@ async fn resolve(
     .map_err(js_error)
 }
 
-fn object(entries: &[(&str, JsValue)]) -> Result<JsValue, String> {
-  let object = js_sys::Object::new();
-  for (key, value) in entries {
-    Reflect::set(&object, &(*key).into(), value).map_err(js_error)?;
-  }
-  Ok(object.into())
-}
-
-struct BodyReader(web_sys::ReadableStreamDefaultReader);
-
-impl Drop for BodyReader {
-  fn drop(&mut self) {
-    self.0.release_lock();
-  }
-}
-
 pub fn body_stream(
   stream: web_sys::ReadableStream,
 ) -> impl futures::Stream<Item = io::Result<Bytes>> + Send + 'static {
-  let reader = BodyReader(stream.get_reader().unchecked_into());
-  futures::stream::try_unfold(AssertSend(reader), |reader| {
-    AssertSend(async move {
-      let chunk = resolve(Ok(reader.0.0.read()))
-        .await
-        .map_err(io::Error::other)?;
-      let field = |name: &str| {
-        Reflect::get(&chunk, &name.into())
-          .map_err(|err| io::Error::other(js_error(err)))
-      };
-      if field("done")?.is_truthy() {
-        return Ok(None);
-      }
-      let bytes = field("value")?.unchecked_into::<Uint8Array>().to_vec();
-      Ok(Some((Bytes::from(bytes), reader)))
-    })
-  })
+  futures::stream::try_unfold(
+    SendWrapper(worker::ByteStream::from(stream)),
+    |mut stream| {
+      SendFuture::new(async move {
+        match stream.0.next().await {
+          Some(Ok(chunk)) => Ok(Some((Bytes::from(chunk), stream))),
+          Some(Err(err)) => Err(io::Error::other(err.to_string())),
+          None => Ok(None),
+        }
+      })
+    },
+  )
 }
 
 /// Sends `request` with the runtime's `fetch`. A failure to get any response is
@@ -215,7 +108,9 @@ pub async fn fetch(
   follow_redirects: bool,
   decode_body: bool,
 ) -> reqwest::Response {
-  match AssertSend(fetch_inner(request, follow_redirects, decode_body)).await {
+  match SendFuture::new(fetch_inner(request, follow_redirects, decode_body))
+    .await
+  {
     Ok(response) => response,
     Err(err) => {
       tracing::error!("fetch failed: {err}");
@@ -235,9 +130,10 @@ async fn fetch_inner(
 ) -> Result<reqwest::Response, String> {
   let headers = web_sys::Headers::new().map_err(js_error)?;
   for (name, value) in request.headers() {
-    if let Ok(value) = value.to_str() {
-      headers.append(name.as_str(), value).map_err(js_error)?;
-    }
+    let Ok(value) = std::str::from_utf8(value.as_bytes()) else {
+      continue;
+    };
+    headers.append(name.as_str(), value).map_err(js_error)?;
   }
   if !request.headers().contains_key(hyper::header::USER_AGENT) {
     headers
@@ -272,8 +168,6 @@ async fn fetch_inner(
   })))
   .await?
   .unchecked_into();
-  let body = resolve(response.array_buffer()).await?;
-
   let mut builder = hyper::http::Response::builder().status(response.status());
   let entries = js_sys::try_iter(&response.headers())
     .map_err(js_error)?
@@ -281,23 +175,28 @@ async fn fetch_inner(
     .flatten();
   for entry in entries {
     let pair = js_sys::Array::from(&entry.map_err(js_error)?);
-    if let (Some(name), Some(value)) =
+    let (Some(name), Some(value)) =
       (pair.get(0).as_string(), pair.get(1).as_string())
-    {
-      // `fetch` has already decoded the body.
-      if !decode_body
-        || (name != "content-encoding" && name != "content-length")
-      {
-        builder = builder.header(name, value);
-      }
+    else {
+      continue;
+    };
+    // `fetch` has already decoded the body.
+    if decode_body && (name == "content-encoding" || name == "content-length") {
+      continue;
+    }
+    if let Ok(value) = hyper::http::HeaderValue::from_bytes(value.as_bytes()) {
+      builder = builder.header(name, value);
     }
   }
-  let body = Bytes::from(Uint8Array::new(&body).to_vec());
+  let body = match response.body() {
+    Some(stream) => reqwest::Body::wrap_stream(body_stream(stream)),
+    None => reqwest::Body::from(Bytes::new()),
+  };
   Ok(builder.body(body).map_err(|err| err.to_string())?.into())
 }
 
 #[derive(Clone)]
-pub struct ResponseStream(pub AssertSend<web_sys::ReadableStream>);
+pub struct ResponseStream(pub SendWrapper<web_sys::ReadableStream>);
 
 async fn retry<T, Fut>(mut op: impl FnMut() -> Fut) -> Result<T, String>
 where
@@ -317,13 +216,12 @@ where
 
 /// The R2 binding for a bucket, named `R2_<bucket name with - as _>`.
 #[derive(Clone)]
-pub struct R2Bucket(AssertSend<worker_sys::R2Bucket>);
+pub struct R2Bucket(SendWrapper<worker::Bucket>);
 
 impl R2Bucket {
-  pub fn new(bucket_name: &str) -> Option<Self> {
+  pub fn new(env: &worker::Env, bucket_name: &str) -> Option<Self> {
     let binding = format!("R2_{}", bucket_name.replace('-', "_"));
-    let value = Reflect::get(&env()?, &binding.into()).ok()?;
-    (!value.is_undefined()).then(|| Self(AssertSend(value.unchecked_into())))
+    Some(Self(SendWrapper(env.bucket(&binding).ok()?)))
   }
 
   pub async fn get(
@@ -332,23 +230,23 @@ impl R2Bucket {
     offset: Option<usize>,
   ) -> Result<Option<Bytes>, String> {
     retry(move || {
-      AssertSend(async move {
-        let options = match offset {
-          Some(offset) => object(&[(
-            "range",
-            object(&[("offset", (offset as f64).into())])?,
-          )])?,
-          None => JsValue::UNDEFINED,
-        };
-        let body =
-          resolve(in_current(|| self.0.0.get(key.into(), options))).await?;
-        if body.is_null() {
-          return Ok(None);
+      SendFuture::new(instrument_current(async move {
+        let mut get = self.0.get(key);
+        if let Some(offset) = offset {
+          get = get.range(worker::Range::OffsetToEnd {
+            offset: offset as u64,
+          });
         }
-        let body: worker_sys::R2ObjectBody = body.unchecked_into();
-        let bytes = resolve(body.array_buffer()).await?;
-        Ok(Some(Bytes::from(Uint8Array::new(&bytes).to_vec())))
-      })
+        let Some(object) = get.execute().await.map_err(|e| e.to_string())?
+        else {
+          return Ok(None);
+        };
+        let Some(body) = object.body() else {
+          return Ok(Some(Bytes::new()));
+        };
+        let bytes = body.bytes().await.map_err(|e| e.to_string())?;
+        Ok(Some(Bytes::from(bytes)))
+      }))
     })
     .await
   }
@@ -358,17 +256,22 @@ impl R2Bucket {
     key: &str,
   ) -> Result<Option<ResponseStream>, String> {
     retry(move || {
-      AssertSend(async move {
-        let body =
-          resolve(in_current(|| self.0.0.get(key.into(), JsValue::UNDEFINED)))
-            .await?;
-        if body.is_null() {
+      SendFuture::new(instrument_current(async move {
+        let Some(object) =
+          self.0.get(key).execute().await.map_err(|e| e.to_string())?
+        else {
           return Ok(None);
+        };
+        let Some(body) = object.body() else {
+          return Err(format!("R2 object {key} has no body"));
+        };
+        match body.response_body().map_err(|e| e.to_string())? {
+          worker::ResponseBody::Stream(stream) => {
+            Ok(Some(ResponseStream(SendWrapper(stream))))
+          }
+          _ => Err(format!("R2 object {key} has no body stream")),
         }
-        let body: worker_sys::R2ObjectBody = body.unchecked_into();
-        let stream = body.body().map_err(js_error)?;
-        Ok(Some(ResponseStream(AssertSend(stream))))
-      })
+      }))
     })
     .await
   }
@@ -382,58 +285,52 @@ impl R2Bucket {
     content_encoding: &str,
   ) -> Result<(), String> {
     retry(move || {
-      AssertSend(async move {
-        let mut metadata = vec![("contentEncoding", content_encoding.into())];
-        if let Some(content_type) = content_type {
-          metadata.push(("contentType", content_type.into()));
-        }
-        if let Some(cache_control) = cache_control {
-          metadata.push(("cacheControl", cache_control.into()));
-        }
-        let options = object(&[("httpMetadata", object(&metadata)?)])?;
-        let value = Uint8Array::from(data).into();
-        resolve(in_current(|| self.0.0.put(key.into(), value, options)))
-          .await?;
+      SendFuture::new(instrument_current(async move {
+        self
+          .0
+          .put(key, data.to_vec())
+          .http_metadata(worker::HttpMetadata {
+            content_type: content_type.map(str::to_string),
+            cache_control: cache_control.map(str::to_string),
+            content_encoding: Some(content_encoding.to_string()),
+            ..Default::default()
+          })
+          .execute()
+          .await
+          .map_err(|e| e.to_string())?;
         Ok(())
-      })
+      }))
     })
     .await
   }
 
   pub async fn delete(&self, key: &str) -> Result<(), String> {
     retry(move || {
-      AssertSend(async move {
-        resolve(in_current(|| self.0.0.delete(key.into()))).await?;
-        Ok(())
-      })
+      SendFuture::new(instrument_current(async move {
+        self.0.delete(key).await.map_err(|e| e.to_string())
+      }))
     })
     .await
   }
 
   pub async fn list(&self, prefix: &str) -> Result<Vec<String>, String> {
     retry(move || {
-      AssertSend(async move {
+      SendFuture::new(instrument_current(async move {
         let mut keys = Vec::new();
         let mut cursor: Option<String> = None;
         loop {
-          let mut options = vec![("prefix", prefix.into())];
-          if let Some(cursor) = &cursor {
-            options.push(("cursor", cursor.as_str().into()));
+          let mut list = self.0.list().prefix(prefix);
+          if let Some(cursor) = cursor.take() {
+            list = list.cursor(cursor);
           }
-          let options = object(&options)?;
-          let page: worker_sys::R2Objects =
-            resolve(in_current(|| self.0.0.list(options)))
-              .await?
-              .unchecked_into();
-          for object in page.objects().map_err(js_error)? {
-            keys.push(object.key().map_err(js_error)?);
-          }
-          if !page.truncated().map_err(js_error)? {
+          let page = list.execute().await.map_err(|e| e.to_string())?;
+          keys.extend(page.objects().iter().map(|object| object.key()));
+          if !page.truncated() {
             return Ok(keys);
           }
-          cursor = page.cursor().map_err(js_error)?;
+          cursor = page.cursor();
         }
-      })
+      }))
     })
     .await
   }
@@ -446,7 +343,13 @@ impl R2Bucket {
 ///
 /// Without a binding (`wrangler dev` against a local Postgres), connects over
 /// TCP to the host in `DATABASE_URL`, which has to be an IP address.
-pub struct WorkerConnect;
+pub struct WorkerConnect(Option<worker::Hyperdrive>);
+
+impl WorkerConnect {
+  pub fn new(env: &worker::Env) -> Self {
+    Self(env.hyperdrive("HYPERDRIVE").ok())
+  }
+}
 
 impl deadpool_postgres::Connect for WorkerConnect {
   fn connect(
@@ -464,16 +367,24 @@ impl deadpool_postgres::Connect for WorkerConnect {
     >,
   > {
     let pg_config = pg_config.clone();
-    Box::pin(AssertSend(async move {
-      let has_binding = env().is_some_and(|env| {
-        Reflect::get(&env, &"HYPERDRIVE".into())
-          .is_ok_and(|binding| !binding.is_undefined())
-      });
-      if has_binding {
-        let (client, connection) = pg_config
-          .connect_raw(HyperdriveSocket::open(), tokio_postgres::NoTls)
-          .await?;
-        Ok((client, spawn_connection(connection)))
+    Box::pin(SendFuture::new(async move {
+      if let Some(hyperdrive) = &self.0 {
+        match in_current(|| hyperdrive.connect()) {
+          Ok(socket) => {
+            let (client, connection) =
+              pg_config.connect_raw(socket, tokio_postgres::NoTls).await?;
+            Ok((client, spawn_connection(connection)))
+          }
+          Err(err) => {
+            let (client, connection) = pg_config
+              .connect_raw(
+                FailedSocket(format!("Hyperdrive connect: {err}")),
+                tokio_postgres::NoTls,
+              )
+              .await?;
+            Ok((client, spawn_connection(connection)))
+          }
+        }
       } else {
         // A failure to connect is returned by the socket's first read, so it
         // surfaces as the connection's error.
@@ -498,7 +409,7 @@ impl deadpool_postgres::Connect for WorkerConnect {
 fn spawn_connection(
   connection: impl Future<Output = Result<(), tokio_postgres::Error>> + 'static,
 ) -> tokio::task::JoinHandle<()> {
-  tokio::spawn(AssertSend(async move {
+  tokio::spawn(SendFuture::new(async move {
     if let Err(err) = connection.await {
       tracing::error!("database connection failed: {err}");
     }
@@ -529,7 +440,7 @@ impl AsyncRead for FailedSocket {
     _: &mut Context<'_>,
     _: &mut ReadBuf<'_>,
   ) -> Poll<io::Result<()>> {
-    Poll::Ready(Err(io_error(self.0.clone())))
+    Poll::Ready(Err(io::Error::other(self.0.clone())))
   }
 }
 
@@ -539,202 +450,20 @@ impl AsyncWrite for FailedSocket {
     _: &mut Context<'_>,
     _: &[u8],
   ) -> Poll<io::Result<usize>> {
-    Poll::Ready(Err(io_error(self.0.clone())))
+    Poll::Ready(Err(io::Error::other(self.0.clone())))
   }
 
   fn poll_flush(
     self: Pin<&mut Self>,
     _: &mut Context<'_>,
   ) -> Poll<io::Result<()>> {
-    Poll::Ready(Err(io_error(self.0.clone())))
+    Poll::Ready(Err(io::Error::other(self.0.clone())))
   }
 
   fn poll_shutdown(
     self: Pin<&mut Self>,
     _: &mut Context<'_>,
   ) -> Poll<io::Result<()>> {
-    Poll::Ready(Ok(()))
-  }
-}
-
-/// A socket from the Hyperdrive binding's `connect()`, read and written
-/// through its `readable` and `writable` streams.
-struct HyperdriveSocket {
-  /// Set when the socket could not be opened; returned from the first read or
-  /// write, so the failure surfaces as the connection's error.
-  error: Option<String>,
-  socket: JsValue,
-  reader: JsValue,
-  writer: JsValue,
-  read: Option<JsFuture>,
-  /// Bytes of the last chunk read that didn't fit the caller's buffer.
-  unread: Vec<u8>,
-  write: Option<JsFuture>,
-}
-
-fn call(target: &JsValue, method: &str) -> Result<JsValue, JsValue> {
-  Reflect::get(target, &method.into())?
-    .dyn_into::<Function>()?
-    .call0(target)
-}
-
-fn call1(
-  target: &JsValue,
-  method: &str,
-  arg: &JsValue,
-) -> Result<JsValue, JsValue> {
-  Reflect::get(target, &method.into())?
-    .dyn_into::<Function>()?
-    .call1(target, arg)
-}
-
-fn call2(
-  target: &JsValue,
-  method: &str,
-  a: &JsValue,
-  b: &JsValue,
-) -> Result<JsValue, JsValue> {
-  Reflect::get(target, &method.into())?
-    .dyn_into::<Function>()?
-    .call2(target, a, b)
-}
-
-fn io_error(err: impl Into<String>) -> io::Error {
-  io::Error::other(err.into())
-}
-
-fn promise(value: Result<JsValue, JsValue>) -> io::Result<JsFuture> {
-  let promise = value.map_err(|err| io_error(js_error(err)))?;
-  Ok(JsFuture::from(js_sys::Promise::from(promise)))
-}
-
-impl HyperdriveSocket {
-  /// The socket of a new Hyperdrive connection, with its reader and writer.
-  fn connect() -> Result<[JsValue; 3], String> {
-    let env = env().ok_or("no worker env")?;
-    let binding = Reflect::get(&env, &"HYPERDRIVE".into()).map_err(js_error)?;
-    let socket = in_current(|| call(&binding, "connect")).map_err(js_error)?;
-    let readable =
-      Reflect::get(&socket, &"readable".into()).map_err(js_error)?;
-    let writable =
-      Reflect::get(&socket, &"writable".into()).map_err(js_error)?;
-    let reader = call(&readable, "getReader").map_err(js_error)?;
-    let writer = call(&writable, "getWriter").map_err(js_error)?;
-    Ok([socket, reader, writer])
-  }
-
-  fn open() -> Self {
-    let (error, [socket, reader, writer]) = match Self::connect() {
-      Ok(socket) => (None, socket),
-      Err(err) => (
-        Some(format!("Hyperdrive connect: {err}")),
-        [JsValue::UNDEFINED, JsValue::UNDEFINED, JsValue::UNDEFINED],
-      ),
-    };
-    Self {
-      error,
-      socket,
-      reader,
-      writer,
-      read: None,
-      unread: Vec::new(),
-      write: None,
-    }
-  }
-
-  fn check(&self) -> io::Result<()> {
-    match &self.error {
-      Some(err) => Err(io_error(err.clone())),
-      None => Ok(()),
-    }
-  }
-
-  /// Waits for the last write to be accepted by the stream.
-  fn poll_write_done(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-    if let Some(write) = &mut self.write {
-      let result = ready!(Pin::new(write).poll(cx));
-      self.write = None;
-      result.map_err(|err| io_error(js_error(err)))?;
-    }
-    Poll::Ready(Ok(()))
-  }
-}
-
-// A read left pending holds the waker of the task that polled it, and through
-// it the request's runtime, so the socket is closed to settle it.
-impl Drop for HyperdriveSocket {
-  fn drop(&mut self) {
-    let _ = call(&self.socket, "close");
-  }
-}
-
-impl AsyncRead for HyperdriveSocket {
-  fn poll_read(
-    mut self: Pin<&mut Self>,
-    cx: &mut Context<'_>,
-    buf: &mut ReadBuf<'_>,
-  ) -> Poll<io::Result<()>> {
-    self.check()?;
-    loop {
-      if !self.unread.is_empty() {
-        let n = self.unread.len().min(buf.remaining());
-        buf.put_slice(&self.unread[..n]);
-        self.unread.drain(..n);
-        return Poll::Ready(Ok(()));
-      }
-
-      if self.read.is_none() {
-        self.read = Some(promise(call(&self.reader, "read"))?);
-      }
-      let result = ready!(Pin::new(self.read.as_mut().unwrap()).poll(cx));
-      self.read = None;
-      let chunk = result.map_err(|err| io_error(js_error(err)))?;
-
-      let done = Reflect::get(&chunk, &"done".into())
-        .map_err(|err| io_error(js_error(err)))?;
-      if done.is_truthy() {
-        // End of stream: returning without filling `buf` signals EOF.
-        return Poll::Ready(Ok(()));
-      }
-      let value = Reflect::get(&chunk, &"value".into())
-        .map_err(|err| io_error(js_error(err)))?;
-      self.unread = Uint8Array::new(&value).to_vec();
-    }
-  }
-}
-
-impl AsyncWrite for HyperdriveSocket {
-  fn poll_write(
-    mut self: Pin<&mut Self>,
-    cx: &mut Context<'_>,
-    buf: &[u8],
-  ) -> Poll<io::Result<usize>> {
-    self.check()?;
-    ready!(self.poll_write_done(cx))?;
-    // `Uint8Array::from` copies `buf`, so the stream never holds a view into
-    // wasm memory. Writes queue in order; the next write, flush or shutdown
-    // waits for this one.
-    let chunk = Uint8Array::from(buf);
-    self.write = Some(promise(call1(&self.writer, "write", &chunk))?);
-    Poll::Ready(Ok(buf.len()))
-  }
-
-  fn poll_flush(
-    mut self: Pin<&mut Self>,
-    cx: &mut Context<'_>,
-  ) -> Poll<io::Result<()>> {
-    self.check()?;
-    self.poll_write_done(cx)
-  }
-
-  fn poll_shutdown(
-    mut self: Pin<&mut Self>,
-    cx: &mut Context<'_>,
-  ) -> Poll<io::Result<()>> {
-    self.check()?;
-    ready!(self.poll_write_done(cx))?;
-    // Closing is best-effort: the connection is done either way.
-    let _ = call(&self.writer, "close");
     Poll::Ready(Ok(()))
   }
 }

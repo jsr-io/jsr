@@ -100,6 +100,7 @@ impl Database {
     pool_size: u32,
     acquire_timeout: std::time::Duration,
     tls: Option<DbTls>,
+    #[cfg(target_arch = "wasm32")] env: &worker::Env,
   ) -> anyhow::Result<Self> {
     #[cfg(not(target_arch = "wasm32"))]
     let pool = {
@@ -164,7 +165,7 @@ impl Database {
       let _ = (pool_size, tls);
       let manager = deadpool_postgres::Manager::from_connect(
         tokio_postgres::Config::from_str(database_url)?,
-        crate::worker_js::WorkerConnect,
+        crate::worker_js::WorkerConnect::new(env),
         deadpool_postgres::ManagerConfig {
           recycling_method: deadpool_postgres::RecyclingMethod::Fast,
         },

@@ -110,7 +110,7 @@ pub async fn spawn_blocking<T: Send + 'static>(
 pub async fn spawn_blocking<Fut: Future>(
   f: impl FnOnce() -> Fut,
 ) -> Result<Fut::Output, tokio::task::JoinError> {
-  Ok(crate::worker_js::AssertSend(f()).await)
+  Ok(worker::send::SendFuture::new(f()).await)
 }
 
 pub fn spawn_background<F>(fut: F)
