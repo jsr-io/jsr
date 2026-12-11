@@ -24,11 +24,11 @@ clap = { version = "4", default-features = false, features = [
     "suggestions",
 ] }
 crc32fast = "1.3.2"
-deno_ast = { version = "0.53.0", features = ["view", "visit"] }
+deno_ast = { version = "0.54.0", features = ["view", "visit"] }
 # sync with frontend/deno.json
-deno_doc = { version = "=0.210.0", features = ["comrak"] }
+deno_doc = { version = "=0.212.0", features = ["comrak"] }
 deno_error = "0.7.0"
-deno_graph = "=0.111.1"
+deno_graph = "=0.112.0"
 deno_semver = "0.10.1"
 dotenvy = "0.15.7"
 flate2 = "1"

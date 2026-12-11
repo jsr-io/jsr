@@ -1321,23 +1321,27 @@ mod tests {
   }
 
   fn make_fn_decl(has_body: bool) -> deno_doc::node::DeclarationDef {
-    deno_doc::node::DeclarationDef::Function(deno_doc::function::FunctionDef {
-      def_name: None,
-      params: vec![],
-      return_type: None,
-      has_body,
-      is_async: false,
-      is_generator: false,
-      type_params: Box::new([]),
-      decorators: Box::new([]),
-    })
+    deno_doc::node::DeclarationDef::Function(Box::new(
+      deno_doc::function::FunctionDef {
+        def_name: None,
+        params: vec![],
+        return_type: None,
+        has_body,
+        is_async: false,
+        is_generator: false,
+        type_params: Box::new([]),
+        decorators: Box::new([]),
+      },
+    ))
   }
 
   fn make_var_decl() -> deno_doc::node::DeclarationDef {
-    deno_doc::node::DeclarationDef::Variable(deno_doc::variable::VariableDef {
-      ts_type: None,
-      kind: deno_ast::swc::ast::VarDeclKind::Const,
-    })
+    deno_doc::node::DeclarationDef::Variable(Box::new(
+      deno_doc::variable::VariableDef {
+        ts_type: None,
+        kind: deno_ast::swc::ast::VarDeclKind::Const,
+      },
+    ))
   }
 
   fn make_declaration(
