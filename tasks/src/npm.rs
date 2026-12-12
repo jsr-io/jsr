@@ -1,4 +1,5 @@
 // Copyright 2024 the JSR authors. All rights reserved. MIT license.
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -120,12 +121,12 @@ impl PackageFiles for RegistryFiles<'_> {
     paths.map(|path| &**path)
   }
 
-  async fn read(&self, path: &str) -> Result<Vec<u8>, anyhow::Error> {
+  async fn read(&self, path: &str) -> Result<Cow<'_, [u8]>, anyhow::Error> {
     let path = PackagePath::new(path.to_string())?;
     match &self.files {
       NpmTarballFiles::WithBytes(files) => files
         .get(&path)
-        .map(|bytes| bytes.to_vec())
+        .map(|bytes| Cow::Borrowed(&bytes[..]))
         .ok_or_else(|| anyhow::anyhow!("file missing: {path}")),
       NpmTarballFiles::FromBucket { modules_bucket, .. } => {
         let s3_path = shared::s3_paths::file_path(
@@ -139,7 +140,7 @@ impl PackageFiles for RegistryFiles<'_> {
           .download(s3_path)
           .await?
           .ok_or_else(|| anyhow::anyhow!("file missing on S3: {path}"))?;
-        Ok(bytes.to_vec())
+        Ok(Cow::Owned(Vec::from(bytes)))
       }
     }
   }

@@ -73,7 +73,7 @@ pub trait PackageFiles {
 
   /// Reads a file. It's only called for files that aren't replaced by
   /// generated ones.
-  async fn read(&self, path: &str) -> Result<Vec<u8>, anyhow::Error>;
+  async fn read(&self, path: &str) -> Result<Cow<'_, [u8]>, anyhow::Error>;
 }
 
 impl PackageFiles for HashMap<String, Vec<u8>> {
@@ -81,10 +81,10 @@ impl PackageFiles for HashMap<String, Vec<u8>> {
     self.keys().map(String::as_str)
   }
 
-  async fn read(&self, path: &str) -> Result<Vec<u8>, anyhow::Error> {
+  async fn read(&self, path: &str) -> Result<Cow<'_, [u8]>, anyhow::Error> {
     self
       .get(path)
-      .cloned()
+      .map(|bytes| Cow::Borrowed(bytes.as_slice()))
       .ok_or_else(|| anyhow::anyhow!("file missing: {path}"))
   }
 }
@@ -332,13 +332,13 @@ pub async fn create_npm_tarball<'a>(
 
   let mut pending_maps = HashMap::<String, Vec<u8>>::new();
   let mut entries = Vec::with_capacity(outputs.len());
-  let mut tar_gz_bytes = Vec::new();
+  let mut tar_gz_bytes = LinearGrowthWriter(Vec::new());
   let mut gz_encoder =
     GzEncoder::new(&mut tar_gz_bytes, Compression::default());
   let mut tarball = tar::Builder::new(&mut gz_encoder);
   for (path, output) in &outputs {
     let content = match *output {
-      Output::Rewritten(js, kind) => emitter.rewrite(js, kind)?,
+      Output::Rewritten(js, kind) => Cow::Owned(emitter.rewrite(js, kind)?),
       Output::Js(js) | Output::Dts(js) => {
         let (content, map) = emitter.emit(js, output)?;
         if let Some(map) = map {
@@ -350,19 +350,19 @@ pub async fn create_npm_tarball<'a>(
             pending_maps.insert(map_path, map);
           }
         }
-        content
+        Cow::Owned(content)
       }
       Output::JsMap(js) | Output::DtsMap(js) => {
-        match pending_maps.remove(path) {
+        Cow::Owned(match pending_maps.remove(path) {
           Some(map) => map,
           None => emitter
             .emit(js, output)?
             .1
             .ok_or_else(|| anyhow::anyhow!("no source map for {path}"))?,
-        }
+        })
       }
       Output::File => read_files.next().await.unwrap()?,
-      Output::PackageJson => pkg_json_str.as_bytes().to_vec(),
+      Output::PackageJson => Cow::Borrowed(pkg_json_str.as_bytes()),
     };
     append_reproducible(&mut tarball, &format!("package{path}"), &content)?;
     entries.push(NpmTarballEntry {
@@ -372,6 +372,7 @@ pub async fn create_npm_tarball<'a>(
   }
   tarball.into_inner()?;
   gz_encoder.finish()?;
+  let LinearGrowthWriter(tar_gz_bytes) = tar_gz_bytes;
 
   let sha1_digest = sha1::Sha1::digest(&tar_gz_bytes);
   let sha1 = format!("{sha1_digest:X}");
@@ -384,6 +385,24 @@ pub async fn create_npm_tarball<'a>(
     sha512,
     entries,
   })
+}
+
+struct LinearGrowthWriter(Vec<u8>);
+
+impl std::io::Write for LinearGrowthWriter {
+  fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+    let available = self.0.capacity() - self.0.len();
+    if available < buf.len() {
+      let step = (self.0.len() / 8).max(1024 * 1024);
+      self.0.reserve_exact(step.max(buf.len()));
+    }
+    self.0.extend_from_slice(buf);
+    Ok(buf.len())
+  }
+
+  fn flush(&mut self) -> std::io::Result<()> {
+    Ok(())
+  }
 }
 
 #[derive(Clone, Copy)]
