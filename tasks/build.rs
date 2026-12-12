@@ -6,5 +6,6 @@ fn main() {
   // last one on the link wins, and a build script's arguments come last.
   if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("emscripten") {
     println!("cargo::rustc-link-arg=-sSTACK_SIZE=8MB");
+    println!("cargo::rustc-link-arg=-sMEMORY_GROWTH_LINEAR_STEP=1MB");
   }
 }
