@@ -337,10 +337,22 @@ impl Queue {
 
   /// Sends a message whose body is the value `body` is the JSON of.
   pub async fn send(&self, body: Bytes) -> Result<(), anyhow::Error> {
+    self.send_delayed(body, 0).await
+  }
+
+  pub async fn send_delayed(
+    &self,
+    body: Bytes,
+    delay_seconds: u32,
+  ) -> Result<(), anyhow::Error> {
     AssertSend(async {
       let body = std::str::from_utf8(&body).map_err(|err| err.to_string())?;
       let body = js_sys::JSON::parse(body).map_err(js_error)?;
-      let promise = in_current(|| call1(&self.0.0, "send", &body));
+      let options = js_sys::Object::new();
+      Reflect::set(&options, &"delaySeconds".into(), &delay_seconds.into())
+        .map_err(js_error)?;
+      let promise =
+        in_current(|| call2(&self.0.0, "send", &body, &options.into()));
       resolve(promise.map(js_sys::Promise::from)).await?;
       Ok(())
     })

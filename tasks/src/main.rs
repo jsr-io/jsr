@@ -289,8 +289,47 @@ mod worker {
   use ::worker::MessageBatch;
   use ::worker::MessageExt;
   use shared::worker_js;
+  use std::sync::atomic::AtomicBool;
+  use std::sync::atomic::Ordering;
   use tower::ServiceExt;
   use wasm_bindgen::prelude::*;
+
+  static HEAVY_TASK_RUNNING: AtomicBool = AtomicBool::new(false);
+  const BUSY_DELAY_SECONDS: u32 = 30;
+
+  struct HeavyTask;
+
+  impl HeavyTask {
+    fn start() -> Option<Self> {
+      HEAVY_TASK_RUNNING
+        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .ok()
+        .map(|_| Self)
+    }
+  }
+
+  impl Drop for HeavyTask {
+    fn drop(&mut self) {
+      HEAVY_TASK_RUNNING.store(false, Ordering::Release);
+    }
+  }
+
+  #[derive(serde::Serialize, serde::Deserialize)]
+  #[serde(untagged)]
+  enum PublishMessage {
+    New(uuid::Uuid),
+    Deferred { id: uuid::Uuid, attempts: u32 },
+  }
+
+  async fn defer(
+    queue: Option<&Queue>,
+    body: &impl serde::Serialize,
+  ) -> Result<(), anyhow::Error> {
+    let queue = queue.ok_or_else(|| anyhow::anyhow!("queue not bound"))?;
+    queue
+      .send_delayed(serde_json::to_vec(body)?.into(), BUSY_DELAY_SECONDS)
+      .await
+  }
 
   /// Sets up the process for an invocation, each of which runs on its own
   /// tokio runtime, so nothing (the DB connection included) can be reused
@@ -345,12 +384,28 @@ mod worker {
       let cache_purge = CachePurge(o.cache_purge_client.clone());
       let queue = String::from(batch.queue()?);
       if queue.ends_with("-publish") {
-        for message in MessageBatch::<uuid::Uuid>::from(batch).iter() {
+        for message in MessageBatch::<PublishMessage>::from(batch).iter() {
           let message = message.map_err(error)?;
+          let (id, previous_attempts) = match *message.body() {
+            PublishMessage::New(id) => (id, 0),
+            PublishMessage::Deferred { id, attempts } => (id, attempts),
+          };
+          // `attempts` is 1 on the first delivery.
+          let attempts =
+            previous_attempts + message.attempts().saturating_sub(1);
+          let Some(_running) = HeavyTask::start() else {
+            defer(
+              o.publish_queue.as_ref(),
+              &PublishMessage::Deferred { id, attempts },
+            )
+            .await
+            .map_err(error)?;
+            message.ack();
+            continue;
+          };
           publish::publish_task(
-            *message.body(),
-            // `attempts` is 1 on the first delivery.
-            message.attempts().saturating_sub(1),
+            id,
+            attempts,
             o.buckets.clone(),
             o.license_store.clone(),
             o.registry_url.clone(),
@@ -369,6 +424,13 @@ mod worker {
           MessageBatch::<tasks::NpmTarballBuildJob>::from(batch).iter()
         {
           let message = message.map_err(error)?;
+          let Some(_running) = HeavyTask::start() else {
+            defer(o.npm_tarball_build_queue.as_ref(), message.body())
+              .await
+              .map_err(error)?;
+            message.ack();
+            continue;
+          };
           tasks::npm_tarball_build(
             message.body().clone(),
             &o.database,
