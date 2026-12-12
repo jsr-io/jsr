@@ -381,7 +381,7 @@ fn count_symbols(ctx: &deno_doc::html::GenerateCtx) -> u32 {
   fn visit<'a>(
     ctx: &'a deno_doc::html::GenerateCtx,
     path: &str,
-    seen: &mut HashSet<(String, String)>,
+    seen: &mut HashSet<u64>,
     parent_node: Option<&'a DocNodeWithContext>,
     nodes: Box<dyn Iterator<Item = Cow<'a, DocNodeWithContext>> + 'a>,
     visited_refs: &mut HashSet<deno_doc::Location>,
@@ -433,7 +433,7 @@ fn count_symbols(ctx: &deno_doc::html::GenerateCtx) -> u32 {
   fn visit_owned(
     ctx: &deno_doc::html::GenerateCtx,
     path: &str,
-    seen: &mut HashSet<(String, String)>,
+    seen: &mut HashSet<u64>,
     parent_node: &Arc<DocNodeWithContext>,
     children: &Arc<Vec<DocNodeWithContext>>,
     visited_refs: &mut HashSet<deno_doc::Location>,
@@ -451,13 +451,23 @@ fn count_symbols(ctx: &deno_doc::html::GenerateCtx) -> u32 {
   fn record(
     ctx: &deno_doc::html::GenerateCtx,
     path: &str,
-    seen: &mut HashSet<(String, String)>,
+    seen: &mut HashSet<u64>,
     node: &DocNodeWithContext,
   ) {
+    use std::hash::Hash;
+    use std::hash::Hasher;
     if node.is_internal(ctx) {
       return;
     }
-    seen.insert((path.to_string(), node.get_qualified_name().to_string()));
+    let mut hasher = std::hash::DefaultHasher::new();
+    path.hash(&mut hasher);
+    for qualifier in node.ns_qualifiers.iter() {
+      hasher.write(qualifier.as_bytes());
+      hasher.write_u8(b'.');
+    }
+    hasher.write(node.get_name().as_bytes());
+    hasher.write_u8(0xff);
+    seen.insert(hasher.finish());
   }
 
   let mut seen = HashSet::new();

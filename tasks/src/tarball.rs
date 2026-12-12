@@ -367,6 +367,8 @@ pub async fn process_tarball(
     let file_info = FileInfo { path, hash, size };
     file_infos.push(file_info);
   }
+  drop(archive);
+  drop(compressed);
 
   let config_file_bytes =
     files.get(&publishing_task.config_file).ok_or_else(|| {
