@@ -62,7 +62,7 @@ deadpool-postgres = "0.14.2"
 jsr_npm_tarball = { path = "../npm_tarball" }
 const_format = { version = "0.2", features = ["const_generics"] }
 pin-project = "1.1.3"
-postmark = { version = "2", features = ["reqwest-rustls-tls"] }
+postmark = "2"
 rusty-s3 = "0.10.2"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 
@@ -74,6 +74,12 @@ js-sys.workspace = true
 web-sys.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+reqwest = { workspace = true, features = [
+    "rustls",
+    "http2",
+    # For the OTLP exporters' client, see `shared/src/tracing.rs`.
+    "blocking",
+] }
 tokio = { version = "1", features = ["full"] }
 tokio-postgres = { version = "0.7.18", features = ["runtime"] }
 # The worker reaches the database through Hyperdrive, which terminates TLS.
