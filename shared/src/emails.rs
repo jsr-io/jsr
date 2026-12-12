@@ -1,7 +1,11 @@
 // Copyright 2024 the JSR authors. All rights reserved. MIT license.
+use bytes::Bytes;
+use hyper::http;
 use postmark::Query;
-use postmark::reqwest::PostmarkClient;
 use tracing::instrument;
+
+use crate::util::Fetch;
+use crate::util::shared_http_client;
 
 pub trait Email {
   fn subject(&self) -> String;
@@ -36,6 +40,52 @@ fn header(name: &str, value: &str) -> postmark::api::email::Header {
   }
 }
 
+pub struct PostmarkClient {
+  server_token: String,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum PostmarkClientError {
+  #[error(transparent)]
+  Url(#[from] url::ParseError),
+  #[error(transparent)]
+  Request(#[from] reqwest::Error),
+  #[error(transparent)]
+  Http(#[from] http::Error),
+}
+
+#[async_trait::async_trait]
+impl postmark::Client for PostmarkClient {
+  type Error = PostmarkClientError;
+
+  async fn execute(
+    &self,
+    req: http::Request<Bytes>,
+  ) -> Result<http::Response<Bytes>, Self::Error> {
+    let (parts, body) = req.into_parts();
+    let path = parts.uri.path_and_query().map_or("/", |p| p.as_str());
+    let url = url::Url::parse(postmark::POSTMARK_API_URL)?.join(path)?;
+    let response = shared_http_client()
+      .request(parts.method, url)
+      .headers(parts.headers)
+      .header("X-Postmark-Server-Token", &self.server_token)
+      .body(body)
+      .fetch()
+      .await?;
+    let mut builder = http::Response::builder().status(response.status());
+    for (name, value) in response.headers() {
+      builder = builder.header(name, value);
+    }
+    Ok(builder.body(response.bytes().await?)?)
+  }
+}
+
+impl std::fmt::Debug for PostmarkClient {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("PostmarkClient").finish_non_exhaustive()
+  }
+}
+
 #[derive(Debug)]
 pub struct EmailSender {
   postmark: PostmarkClient,
@@ -64,7 +114,9 @@ impl EmailSender {
     from_name: String,
   ) -> Self {
     Self::new(
-      PostmarkClient::builder().server_token(token).build(),
+      PostmarkClient {
+        server_token: token,
+      },
       from,
       from_name,
     )
@@ -112,26 +164,24 @@ impl EmailSender {
   }
 }
 
-/// The Cloud Tasks queue that drives `/tasks/send_email`. `None` outside
-/// production, where deliveries are sent inline instead (see [`enqueue`]).
-pub struct EmailQueue(pub Option<crate::gcp::Queue>);
+/// The queue that drives `/tasks/send_email`. `None` outside the worker, where deliveries are sent inline instead (see [`enqueue`]).
+pub struct EmailQueue(pub Option<crate::queue::Queue>);
 
-/// How many times a delivery is attempted before it is abandoned. Cloud Tasks
+/// How many times a delivery is attempted before it is abandoned. The queue
 /// does its own retrying on top of this; the count here is the backstop that
 /// stops a permanently undeliverable address being retried forever.
 pub const MAX_EMAIL_ATTEMPTS: i32 = 8;
 
-/// Queues an email and asks Cloud Tasks to deliver it.
+/// Queues an email for delivery.
 ///
 /// The row is committed first and the queue is nudged afterwards, so a failure
-/// to reach Cloud Tasks costs a delay rather than the email: the sweeper in
+/// to reach the queue costs a delay rather than the email: the sweeper in
 /// `tasks.rs` re-drives anything that never reached a terminal state. Errors
 /// from the nudge are logged and swallowed for that reason — the caller's own
 /// request must not fail because of an email.
 ///
 /// With no queue configured (local development, tests) the delivery is sent
-/// inline so behaviour matches production as closely as it can without Cloud
-/// Tasks.
+/// inline so behaviour matches production as closely as it can without one.
 #[instrument(name = "emails::enqueue", skip_all, err, fields(delivery_id))]
 pub async fn enqueue<T: Email>(
   db: &crate::db::Database,
@@ -170,10 +220,7 @@ pub async fn enqueue<T: Email>(
   match &queue.0 {
     Some(queue) => {
       let body = serde_json::to_vec(&SendEmailTask { id })?;
-      if let Err(err) = queue
-        .task_buffer(Some(id.to_string()), Some(body.into()))
-        .await
-      {
+      if let Err(err) = queue.send(body.into()).await {
         tracing::error!(
           delivery_id = %id,
           "failed to enqueue email delivery task, leaving it for the sweeper: {:?}",
@@ -196,7 +243,7 @@ pub async fn enqueue<T: Email>(
 }
 
 /// The body of a `/tasks/send_email` request.
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SendEmailTask {
   pub id: uuid::Uuid,
 }
@@ -206,7 +253,7 @@ pub struct SendEmailTask {
 /// Returns `Ok(true)` when the delivery reached a terminal state (sent, already
 /// sent, or abandoned) and must not be retried, and `Ok(false)` when it failed
 /// but is worth another attempt. The caller turns the latter into a non-2xx so
-/// Cloud Tasks retries.
+/// the queue retries.
 #[instrument(name = "emails::deliver", skip(db, email_sender), err)]
 pub async fn deliver(
   db: &crate::db::Database,
@@ -214,7 +261,7 @@ pub async fn deliver(
   id: uuid::Uuid,
 ) -> Result<bool, anyhow::Error> {
   let Some(delivery) = db.get_pending_email_delivery(id).await? else {
-    // Already sent or abandoned. Cloud Tasks redelivering a task it has already
+    // Already sent or abandoned. The queue redelivering a task it has already
     // run must not produce a second email.
     return Ok(true);
   };

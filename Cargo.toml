@@ -24,14 +24,14 @@ clap = { version = "4", default-features = false, features = [
     "suggestions",
 ] }
 crc32fast = "1.3.2"
-deno_ast = { version = "0.53.0", features = ["view"] }
+deno_ast = { version = "0.54.0", features = ["view", "visit"] }
 # sync with frontend/deno.json
-deno_doc = { version = "=0.210.0", features = ["comrak"] }
+deno_doc = { version = "=0.212.0", features = ["comrak"] }
 deno_error = "0.7.0"
-deno_graph = "=0.111.1"
+deno_graph = "=0.112.0"
 deno_semver = "0.10.1"
 dotenvy = "0.15.7"
-flate2 = "1"
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 futures = "0.3"
 hyper = "1"
 indexmap = { version = "2.13.0", features = ["serde"] }
@@ -42,15 +42,11 @@ pretty_assertions = "1.4.0"
 rand = "0.8"
 regex = "1.10.2"
 reqwest = { version = "0.13", default-features = false, features = [
-    "rustls",
-    "http2",
     "gzip",
     "brotli",
     "json",
     "form",
     "stream",
-    # For the OTLP exporters' client, see `shared/src/tracing.rs`.
-    "blocking",
 ] }
 rmp-serde = "1"
 serde = { version = "1", features = ["derive"] }
@@ -77,8 +73,8 @@ tracing = "0.1"
 url = "2.5.4"
 uuid = { version = "1", features = ["v4", "serde"] }
 
-# The worker entry point, see `api/src/main.rs`.
-worker = { version = "0.9.0", features = ["experimental_tokio"] }
+# The worker entry points, see `api/src/main.rs` and `tasks/src/main.rs`.
+worker = { version = "0.9.0", features = ["experimental_tokio", "queue"] }
 worker-sys = "0.9.0"
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"

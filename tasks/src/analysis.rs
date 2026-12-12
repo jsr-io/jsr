@@ -61,14 +61,13 @@ use shared::s3_paths;
 
 pub struct PackageAnalysisData {
   pub exports: ExportsMap,
-  pub files: HashMap<PackagePath, Vec<u8>>,
+  pub files: HashMap<PackagePath, Arc<[u8]>>,
 }
 
 pub struct PackageAnalysisOutput {
   pub data: PackageAnalysisData,
   pub module_graph_2: HashMap<String, ModuleInfo>,
   pub doc_nodes_bytes: Bytes,
-  pub doc_search_json: serde_json::Value,
   pub dependencies: HashSet<(DependencyKind, PackageReqReference)>,
   pub npm_tarball: NpmTarball,
   pub readme_path: Option<PackagePath>,
@@ -171,19 +170,11 @@ async fn analyze_package_inner(
         prefer_cached_jsr_versions: false,
       },
     )
+    .instrument(tracing::info_span!("build_graph"))
     .await;
   graph
     .valid()
     .map_err(|e| PublishError::GraphError(Box::new(e)))?;
-  graph.build_fast_check_type_graph(BuildFastCheckTypeGraphOptions {
-    fast_check_cache: None,
-    fast_check_dts: true,
-    jsr_url_provider: &PassthroughJsrUrlProvider,
-    es_parser: Some(&module_analyzer.analyzer),
-    resolver: Default::default(),
-    workspace_fast_check: WorkspaceFastCheckOption::Enabled(&workspace_members),
-  });
-
   let dependencies = collect_dependencies(&graph)?;
 
   for module in graph.modules() {
@@ -202,7 +193,51 @@ async fn analyze_package_inner(
     }
   }
 
-  let all_fast_check = graph
+  let doc_nodes = shared::docs::generate_docs(
+    roots.clone(),
+    &graph,
+    &module_analyzer.analyzer,
+  )
+  .map_err(PublishError::DocError)?;
+
+  let (mut meta, readme_path) = {
+    let readme = files
+      .iter()
+      .find(|file| file.0.case_insensitive().is_readme());
+
+    (
+      tracing::info_span!("generate_score").in_scope(|| {
+        generate_score(
+          main_entrypoint.clone(),
+          &doc_nodes,
+          &readme,
+          false,
+          &exports,
+        )
+      }),
+      readme.map(|readme| readme.0.clone()),
+    )
+  };
+
+  let doc_nodes_bytes = tracing::info_span!("serialize_doc_nodes")
+    .in_scope(|| shared::docs::serialize_doc_nodes(&doc_nodes));
+
+  drop(doc_nodes);
+
+  tracing::info_span!("build_fast_check_type_graph").in_scope(|| {
+    graph.build_fast_check_type_graph(BuildFastCheckTypeGraphOptions {
+      fast_check_cache: None,
+      fast_check_dts: true,
+      jsr_url_provider: &PassthroughJsrUrlProvider,
+      es_parser: Some(&module_analyzer.analyzer),
+      resolver: Default::default(),
+      workspace_fast_check: WorkspaceFastCheckOption::Enabled(
+        &workspace_members,
+      ),
+    })
+  });
+
+  meta.all_fast_check = graph
     .modules()
     .filter_map(|module| {
       if roots.contains(module.specifier()) {
@@ -214,10 +249,6 @@ async fn analyze_package_inner(
     .all(|js| {
       js.maybe_types_dependency.is_some() || js.fast_check_module().is_some()
     });
-
-  let doc_nodes =
-    shared::docs::generate_docs(roots, &graph, &module_analyzer.analyzer)
-      .map_err(PublishError::DocError)?;
 
   let module_graph_2 = module_analyzer.take_module_graph_2();
   let npm_tarball = create_npm_tarball(NpmTarballOptions {
@@ -231,30 +262,16 @@ async fn analyze_package_inner(
     files: NpmTarballFiles::WithBytes(&files),
     dependencies: dependencies.iter(),
   })
+  .instrument(tracing::info_span!("create_npm_tarball"))
   .await
   .map_err(PublishError::NpmTarballError)?;
-
-  let (mut meta, readme_path) = {
-    let readme = files
-      .iter()
-      .find(|file| file.0.case_insensitive().is_readme());
-
-    (
-      generate_score(
-        main_entrypoint.clone(),
-        &doc_nodes,
-        &readme,
-        all_fast_check,
-        &exports,
-      ),
-      readme.map(|readme| readme.0.clone()),
-    )
-  };
-
-  let doc_nodes_bytes = shared::docs::serialize_doc_nodes(&doc_nodes);
+  drop(graph);
+  drop(module_analyzer);
 
   let info = shared::docs::get_docs_info(&exports, None);
 
+  let doc_nodes = shared::docs::deserialize_doc_nodes_v2(&doc_nodes_bytes)
+    .map_err(|e| PublishError::DocError(e.into()))?;
   let ctx = shared::docs::get_generate_ctx(
     "/doc".to_string(),
     doc_nodes,
@@ -276,24 +293,17 @@ async fn analyze_package_inner(
     None,
     Default::default(),
     Default::default(),
-    // only the search index is taken from this ctx, so a plain markdown
+    // only symbols are counted from this ctx, so a plain markdown
     // renderer without highlighting or sanitizing is enough
     deno_doc::html::comrak::create_renderer(None, None, None),
   );
-  meta.symbol_count = Some(count_symbols(&ctx));
-  let search_index = deno_doc::html::generate_search_index(&ctx);
-  let doc_search_json = if let serde_json::Value::Object(mut obj) = search_index
-  {
-    obj.remove("nodes").unwrap()
-  } else {
-    unreachable!()
-  };
+  meta.symbol_count =
+    Some(tracing::info_span!("count_symbols").in_scope(|| count_symbols(&ctx)));
 
   Ok(PackageAnalysisOutput {
     data: PackageAnalysisData { exports, files },
     module_graph_2,
     doc_nodes_bytes,
-    doc_search_json,
     dependencies,
     npm_tarball,
     readme_path,
@@ -307,7 +317,7 @@ static INDENTED_CODE_BLOCK_RE: Lazy<BytesRegex> =
 fn generate_score(
   main_entrypoint: Option<ModuleSpecifier>,
   documents_by_url: &ParseOutput,
-  readme: &Option<(&PackagePath, &Vec<u8>)>,
+  readme: &Option<(&PackagePath, &Arc<[u8]>)>,
   all_fast_check: bool,
   exports: &ExportsMap,
 ) -> PackageVersionMeta {
@@ -365,21 +375,111 @@ fn generate_score(
 /// are not counted: they are part of their parent symbol, not separate entries
 /// in the listings.
 fn count_symbols(ctx: &deno_doc::html::GenerateCtx) -> u32 {
-  let mut seen = HashSet::new();
+  use deno_doc::html::DocNodeWithContext;
+  use std::borrow::Cow;
 
-  for (short_path, nodes) in &ctx.doc_nodes {
-    for node in deno_doc::html::partition::flatten_namespace(
-      ctx,
-      nodes.iter().map(std::borrow::Cow::Borrowed),
-    ) {
-      if node.is_internal(ctx) {
-        continue;
+  fn visit<'a>(
+    ctx: &'a deno_doc::html::GenerateCtx,
+    path: &str,
+    seen: &mut HashSet<u64>,
+    parent_node: Option<&'a DocNodeWithContext>,
+    nodes: Box<dyn Iterator<Item = Cow<'a, DocNodeWithContext>> + 'a>,
+    visited_refs: &mut HashSet<deno_doc::Location>,
+  ) {
+    for node in nodes {
+      let mut has_reference = false;
+
+      for decl in &node.declarations {
+        if matches!(decl.def, deno_doc::node::DeclarationDef::Namespace(..)) {
+          let children = node.namespace_children.clone().unwrap();
+          let node = Arc::new(node.clone().into_owned());
+          visit_owned(ctx, path, seen, &node, &children, visited_refs);
+        }
+
+        if let Some(reference) = decl.reference_def() {
+          has_reference = true;
+          if visited_refs.insert(reference.target.clone()) {
+            visit(
+              ctx,
+              path,
+              seen,
+              parent_node,
+              Box::new(ctx.resolve_reference(parent_node, &reference.target)),
+              visited_refs,
+            );
+            visited_refs.remove(&reference.target);
+          }
+        }
       }
-      seen.insert((
-        short_path.path.clone(),
-        node.get_qualified_name().to_string(),
-      ));
+
+      if has_reference {
+        let non_ref_decls: Vec<_> = node
+          .declarations
+          .iter()
+          .filter(|d| d.reference_def().is_none())
+          .cloned()
+          .collect();
+        if !non_ref_decls.is_empty() {
+          let mut stripped = (*node).clone();
+          Arc::make_mut(&mut stripped.inner).declarations = non_ref_decls;
+          record(ctx, path, seen, &stripped);
+        }
+      } else {
+        record(ctx, path, seen, &node);
+      }
     }
+  }
+
+  fn visit_owned(
+    ctx: &deno_doc::html::GenerateCtx,
+    path: &str,
+    seen: &mut HashSet<u64>,
+    parent_node: &Arc<DocNodeWithContext>,
+    children: &Arc<Vec<DocNodeWithContext>>,
+    visited_refs: &mut HashSet<deno_doc::Location>,
+  ) {
+    visit(
+      ctx,
+      path,
+      seen,
+      Some(parent_node),
+      Box::new(children.iter().map(Cow::Borrowed)),
+      visited_refs,
+    );
+  }
+
+  fn record(
+    ctx: &deno_doc::html::GenerateCtx,
+    path: &str,
+    seen: &mut HashSet<u64>,
+    node: &DocNodeWithContext,
+  ) {
+    use std::hash::Hash;
+    use std::hash::Hasher;
+    if node.is_internal(ctx) {
+      return;
+    }
+    let mut hasher = std::hash::DefaultHasher::new();
+    path.hash(&mut hasher);
+    for qualifier in node.ns_qualifiers.iter() {
+      hasher.write(qualifier.as_bytes());
+      hasher.write_u8(b'.');
+    }
+    hasher.write(node.get_name().as_bytes());
+    hasher.write_u8(0xff);
+    seen.insert(hasher.finish());
+  }
+
+  let mut seen = HashSet::new();
+  for (short_path, nodes) in &ctx.doc_nodes {
+    visit(
+      ctx,
+      &short_path.path,
+      &mut seen,
+      None,
+      Box::new(nodes.iter().map(Cow::Borrowed)),
+      &mut HashSet::new(),
+    );
   }
 
   seen.len() as u32
@@ -510,7 +610,7 @@ fn percentage_of_symbols_with_docs(documents_by_url: &ParseOutput) -> f32 {
 }
 
 struct SyncLoader<'a> {
-  files: &'a HashMap<PackagePath, Vec<u8>>,
+  files: &'a HashMap<PackagePath, Arc<[u8]>>,
 }
 
 impl SyncLoader<'_> {
@@ -527,7 +627,7 @@ impl SyncLoader<'_> {
           return Ok(None);
         };
         Ok(Some(deno_graph::source::LoadResponse::Module {
-          content: bytes.into(),
+          content: bytes,
           mtime: None,
           specifier: specifier.clone(),
           maybe_headers: None,
@@ -764,7 +864,7 @@ impl Default for ModuleAnalyzer {
   fn default() -> Self {
     Self {
       analyzer: CapturingModuleAnalyzer::new(
-        Some(Box::new(ModuleParser::default())),
+        Some(Box::new(ModuleParser)),
         None,
       ),
       module_info: Default::default(),
@@ -1231,23 +1331,27 @@ mod tests {
   }
 
   fn make_fn_decl(has_body: bool) -> deno_doc::node::DeclarationDef {
-    deno_doc::node::DeclarationDef::Function(deno_doc::function::FunctionDef {
-      def_name: None,
-      params: vec![],
-      return_type: None,
-      has_body,
-      is_async: false,
-      is_generator: false,
-      type_params: Box::new([]),
-      decorators: Box::new([]),
-    })
+    deno_doc::node::DeclarationDef::Function(Box::new(
+      deno_doc::function::FunctionDef {
+        def_name: None,
+        params: vec![],
+        return_type: None,
+        has_body,
+        is_async: false,
+        is_generator: false,
+        type_params: Box::new([]),
+        decorators: Box::new([]),
+      },
+    ))
   }
 
   fn make_var_decl() -> deno_doc::node::DeclarationDef {
-    deno_doc::node::DeclarationDef::Variable(deno_doc::variable::VariableDef {
-      ts_type: None,
-      kind: deno_ast::swc::ast::VarDeclKind::Const,
-    })
+    deno_doc::node::DeclarationDef::Variable(Box::new(
+      deno_doc::variable::VariableDef {
+        ts_type: None,
+        kind: deno_ast::swc::ast::VarDeclKind::Const,
+      },
+    ))
   }
 
   fn make_declaration(
