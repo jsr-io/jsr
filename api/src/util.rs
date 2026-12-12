@@ -1009,7 +1009,6 @@ pub mod test {
         gitlab_client: gitlab_oauth2_client.clone(),
         algolia_client: None,
         email_sender: None,
-        license_store: inner.license_store(),
         registry_url,
         npm_url: inner.npm_url(),
         fallback_registry_url,

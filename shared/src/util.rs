@@ -11,7 +11,6 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::LazyLock;
 
 pub type HandlerFuture<D, E> =
   Pin<Box<dyn Future<Output = Result<D, E>> + Send>>;
@@ -139,33 +138,107 @@ pub fn shared_http_client() -> &'static reqwest::Client {
       .expect("failed to build shared reqwest client")
   })
 }
-/// The SPDX license list. Decoding it takes ~100ms of CPU, and only
-/// publishing needs it, so it is decoded once per process, on first use: the
-/// worker, which builds the app for every request, never pays for it.
 #[derive(Clone)]
-pub struct LicenseStore(pub &'static LazyLock<askalono::Store>);
+pub struct LicenseStore(());
 
 impl LicenseStore {
   /// Check if a license identifier is recognized, either as a primary key
   /// or as an alias of another license (e.g. GPL-3.0-or-later is an alias
   /// of GPL-3.0-only because they share the same license text).
   pub fn is_recognized(&self, name: &str) -> bool {
-    if self.0.get_original(name).is_some() {
-      return true;
+    static LICENSE_IDS: &[&str] =
+      include!(concat!(env!("OUT_DIR"), "/license_ids.rs"));
+    LICENSE_IDS.binary_search(&name).is_ok()
+  }
+
+  pub fn detect(&self, text: &str) -> Option<String> {
+    let (name, score) = license_tables::best_match(text)?;
+    (score > 0.8).then(|| name.to_string())
+  }
+}
+
+mod license_tables {
+  static NAMES: &str =
+    include_str!(concat!(env!("OUT_DIR"), "/license_names.txt"));
+  static GRAMS: &str =
+    include_str!(concat!(env!("OUT_DIR"), "/license_grams.txt"));
+  static GRAM_ENDS: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/license_gram_ends.bin"));
+  static ENTRIES: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/license_entries.bin"));
+  static PAIRS: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/license_pairs.bin"));
+
+  fn u32_at(bytes: &[u8], index: usize) -> u32 {
+    u32::from_le_bytes(bytes[index * 4..index * 4 + 4].try_into().unwrap())
+  }
+
+  fn gram(index: usize) -> &'static str {
+    let start = if index == 0 {
+      0
+    } else {
+      u32_at(GRAM_ENDS, index - 1) as usize
+    };
+    &GRAMS[start..u32_at(GRAM_ENDS, index) as usize]
+  }
+
+  fn gram_id(text: &str) -> Option<usize> {
+    let mut low = 0;
+    let mut high = GRAM_ENDS.len() / 4;
+    while low < high {
+      let mid = (low + high) / 2;
+      match gram(mid).cmp(text) {
+        std::cmp::Ordering::Less => low = mid + 1,
+        std::cmp::Ordering::Greater => high = mid,
+        std::cmp::Ordering::Equal => return Some(mid),
+      }
     }
-    self.0.licenses().any(|key| {
-      self
-        .0
-        .aliases(key)
-        .is_ok_and(|aliases| aliases.iter().any(|a| a == name))
-    })
+    None
+  }
+
+  pub fn best_match(text: &str) -> Option<(&'static str, f32)> {
+    let text = askalono::TextData::new(text);
+    let words = text.text_processed()?.split(' ').collect::<Vec<_>>();
+    let mut counts = vec![0u32; GRAM_ENDS.len() / 4];
+    let mut size = 0usize;
+    for pair in words.windows(2) {
+      size += 1;
+      if let Some(id) = gram_id(&format!("{} {}", pair[0], pair[1])) {
+        counts[id] += 1;
+      }
+    }
+
+    let mut best: Option<(u32, f32)> = None;
+    let mut start = 0;
+    for entry in ENTRIES.as_chunks::<12>().0 {
+      let end = u32_at(entry, 0) as usize;
+      let entry_size = u32_at(entry, 1) as usize;
+      let license = u32_at(entry, 2);
+      let score = if size == 0 || entry_size == 0 {
+        0.0
+      } else {
+        let matches = PAIRS[start * 4..end * 4]
+          .as_chunks::<4>()
+          .0
+          .iter()
+          .map(|pair| {
+            let pair = u32::from_le_bytes(*pair);
+            (pair & 127).min(counts[(pair >> 7) as usize])
+          })
+          .sum::<u32>();
+        (2.0 * matches as f32) / ((entry_size + size) as f32)
+      };
+      if best.is_none_or(|(_, best_score)| score > best_score) {
+        best = Some((license, score));
+      }
+      start = end;
+    }
+
+    let (license, score) = best?;
+    Some((NAMES.split('\n').nth(license as usize)?, score))
   }
 }
 
 pub fn license_store() -> LicenseStore {
-  static CACHE: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/license-store.cache"));
-  static STORE: LazyLock<askalono::Store> =
-    LazyLock::new(|| askalono::Store::from_cache(CACHE).unwrap());
-  LicenseStore(&STORE)
+  LicenseStore(())
 }

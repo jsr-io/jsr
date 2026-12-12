@@ -76,7 +76,6 @@ pub struct MainRouterOptions {
   gitlab_client: auth::gitlab::Oauth2Client,
   algolia_client: Option<AlgoliaClient>,
   email_sender: Option<EmailSender>,
-  license_store: shared::util::LicenseStore,
   registry_url: Url,
   npm_url: Url,
   fallback_registry_url: Option<Url>,
@@ -99,7 +98,6 @@ pub(crate) fn main_router(
     github_client,
     gitlab_client,
     algolia_client,
-    license_store,
     email_sender,
     registry_url,
     npm_url,
@@ -123,7 +121,6 @@ pub(crate) fn main_router(
     .with(gitlab_client)
     .with(algolia_client)
     .with(email_sender)
-    .with(license_store)
     .with(RegistryUrl(registry_url))
     .with(NpmUrl(npm_url))
     .with(FallbackRegistryUrl(fallback_registry_url))
@@ -379,8 +376,6 @@ async fn build_options(config: Config) -> MainRouterOptions {
     )
   });
 
-  let license_store = shared::util::license_store();
-
   let generate_ctx_cache = crate::docs::GenerateCtxCache::new();
   let object_cache = crate::object_cache::ObjectCache::new();
   let registry_metadata_cache = crate::api::RegistryMetadataCache::new();
@@ -397,7 +392,6 @@ async fn build_options(config: Config) -> MainRouterOptions {
     gitlab_client,
     algolia_client,
     email_sender,
-    license_store,
     registry_url: config.registry_url,
     npm_url: config.npm_url,
     fallback_registry_url: config.fallback_registry_url,

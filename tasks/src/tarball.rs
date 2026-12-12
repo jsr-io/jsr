@@ -452,13 +452,9 @@ pub async fn process_tarball(
         files.get(&PackagePath::new(license_file_name.to_string()).unwrap())
       {
         let license_content = String::from_utf8_lossy(license_file);
-        let analyzed = license_store
-          .0
-          .analyze(&askalono::TextData::new(license_content.as_ref()));
-        if analyzed.score > 0.8 {
-          license = Some(analyzed.name.to_string());
-        } else {
-          return Err(PublishError::InvalidLicense);
+        match license_store.detect(&license_content) {
+          Some(name) => license = Some(name),
+          None => return Err(PublishError::InvalidLicense),
         }
 
         break;
