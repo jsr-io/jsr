@@ -31,7 +31,7 @@ deno_error = "0.7.0"
 deno_graph = "=0.112.0"
 deno_semver = "0.10.1"
 dotenvy = "0.15.7"
-flate2 = "1"
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 futures = "0.3"
 hyper = "1"
 indexmap = { version = "2.13.0", features = ["serde"] }
