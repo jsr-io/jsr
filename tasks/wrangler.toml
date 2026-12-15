@@ -13,6 +13,10 @@ cpu_ms = 300_000
 # Local stand-ins for the queues in terraform. Their names end the way the
 # worker tells the queues apart. The periodic tasks don't run locally.
 
+[[services]]
+binding = "SELF"
+service = "jsr-api-tasks"
+
 [[queues.producers]]
 binding = "PUBLISH_QUEUE"
 queue = "local-publish"
@@ -56,6 +60,10 @@ S3_ACCESS_KEY = "minioadmin"
 S3_SECRET_KEY = "minioadmin"
 REGISTRY_URL = "http://jsr.test"
 NPM_URL = "http://npm.jsr.test"
+
+[[env.smoke.services]]
+binding = "SELF"
+service = "jsr-api-tasks-smoke"
 
 [[env.smoke.hyperdrive]]
 binding = "HYPERDRIVE"

@@ -57,8 +57,14 @@ resource "cloudflare_worker_version" "jsr_api_tasks" {
     subrequests = 1000000
   }
 
-  modules  = local.api_worker_modules["tasks"]
-  bindings = local.api_worker_bindings
+  modules = local.api_worker_modules["tasks"]
+  bindings = concat(local.api_worker_bindings, [
+    {
+      type    = "service"
+      name    = "SELF"
+      service = cloudflare_worker.jsr_api_tasks.name
+    },
+  ])
 }
 
 resource "cloudflare_workers_deployment" "jsr_api_tasks" {

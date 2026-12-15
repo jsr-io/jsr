@@ -296,6 +296,7 @@ mod worker {
 
   static HEAVY_TASK_RUNNING: AtomicBool = AtomicBool::new(false);
   const BUSY_DELAY_SECONDS: u32 = 30;
+  const BUSY: u16 = 429;
 
   struct HeavyTask;
 
@@ -322,13 +323,41 @@ mod worker {
   }
 
   async fn defer(
-    queue: Option<&Queue>,
+    queue: &str,
     body: &impl serde::Serialize,
   ) -> Result<(), anyhow::Error> {
-    let queue = queue.ok_or_else(|| anyhow::anyhow!("queue not bound"))?;
+    let queue = queue::binding(queue)
+      .ok_or_else(|| anyhow::anyhow!("{queue} not bound"))?;
     queue
       .send_delayed(serde_json::to_vec(body)?.into(), BUSY_DELAY_SECONDS)
       .await
+  }
+
+  async fn run_task(
+    route: &str,
+    body: Option<Vec<u8>>,
+    attempts: u32,
+  ) -> Result<bool, anyhow::Error> {
+    let mut request = shared::util::shared_http_client()
+      .post(format!("https://tasks/tasks/{route}"))
+      .header("X-CloudTasks-TaskRetryCount", attempts);
+    if let Some(body) = body {
+      request = request
+        .header("content-type", "application/json")
+        .body(body);
+    }
+    let response = worker_js::fetch_service("SELF", request.build()?)
+      .await
+      .map_err(anyhow::Error::msg)?;
+    let status = response.status();
+    if status.as_u16() == BUSY {
+      return Ok(false);
+    }
+    if !status.is_success() {
+      let body = response.text().await.unwrap_or_default();
+      anyhow::bail!("tasks/{route} responded {status}: {body}");
+    }
+    Ok(true)
   }
 
   /// Sets up the process for an invocation, each of which runs on its own
@@ -353,6 +382,21 @@ mod worker {
     env: JsValue,
     _ctx: JsValue,
   ) -> Result<web_sys::Response, JsValue> {
+    let path = Url::parse(&request.url())
+      .map(|url| url.path().to_owned())
+      .unwrap_or_default();
+    let _running =
+      if matches!(path.as_str(), "/tasks/publish" | "/tasks/npm_tarball_build")
+      {
+        let Some(running) = HeavyTask::start() else {
+          let init = web_sys::ResponseInit::new();
+          init.set_status(BUSY);
+          return web_sys::Response::new_with_opt_str_and_init(None, &init);
+        };
+        Some(running)
+      } else {
+        None
+      };
     let config = config(env)?;
     // Keeps the invocation's span active on every poll: the spans the request
     // starts are parented under whichever span is active.
@@ -378,10 +422,8 @@ mod worker {
       JsValue::from_str(&err.to_string())
     }
 
-    let config = config(env)?;
+    worker_js::set_env(env);
     shared::worker_spans::in_active_span(async {
-      let o = build_options(config).await;
-      let cache_purge = CachePurge(o.cache_purge_client.clone());
       let queue = String::from(batch.queue()?);
       if queue.ends_with("-publish") {
         for message in MessageBatch::<PublishMessage>::from(batch).iter() {
@@ -393,30 +435,15 @@ mod worker {
           // `attempts` is 1 on the first delivery.
           let attempts =
             previous_attempts + message.attempts().saturating_sub(1);
-          let Some(_running) = HeavyTask::start() else {
-            defer(
-              o.publish_queue.as_ref(),
-              &PublishMessage::Deferred { id, attempts },
-            )
+          let body = serde_json::to_vec(&id).map_err(error)?;
+          if !run_task("publish", Some(body), attempts)
             .await
-            .map_err(error)?;
-            message.ack();
-            continue;
-          };
-          publish::publish_task(
-            id,
-            attempts,
-            o.buckets.clone(),
-            o.license_store.clone(),
-            o.registry_url.clone(),
-            o.npm_url.clone(),
-            o.fallback_registry_url.clone(),
-            o.database.clone(),
-            o.algolia_client.clone(),
-            cache_purge.clone(),
-          )
-          .await
-          .map_err(error)?;
+            .map_err(error)?
+          {
+            defer("PUBLISH_QUEUE", &PublishMessage::Deferred { id, attempts })
+              .await
+              .map_err(error)?;
+          }
           message.ack();
         }
       } else if queue.ends_with("-npm-tarball-build") {
@@ -424,23 +451,15 @@ mod worker {
           MessageBatch::<tasks::NpmTarballBuildJob>::from(batch).iter()
         {
           let message = message.map_err(error)?;
-          let Some(_running) = HeavyTask::start() else {
-            defer(o.npm_tarball_build_queue.as_ref(), message.body())
+          let body = serde_json::to_vec(message.body()).map_err(error)?;
+          if !run_task("npm_tarball_build", Some(body), 0)
+            .await
+            .map_err(error)?
+          {
+            defer("NPM_TARBALL_BUILD_QUEUE", message.body())
               .await
               .map_err(error)?;
-            message.ack();
-            continue;
-          };
-          tasks::npm_tarball_build(
-            message.body().clone(),
-            &o.database,
-            o.buckets.clone(),
-            o.registry_url.clone(),
-            o.npm_url.clone(),
-            cache_purge.clone(),
-          )
-          .await
-          .map_err(error)?;
+          }
           message.ack();
         }
       } else if queue.ends_with("-email") {
@@ -448,10 +467,8 @@ mod worker {
           MessageBatch::<shared::emails::SendEmailTask>::from(batch).iter()
         {
           let message = message.map_err(error)?;
-          let task = message.body().clone();
-          tasks::send_email(task, &o.database, o.email_sender.as_ref())
-            .await
-            .map_err(error)?;
+          let body = serde_json::to_vec(message.body()).map_err(error)?;
+          run_task("send_email", Some(body), 0).await.map_err(error)?;
           message.ack();
         }
       } else {
@@ -468,49 +485,32 @@ mod worker {
     env: JsValue,
     _ctx: JsValue,
   ) -> Result<(), JsValue> {
-    let config = config(env)?;
+    worker_js::set_env(env);
     let cron = js_sys::Reflect::get(&controller, &"cron".into())?
       .as_string()
       .unwrap_or_default();
+    let routes: &[&str] = match cron.as_str() {
+      "*/5 * * * *" => {
+        &["requeue_stuck_publishing_tasks", "sweep_pending_emails"]
+      }
+      "*/15 * * * *" => &["npm_tarball_enqueue"],
+      "15 * * * *" => &["scrape_download_counts?intervalHrs=12"],
+      "0 0 * * *" => &["clean_oauth_states"],
+      "0 3 * * *" => &["clean_download_counts_4h"],
+      "0 4 * * *" => &["anonymize_deleted_users"],
+      cron => {
+        return Err(JsValue::from_str(&format!("unknown cron {cron}")));
+      }
+    };
     shared::worker_spans::in_active_span(async {
-      let options = build_options(config).await;
-      let db = &options.database;
-      match cron.as_str() {
-        "*/5 * * * *" => {
-          // One failing does not keep the other from running.
-          let requeued = tasks::requeue_stuck_publishing_tasks(
-            db,
-            options.publish_queue.as_ref(),
-          )
-          .await;
-          let swept = tasks::sweep_pending_emails(
-            db,
-            options.email_sender.as_ref(),
-            options.email_queue.as_ref(),
-          )
-          .await;
-          requeued.and(swept)
-        }
-        "*/15 * * * *" => {
-          tasks::npm_tarball_enqueue(
-            db,
-            options.npm_tarball_build_queue.as_ref(),
-          )
-          .await
-        }
-        "15 * * * *" => {
-          let analytics_engine =
-            AnalyticsEngineConfig(options.analytics_engine_config.clone());
-          tasks::scrape_download_counts(db, &analytics_engine, 12).await
-        }
-        "0 0 * * *" => tasks::clean_oauth_states(db).await,
-        "0 3 * * *" => tasks::clean_download_counts_4h(db).await,
-        "0 4 * * *" => tasks::anonymize_deleted_users(db).await,
-        cron => {
-          return Err(JsValue::from_str(&format!("unknown cron {cron}")));
+      // One failing does not keep the other from running.
+      let mut result = Ok(());
+      for route in routes {
+        if let Err(err) = run_task(route, None, 0).await {
+          result = Err(err);
         }
       }
-      .map_err(|e| JsValue::from_str(&e.to_string()))
+      result.map_err(|e| JsValue::from_str(&e.to_string()))
     })
     .await
   }
