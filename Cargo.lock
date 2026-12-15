@@ -1007,9 +1007,9 @@ dependencies = [
 
 [[package]]
 name = "deno_doc"
-version = "0.212.0"
+version = "0.213.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0213aec79b1a27191e1ddd208271edf7354162096cb3c1ae61a44a262ed76b87"
+checksum = "b4170c8c36459dfa522e15601cabbd80761855ba80605f36a54956891b7abc81"
 dependencies = [
  "anyhow",
  "cfg-if",
@@ -1061,9 +1061,9 @@ dependencies = [
 
 [[package]]
 name = "deno_graph"
-version = "0.112.0"
+version = "0.113.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "074aaaddec5226b54555fefcba4be5510320250844726ecd7bff92da77afcd2b"
+checksum = "ddf7a46bd449477c327d03f32755ca28606182dff8d3af7891533b12a05e908d"
 dependencies = [
  "async-trait",
  "boxed_error",
