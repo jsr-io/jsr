@@ -666,7 +666,7 @@ pub struct RebuildNpmTarballData {
 
 // We have to spawn another tokio runtime, because
 // `deno_graph::ModuleGraph::build` is not thread-safe.
-#[tokio::main(flavor = "current_thread")]
+#[cfg_attr(not(target_arch = "wasm32"), tokio::main(flavor = "current_thread"))]
 pub async fn rebuild_npm_tarball(
   span: tracing::Span,
   registry_url: Url,

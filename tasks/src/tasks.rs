@@ -73,9 +73,8 @@ pub struct AnalyticsEngineConfig(
   )>,
 );
 
-/// The tasks as routes, which is how they are run natively. The worker calls
-/// them directly instead, from its `queue` and `scheduled` handlers (see
-/// `main.rs`).
+/// The tasks as routes. The worker's `queue` and `scheduled` handlers run them
+/// through its own `fetch` handler (see `main.rs`).
 pub fn tasks_router() -> Router {
   Router::new()
     .route(
@@ -386,7 +385,7 @@ pub async fn npm_tarball_build(
       dependencies,
       exports: version.exports,
     };
-    let npm_tarball = tokio::task::spawn_blocking(|| {
+    let npm_tarball = shared::util::spawn_blocking(|| {
       rebuild_npm_tarball(span, registry_url, buckets.modules_bucket, data)
     })
     .await

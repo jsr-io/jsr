@@ -103,13 +103,34 @@ async fn build_router(config: Config) -> App {
   main_router(build_options(config).await)
 }
 
+async fn connect_database(config: &Config) -> Database {
+  let db_tls = match (&config.db_client_cert, &config.db_client_key) {
+    (Some(client_cert), Some(client_key)) => Some(shared::db::DbTls {
+      client_cert: client_cert.clone(),
+      client_key: client_key.clone(),
+      server_ca: None,
+    }),
+    _ => None,
+  };
+  Database::connect(
+    &config.database_url,
+    config.database_pool_size,
+    Duration::from_secs(15),
+    db_tls,
+  )
+  .await
+  .unwrap()
+}
+
 /// Connects to everything the tasks use.
 async fn build_options(config: Config) -> MainRouterOptions {
   // Treat a present-but-empty OTLP_ENDPOINT as unset: clap parses an empty env
   // var as Some(""), which would otherwise build a schemeless endpoint and
   // panic the exporter at boot. Filtering here means empty == export disabled.
-  let export_target = if let Some(endpoint) =
-    config.otlp_endpoint.filter(|s| !s.trim().is_empty())
+  let export_target = if let Some(endpoint) = config
+    .otlp_endpoint
+    .clone()
+    .filter(|s| !s.trim().is_empty())
   {
     TracingExportTarget::Otlp {
       endpoint,
@@ -120,25 +141,14 @@ async fn build_options(config: Config) -> MainRouterOptions {
   } else {
     TracingExportTarget::None
   };
-  setup_tracing("tasks", export_target, config.deployment_environment).await;
-
-  let db_tls = match (config.db_client_cert, config.db_client_key) {
-    (Some(client_cert), Some(client_key)) => Some(shared::db::DbTls {
-      client_cert,
-      client_key,
-      server_ca: None,
-    }),
-    _ => None,
-  };
-
-  let database = Database::connect(
-    &config.database_url,
-    config.database_pool_size,
-    Duration::from_secs(15),
-    db_tls,
+  setup_tracing(
+    "tasks",
+    export_target,
+    config.deployment_environment.clone(),
   )
-  .await
-  .unwrap();
+  .await;
+
+  let database = connect_database(&config).await;
 
   let s3_client = s3::S3Client::new(
     &config.s3_endpoint,
@@ -289,30 +299,44 @@ mod worker {
   use ::worker::MessageBatch;
   use ::worker::MessageExt;
   use shared::worker_js;
-  use std::sync::atomic::AtomicBool;
+  use std::sync::atomic::AtomicU64;
   use std::sync::atomic::Ordering;
   use tower::ServiceExt;
   use wasm_bindgen::prelude::*;
 
-  static HEAVY_TASK_RUNNING: AtomicBool = AtomicBool::new(false);
-  const BUSY_DELAY_SECONDS: u32 = 30;
+  static HEAVY_TASK_STARTED_MS: AtomicU64 = AtomicU64::new(0);
+  const HEAVY_TASK_LEASE_MS: u64 = 15 * 60 * 1000;
   const BUSY: u16 = 429;
 
-  struct HeavyTask;
+  struct HeavyTask(u64);
 
   impl HeavyTask {
     fn start() -> Option<Self> {
-      HEAVY_TASK_RUNNING
-        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+      let now = js_sys::Date::now() as u64;
+      let current = HEAVY_TASK_STARTED_MS.load(Ordering::Acquire);
+      if current != 0 && now.saturating_sub(current) < HEAVY_TASK_LEASE_MS {
+        return None;
+      }
+      HEAVY_TASK_STARTED_MS
+        .compare_exchange(current, now, Ordering::Acquire, Ordering::Relaxed)
         .ok()
-        .map(|_| Self)
+        .map(|_| Self(now))
     }
   }
 
   impl Drop for HeavyTask {
     fn drop(&mut self) {
-      HEAVY_TASK_RUNNING.store(false, Ordering::Release);
+      let _ = HEAVY_TASK_STARTED_MS.compare_exchange(
+        self.0,
+        0,
+        Ordering::Release,
+        Ordering::Relaxed,
+      );
     }
+  }
+
+  fn busy_delay_seconds() -> u32 {
+    15 + (js_sys::Math::random() * 30.0) as u32
   }
 
   #[derive(serde::Serialize, serde::Deserialize)]
@@ -329,7 +353,7 @@ mod worker {
     let queue = queue::binding(queue)
       .ok_or_else(|| anyhow::anyhow!("{queue} not bound"))?;
     queue
-      .send_delayed(serde_json::to_vec(body)?.into(), BUSY_DELAY_SECONDS)
+      .send_delayed(serde_json::to_vec(body)?.into(), busy_delay_seconds())
       .await
   }
 
@@ -374,6 +398,27 @@ mod worker {
       .map_err(|e| JsValue::from_str(&format!("config: {e}")))
   }
 
+  async fn touch_publishing_task(
+    request: &web_sys::Request,
+    env: JsValue,
+  ) -> Result<(), JsValue> {
+    let body = wasm_bindgen_futures::JsFuture::from(request.text()?)
+      .await?
+      .as_string()
+      .unwrap_or_default();
+    let id: uuid::Uuid = serde_json::from_str(&body)
+      .map_err(|e| JsValue::from_str(&e.to_string()))?;
+    let config = config(env)?;
+    worker_js::AssertSend(async {
+      connect_database(&config)
+        .await
+        .touch_publishing_task(id)
+        .await
+    })
+    .await
+    .map_err(|e| JsValue::from_str(&e.to_string()))
+  }
+
   /// Serves `/tasks/*` to the api worker, which reaches this worker through
   /// its `TASKS` service binding.
   #[wasm_bindgen(experimental_tokio = "isolated")]
@@ -385,28 +430,34 @@ mod worker {
     let path = Url::parse(&request.url())
       .map(|url| url.path().to_owned())
       .unwrap_or_default();
-    let _running =
-      if matches!(path.as_str(), "/tasks/publish" | "/tasks/npm_tarball_build")
-      {
-        let Some(running) = HeavyTask::start() else {
-          let init = web_sys::ResponseInit::new();
-          init.set_status(BUSY);
-          return web_sys::Response::new_with_opt_str_and_init(None, &init);
-        };
-        Some(running)
-      } else {
-        None
+    let _running = if matches!(
+      path.as_str(),
+      "/tasks/publish"
+        | "/tasks/npm_tarball_build"
+        | "/tasks/recompute_version_meta"
+    ) {
+      let Some(running) = HeavyTask::start() else {
+        if path == "/tasks/publish" {
+          touch_publishing_task(&request, env).await?;
+        }
+        let init = web_sys::ResponseInit::new();
+        init.set_status(BUSY);
+        return web_sys::Response::new_with_opt_str_and_init(None, &init);
       };
+      Some(running)
+    } else {
+      None
+    };
     let config = config(env)?;
     // Keeps the invocation's span active on every poll: the spans the request
     // starts are parented under whichever span is active.
-    shared::worker_spans::in_active_span(async {
+    shared::worker_spans::in_active_span(worker_js::with_background(async {
       let app = build_router(config).await;
       let hyper_req = worker_js::to_hyper_request(request).await?;
       let Ok(hyper_resp) =
         TracedRouterService::new(app, true).oneshot(hyper_req).await;
       worker_js::to_web_response(hyper_resp).await
-    })
+    }))
     .await
   }
 
@@ -468,7 +519,9 @@ mod worker {
         {
           let message = message.map_err(error)?;
           let body = serde_json::to_vec(message.body()).map_err(error)?;
-          run_task("send_email", Some(body), 0).await.map_err(error)?;
+          if !run_task("send_email", Some(body), 0).await.map_err(error)? {
+            return Err(error("tasks/send_email was busy"));
+          }
           message.ack();
         }
       } else {
@@ -504,13 +557,21 @@ mod worker {
     };
     shared::worker_spans::in_active_span(async {
       // One failing does not keep the other from running.
-      let mut result = Ok(());
+      let mut failed = Vec::new();
       for route in routes {
-        if let Err(err) = run_task(route, None, 0).await {
-          result = Err(err);
-        }
+        let err = match run_task(route, None, 0).await {
+          Ok(true) => continue,
+          Ok(false) => anyhow::anyhow!("tasks/{route} was busy"),
+          Err(err) => err,
+        };
+        tracing::error!("{err:#}");
+        failed.push(err.to_string());
       }
-      result.map_err(|e| JsValue::from_str(&e.to_string()))
+      if failed.is_empty() {
+        Ok(())
+      } else {
+        Err(JsValue::from_str(&failed.join("; ")))
+      }
     })
     .await
   }

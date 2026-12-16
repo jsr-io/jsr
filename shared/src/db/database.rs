@@ -3131,6 +3131,18 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
       .await
   }
 
+  #[instrument(name = "Database::touch_publishing_task", skip(self), err)]
+  pub async fn touch_publishing_task(&self, id: Uuid) -> Result<()> {
+    query(
+      r#"UPDATE publishing_tasks SET updated_at = now()
+      WHERE id = $1 AND status IN ('pending', 'processing')"#,
+      &[&id],
+    )
+    .execute(&self.pool)
+    .await?;
+    Ok(())
+  }
+
   #[instrument(
     name = "Database::update_publishing_task_status",
     skip(self),

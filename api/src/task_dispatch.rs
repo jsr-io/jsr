@@ -24,6 +24,9 @@ pub enum AnalyzeVersionError {
   Internal(anyhow::Error),
 }
 
+const BUSY_ATTEMPTS: u32 = 20;
+const BUSY_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(3);
+
 #[derive(Clone)]
 pub struct TaskDispatch {
   base_url: Url,
@@ -48,14 +51,25 @@ impl TaskDispatch {
     body: &B,
   ) -> anyhow::Result<reqwest::Response> {
     let url = self.base_url.join(route).unwrap();
-    let request = shared_http_client().post(url.clone()).json(body);
-    #[cfg(target_arch = "wasm32")]
-    let response = shared::worker_js::fetch_service("TASKS", request.build()?)
-      .await
-      .map_err(anyhow::Error::msg);
-    #[cfg(not(target_arch = "wasm32"))]
-    let response = request.send().await;
-    let response = response.with_context(|| format!("requesting {url}"))?;
+    let mut attempts = 0;
+    let response = loop {
+      let request = shared_http_client().post(url.clone()).json(body);
+      #[cfg(target_arch = "wasm32")]
+      let response =
+        shared::worker_js::fetch_service("TASKS", request.build()?)
+          .await
+          .map_err(anyhow::Error::msg);
+      #[cfg(not(target_arch = "wasm32"))]
+      let response = request.send().await;
+      let response = response.with_context(|| format!("requesting {url}"))?;
+      attempts += 1;
+      if response.status() != reqwest::StatusCode::TOO_MANY_REQUESTS
+        || attempts == BUSY_ATTEMPTS
+      {
+        break response;
+      }
+      tokio::time::sleep(BUSY_RETRY_DELAY).await;
+    };
     let status = response.status();
     if !status.is_success() {
       let body = response.text().await.unwrap_or_default();
