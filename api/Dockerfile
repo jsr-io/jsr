@@ -33,13 +33,12 @@ ENV JEMALLOC_SYS_WITH_MALLOC_CONF=prof:true,prof_active:true
 
 # this build step will cache your dependencies
 RUN cargo build --release -p registry_api
-RUN rm -rf api/src shared/src tasks/src npm_tarball/src
+RUN rm -rf api/src shared/src npm_tarball/src
 
 # copy your source tree
 COPY ./api/src ./api/src
 COPY ./shared/src ./shared/src
 COPY ./shared/migrations ./shared/migrations
-COPY ./tasks/src ./tasks/src
 COPY ./npm_tarball/src ./npm_tarball/src
 
 # build for release

@@ -36,6 +36,14 @@ S3_SECRET_KEY = "minioadmin"
 REGISTRY_URL = "http://jsr.test"
 NPM_URL = "http://npm.jsr.test"
 
+[[env.smoke.queues.producers]]
+binding = "PUBLISH_QUEUE"
+queue = "smoke-publish"
+
+[[env.smoke.queues.producers]]
+binding = "EMAIL_QUEUE"
+queue = "smoke-email"
+
 [[env.smoke.hyperdrive]]
 binding = "HYPERDRIVE"
 id = "00000000000000000000000000000000"

@@ -74,10 +74,11 @@ crates:
 - **`tasks/`** — the background tasks, built and deployed the same way as the
   Tasks Worker. Its `queue` handler runs the tasks delivered by Cloudflare
   Queues (publishing, npm tarball builds, emails) and its `scheduled` handler
-  the periodic ones, on Cron Triggers. Both call the task's function directly.
-  Its `fetch` handler serves the `/tasks` routes to the API Worker, over the
-  `TASKS` service binding, for the work the API needs done right away
-  (`api/src/task_dispatch.rs`).
+  the periodic ones, on Cron Triggers. Both hand the task to the worker's own
+  `fetch` handler through a `SELF` service binding, because placement only
+  applies to `fetch` handlers. The `fetch` handler serves the `/tasks` routes,
+  to those and to the API Worker over the `TASKS` service binding, for the work
+  the API needs done right away (`api/src/task_dispatch.rs`).
 - **`shared/`** — what both use: the database, storage, external service
   clients, models and the Workers runtime bindings. The workers reach PostgreSQL
   through a Hyperdrive binding, R2 through bucket bindings, and other services
