@@ -30,8 +30,7 @@ locals {
     ), name)
   }
 
-  # The API worker (api/) and the tasks worker (tasks/) are separate builds
-  # with the same bindings.
+  # The API worker (api/) and the tasks worker (tasks/) are separate builds.
   api_worker_modules = { for crate in ["api", "tasks"] : crate => [
     {
       name         = "index.js"
@@ -45,39 +44,50 @@ locals {
     },
   ] }
 
-  api_worker_bindings = concat(
-    [for name, value in local.api_worker_envs : {
-      type = "plain_text"
-      name = name
-      text = value
-    }],
-    [for name, value in local.api_worker_secrets : {
-      type = "secret_text"
-      name = name
-      text = value
-    }],
-    [{
-      type = "hyperdrive"
-      name = "HYPERDRIVE"
-      id   = cloudflare_hyperdrive_config.api.id
-    }],
-    [for bucket in [
-      cloudflare_r2_bucket.publishing,
-      cloudflare_r2_bucket.modules,
-      cloudflare_r2_bucket.docs,
-      cloudflare_r2_bucket.npm,
-      cloudflare_r2_bucket.ticket_attachments,
-      ] : {
-      type        = "r2_bucket"
-      name        = "R2_${replace(bucket.name, "-", "_")}"
-      bucket_name = bucket.name
-    }],
-    [for name, queue in local.api_queues : {
-      type       = "queue"
-      name       = queue.binding
-      queue_name = cloudflare_queue.api[name].queue_name
-    }],
-  )
+  api_worker_only = {
+    api = [
+      "GITHUB_CLIENT_ID", "GITHUB_CLIENT_SECRET", "GITLAB_CLIENT_ID",
+      "GITLAB_CLIENT_SECRET", "TURNSTILE_SECRET_KEY", "POSTMARK_WEBHOOK_PASSWORD",
+      "INBOUND_TRUSTED_AUTHSERV_ID",
+    ]
+    tasks = ["CLOUDFLARE_ANALYTICS_DATASET", "NPM_TARBALL_BUILD_QUEUE"]
+  }
+
+  api_worker_bindings = { for worker, other in { api = "tasks", tasks = "api" } :
+    worker => concat(
+      [for name, value in local.api_worker_envs : {
+        type = "plain_text"
+        name = name
+        text = value
+      } if !contains(local.api_worker_only[other], name)],
+      [for name, value in local.api_worker_secrets : {
+        type = "secret_text"
+        name = name
+        text = value
+      } if !contains(local.api_worker_only[other], name)],
+      [{
+        type = "hyperdrive"
+        name = "HYPERDRIVE"
+        id   = cloudflare_hyperdrive_config.api.id
+      }],
+      [for bucket in [
+        cloudflare_r2_bucket.publishing,
+        cloudflare_r2_bucket.modules,
+        cloudflare_r2_bucket.docs,
+        cloudflare_r2_bucket.npm,
+        cloudflare_r2_bucket.ticket_attachments,
+        ] : {
+        type        = "r2_bucket"
+        name        = "R2_${replace(bucket.name, "-", "_")}"
+        bucket_name = bucket.name
+      }],
+      [for name, queue in local.api_queues : {
+        type       = "queue"
+        name       = queue.binding
+        queue_name = cloudflare_queue.api[name].queue_name
+      } if !contains(local.api_worker_only[other], queue.binding)],
+    )
+  }
 }
 
 resource "cloudflare_worker" "jsr_api" {
@@ -114,7 +124,7 @@ resource "cloudflare_worker_version" "jsr_api" {
   }
 
   modules = local.api_worker_modules["api"]
-  bindings = concat(local.api_worker_bindings, [
+  bindings = concat(local.api_worker_bindings["api"], [
     {
       # For work the API hands to the tasks worker directly, see
       # api/src/task_dispatch.rs.

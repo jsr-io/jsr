@@ -58,7 +58,7 @@ resource "cloudflare_worker_version" "jsr_api_tasks" {
   }
 
   modules = local.api_worker_modules["tasks"]
-  bindings = concat(local.api_worker_bindings, [
+  bindings = concat(local.api_worker_bindings["tasks"], [
     {
       type    = "service"
       name    = "SELF"

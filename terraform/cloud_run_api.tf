@@ -259,6 +259,13 @@ resource "google_cloud_run_v2_service" "registry_api_tasks" {
   location = "us-central1"
   ingress  = "INGRESS_TRAFFIC_INTERNAL_ONLY" # only accessed by Cloud Tasks
 
+  lifecycle {
+    ignore_changes = [
+      template[0].containers[0].image,
+      template[0].containers[0].args,
+    ]
+  }
+
   template {
     service_account = google_service_account.registry_api.email
 
