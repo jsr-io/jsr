@@ -3135,7 +3135,7 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
   pub async fn touch_publishing_task(&self, id: Uuid) -> Result<()> {
     query(
       r#"UPDATE publishing_tasks SET updated_at = now()
-      WHERE id = $1 AND status IN ('pending', 'processing')"#,
+      WHERE id = $1 AND status IN ('pending', 'processed')"#,
       &[&id],
     )
     .execute(&self.pool)

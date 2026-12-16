@@ -437,8 +437,10 @@ mod worker {
         | "/tasks/recompute_version_meta"
     ) {
       let Some(running) = HeavyTask::start() else {
-        if path == "/tasks/publish" {
-          touch_publishing_task(&request, env).await?;
+        if path == "/tasks/publish"
+          && let Err(err) = touch_publishing_task(&request, env).await
+        {
+          eprintln!("touching publishing task: {err:?}");
         }
         let init = web_sys::ResponseInit::new();
         init.set_status(BUSY);
