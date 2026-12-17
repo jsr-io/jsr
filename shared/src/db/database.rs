@@ -1866,15 +1866,32 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
     &self,
     scope: &ScopeName,
     name: &PackageName,
-  ) -> Result<Vec<PackageVersionForResolution>> {
-    query_as::<PackageVersionForResolution>(
-      r#"SELECT package_versions.version, package_versions.exports
+  ) -> Result<Vec<Version>> {
+    query_scalar(
+      r#"SELECT version
       FROM package_versions
-      WHERE package_versions.scope = $1 AND package_versions.name = $2
-      ORDER BY package_versions.version DESC"#,
+      WHERE scope = $1 AND name = $2
+      ORDER BY version DESC"#,
       &[&scope, &name],
     )
     .fetch_all(&self.pool)
+    .await
+  }
+
+  #[instrument(name = "Database::get_package_version_exports", skip(self), err)]
+  pub async fn get_package_version_exports(
+    &self,
+    scope: &ScopeName,
+    name: &PackageName,
+    version: &Version,
+  ) -> Result<Option<ExportsMap>> {
+    query_scalar(
+      r#"SELECT exports
+      FROM package_versions
+      WHERE scope = $1 AND name = $2 AND version = $3"#,
+      &[&scope, &name, &version],
+    )
+    .fetch_optional(&self.pool)
     .await
   }
 
