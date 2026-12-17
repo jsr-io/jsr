@@ -8,6 +8,7 @@ use bytes::Bytes;
 use deno_ast::LineAndColumnDisplay;
 use deno_ast::MediaType;
 use deno_ast::ModuleSpecifier;
+use deno_ast::ParseDiagnostic;
 use deno_ast::ParsedSource;
 use deno_ast::SourceRange;
 use deno_ast::SourceRangedForSpanned;
@@ -23,6 +24,8 @@ use deno_graph::WorkspaceFastCheckOption;
 use deno_graph::WorkspaceMember;
 use deno_graph::analysis::ModuleInfo;
 use deno_graph::ast::CapturingModuleAnalyzer;
+use deno_graph::ast::EsParser;
+use deno_graph::ast::ParseOptions;
 use deno_graph::ast::ParsedSourceStore;
 use deno_graph::source::LoadError;
 use deno_graph::source::LoadOptions;
@@ -183,13 +186,17 @@ async fn analyze_package_inner(
     // collection of errors instead of just the first one. That way we can say
     // everything wrong in one shot instead of the user fixing one error at a
     // time with each publish.
-    if let Some(parsed_source) = module_analyzer
+    let evicted = module_analyzer
+      .evicted_checks
+      .borrow_mut()
+      .remove(module.specifier());
+    if let Some(res) = evicted {
+      res?;
+    } else if let Some(parsed_source) = module_analyzer
       .analyzer
       .get_parsed_source(module.specifier())
     {
-      check_for_banned_extensions(&parsed_source)?;
-      check_for_banned_syntax(&parsed_source)?;
-      check_for_banned_triple_slash_directives(&parsed_source)?;
+      check_parsed_source(&parsed_source)?;
     }
   }
 
@@ -253,7 +260,7 @@ async fn analyze_package_inner(
   let module_graph_2 = module_analyzer.take_module_graph_2();
   let npm_tarball = create_npm_tarball(NpmTarballOptions {
     graph: &graph,
-    analyzer: &module_analyzer.analyzer,
+    parser: &NonCapturingParser(&module_analyzer.analyzer),
     registry_url: &registry_url,
     scope: &scope,
     package: &name,
@@ -770,7 +777,7 @@ async fn rebuild_npm_tarball_inner(
 
   let npm_tarball = create_npm_tarball(NpmTarballOptions {
     graph: &graph,
-    analyzer: &module_analyzer.analyzer,
+    parser: &module_analyzer.analyzer,
     registry_url: &registry_url,
     scope: &scope,
     package: &name,
@@ -858,6 +865,7 @@ impl deno_graph::source::Loader for S3Loader<'_> {
 pub struct ModuleAnalyzer {
   pub analyzer: CapturingModuleAnalyzer,
   pub module_info: RefCell<HashMap<Url, ModuleInfo>>,
+  evicted_checks: RefCell<HashMap<Url, Result<(), PublishError>>>,
 }
 
 impl Default for ModuleAnalyzer {
@@ -868,6 +876,7 @@ impl Default for ModuleAnalyzer {
         None,
       ),
       module_info: Default::default(),
+      evicted_checks: Default::default(),
     }
   }
 }
@@ -898,12 +907,49 @@ impl deno_graph::analysis::ModuleAnalyzer for ModuleAnalyzer {
   ) -> Result<ModuleInfo, JsErrorBox> {
     let module_info =
       self.analyzer.analyze(specifier, source, media_type).await?;
+    if matches!(
+      media_type,
+      MediaType::JavaScript | MediaType::Mjs | MediaType::Jsx
+    ) && module_info.self_types_specifier.is_some()
+      && let Some(parsed_source) = self.analyzer.remove_parsed_source(specifier)
+    {
+      self
+        .evicted_checks
+        .borrow_mut()
+        .insert(specifier.clone(), check_parsed_source(&parsed_source));
+    }
     self
       .module_info
       .borrow_mut()
       .insert(specifier.clone(), module_info.clone());
     Ok(module_info)
   }
+}
+
+struct NonCapturingParser<'a>(&'a CapturingModuleAnalyzer);
+
+impl EsParser for NonCapturingParser<'_> {
+  fn parse_program(
+    &self,
+    options: ParseOptions,
+  ) -> Result<ParsedSource, ParseDiagnostic> {
+    if !options.scope_analysis
+      && let Some(parsed_source) = self.0.get_parsed_source(options.specifier)
+      && parsed_source.media_type() == options.media_type
+      && parsed_source.text().as_ref() == options.source.as_ref()
+    {
+      return Ok(parsed_source);
+    }
+    ModuleParser.parse_program(options)
+  }
+}
+
+fn check_parsed_source(
+  parsed_source: &ParsedSource,
+) -> Result<(), PublishError> {
+  check_for_banned_extensions(parsed_source)?;
+  check_for_banned_syntax(parsed_source)?;
+  check_for_banned_triple_slash_directives(parsed_source)
 }
 
 fn collect_dependencies(
