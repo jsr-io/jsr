@@ -8,7 +8,6 @@ use bytes::Bytes;
 use deno_ast::LineAndColumnDisplay;
 use deno_ast::MediaType;
 use deno_ast::ModuleSpecifier;
-use deno_ast::ParseDiagnostic;
 use deno_ast::ParsedSource;
 use deno_ast::SourceRange;
 use deno_ast::SourceRangedForSpanned;
@@ -24,8 +23,6 @@ use deno_graph::WorkspaceFastCheckOption;
 use deno_graph::WorkspaceMember;
 use deno_graph::analysis::ModuleInfo;
 use deno_graph::ast::CapturingModuleAnalyzer;
-use deno_graph::ast::EsParser;
-use deno_graph::ast::ParseOptions;
 use deno_graph::ast::ParsedSourceStore;
 use deno_graph::source::LoadError;
 use deno_graph::source::LoadOptions;
@@ -258,9 +255,10 @@ async fn analyze_package_inner(
     });
 
   let module_graph_2 = module_analyzer.take_module_graph_2();
+  drop(module_analyzer);
   let npm_tarball = create_npm_tarball(NpmTarballOptions {
     graph: &graph,
-    parser: &NonCapturingParser(&module_analyzer.analyzer),
+    parser: &ModuleParser,
     registry_url: &registry_url,
     scope: &scope,
     package: &name,
@@ -273,7 +271,6 @@ async fn analyze_package_inner(
   .await
   .map_err(PublishError::NpmTarballError)?;
   drop(graph);
-  drop(module_analyzer);
 
   let info = shared::docs::get_docs_info(&exports, None);
 
@@ -923,24 +920,6 @@ impl deno_graph::analysis::ModuleAnalyzer for ModuleAnalyzer {
       .borrow_mut()
       .insert(specifier.clone(), module_info.clone());
     Ok(module_info)
-  }
-}
-
-struct NonCapturingParser<'a>(&'a CapturingModuleAnalyzer);
-
-impl EsParser for NonCapturingParser<'_> {
-  fn parse_program(
-    &self,
-    options: ParseOptions,
-  ) -> Result<ParsedSource, ParseDiagnostic> {
-    if !options.scope_analysis
-      && let Some(parsed_source) = self.0.get_parsed_source(options.specifier)
-      && parsed_source.media_type() == options.media_type
-      && parsed_source.text().as_ref() == options.source.as_ref()
-    {
-      return Ok(parsed_source);
-    }
-    ModuleParser.parse_program(options)
   }
 }
 
