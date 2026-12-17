@@ -68,6 +68,7 @@ macro_rules! sort_by {
 /// new publish for the same version arrives.
 pub const STALE_PUBLISHING_TASK_SECS: i64 = 30 * 60;
 pub const ABANDON_PUBLISHING_TASK_SECS: i64 = 24 * 60 * 60;
+pub const MAX_PUBLISHING_TASK_CRASHES: i32 = 3;
 
 #[derive(Clone)]
 pub struct Database {
@@ -3220,6 +3221,7 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
     &self,
     stale_after_seconds: i64,
     abandon_after_seconds: i64,
+    max_crashes: i32,
   ) -> Result<StalePublishingTasks> {
     let mut conn = self.pool.get().await?;
     let tx = conn.transaction().await?;
@@ -3240,8 +3242,25 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
     .fetch_all(&tx)
     .await?;
 
+    let crash_error = PublishingTaskError {
+      code: "internalError".to_string(),
+      message: "the registry repeatedly crashed while processing this publish, which usually means the package is too large to process; please report the problem at https://github.com/jsr-io/jsr/issues".to_string(),
+    };
+    let crashed: Vec<Uuid> = query_scalar(
+      r#"UPDATE publishing_tasks
+      SET status = 'failure', error = $3
+      WHERE status = 'processing'
+        AND updated_at < now() - ($1::bigint * interval '1 second')
+        AND processing_crashes + 1 >= $2
+      RETURNING id"#,
+      &[&stale_after_seconds, &max_crashes, &crash_error],
+    )
+    .fetch_all(&tx)
+    .await?;
+
     let claimed = query_scalar(r#"UPDATE publishing_tasks
       SET status = CASE WHEN status = 'processing' THEN 'pending' ELSE status END,
+        processing_crashes = processing_crashes + CASE WHEN status = 'processing' THEN 1 ELSE 0 END,
         updated_at = now()
       WHERE id IN (
         SELECT id FROM publishing_tasks
@@ -3256,6 +3275,9 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
     .await?;
 
     tx.commit().await?;
+
+    let mut abandoned: Vec<Uuid> = abandoned;
+    abandoned.extend(crashed);
 
     Ok(StalePublishingTasks { claimed, abandoned })
   }
