@@ -64,6 +64,11 @@ resource "cloudflare_worker_version" "jsr_frontend" {
       content_file = "${path.module}/../frontend/_fresh/server/resvg-LFIOYO65.wasm"
       content_type = "application/wasm"
     },
+    {
+      name         = "_headers"
+      content_file = "${path.module}/../frontend/_headers"
+      content_type = "text/plain"
+    },
   ]
 
   assets = {

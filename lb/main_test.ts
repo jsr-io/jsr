@@ -1,7 +1,7 @@
 // Copyright 2024 the JSR authors. All rights reserved. MIT license.
 
 import { assertEquals } from "@std/assert";
-import { isModuleFilePath, route } from "./main.ts";
+import { isModuleFilePath, isStaticAssetPath, route } from "./main.ts";
 import type { PartialBucket, WorkerEnv } from "./types.ts";
 
 // The lb keys its bucket cache entries under a reserved path prefix on the
@@ -74,4 +74,63 @@ Deno.test("the WAF website rules exempt the same module paths as the lb", async 
   ) {
     assertEquals(waf.test(path), isModuleFilePath(path), path);
   }
+});
+
+Deno.test("isStaticAssetPath", () => {
+  for (
+    const path of [
+      "/assets/client-entry-CTUP-jTw.js",
+      "/fonts/DMSans/DMSans-Regular.woff2",
+      "/images/foo.png",
+      "/logos/deno.svg",
+      "/favicon.ico",
+      "/logo.svg",
+      "/robots.txt",
+    ]
+  ) {
+    assertEquals(isStaticAssetPath(path), true, path);
+  }
+  for (
+    const path of [
+      "/",
+      "/assets",
+      "/favicon.ico/x",
+      "/@scope/pkg",
+      "/@scope/pkg/1.0.0/assets/foo.js",
+      "/packages",
+      "/docs/introduction",
+    ]
+  ) {
+    assertEquals(isStaticAssetPath(path), false, path);
+  }
+});
+
+Deno.test("static assets skip the lb's auth caching", async () => {
+  const env = {
+    FRONTEND: {
+      fetch: () =>
+        Promise.resolve(
+          new Response("x", {
+            headers: {
+              "Cache-Control": "public, max-age=31536000, immutable",
+            },
+          }),
+        ),
+    } as unknown as Fetcher,
+    ROOT_DOMAIN: "jsr.io",
+    API_DOMAIN: "api.jsr.io",
+    NPM_DOMAIN: "npm.jsr.io",
+  } as unknown as WorkerEnv;
+
+  const res = await route(
+    new Request("https://jsr.io/assets/a-123.js", {
+      headers: { Cookie: "token=abc" },
+    }),
+    env,
+  );
+  assertEquals(
+    res.headers.get("Cache-Control"),
+    "public, max-age=31536000, immutable",
+  );
+  assertEquals(res.headers.get("Vary"), null);
 });

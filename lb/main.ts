@@ -243,12 +243,39 @@ export function isModuleFilePath(path: string): boolean {
     );
 }
 
+const STATIC_ASSET_DIRS = ["assets", "fonts", "images", "logos", "scripts"];
+const STATIC_ASSET_FILES = [
+  "favicon.ico",
+  "logo.svg",
+  "logo.png",
+  "logo-square.svg",
+  "logo-animated.svg",
+  "robots.txt",
+  "opensearch.xml",
+];
+
+export function isStaticAssetPath(path: string): boolean {
+  const [, first, ...rest] = path.split("/");
+  return rest.length > 0
+    ? STATIC_ASSET_DIRS.includes(first)
+    : STATIC_ASSET_FILES.includes(first);
+}
+
 async function handleFrontendRoute(
   request: Request,
   env: WorkerEnv,
   isBot: boolean,
   ctx?: ExecutionCtx,
 ): Promise<Response> {
+  const path = new URL(request.url).pathname;
+  if (isStaticAssetPath(path)) {
+    const asset = await env.FRONTEND.fetch(request);
+    const response = new Response(asset.body, asset);
+    setSecurityHeaders(response, FRONTEND);
+    setDebugHeaders(response, { backend: FRONTEND, isBot });
+    return response;
+  }
+
   const response = await proxyToBackend(request, env.FRONTEND, undefined, ctx);
 
   setSecurityHeaders(response, FRONTEND);
