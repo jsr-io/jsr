@@ -20,7 +20,6 @@ use indexmap::IndexMap;
 use serde::Deserialize;
 use serde::Serialize;
 use std::borrow::Cow;
-use std::io::Write;
 use std::sync::Arc;
 use tracing::instrument;
 use url::Url;
@@ -51,16 +50,47 @@ pub enum DocNodeCacheError {
   UnsupportedVersion(u32),
 }
 
+/// Deserialize doc nodes from gzip-compressed MessagePack (v2 format).
+pub fn deserialize_doc_nodes_v2(
+  bytes: &[u8],
+) -> Result<ParseOutput, DocNodeCacheError> {
+  let decoder = std::io::BufReader::new(flate2::read::GzDecoder::new(bytes));
+  let stored: StoredDocNodes =
+    rmp_serde::from_read(decoder).map_err(|e| match e {
+      rmp_serde::decode::Error::InvalidMarkerRead(e)
+      | rmp_serde::decode::Error::InvalidDataRead(e) => {
+        DocNodeCacheError::Decompress(e)
+      }
+      e => DocNodeCacheError::Deserialize(e.to_string()),
+    })?;
+  if stored.version != DOC_NODES_VERSION {
+    return Err(DocNodeCacheError::UnsupportedVersion(stored.version));
+  }
+  Ok(stored.doc_nodes)
+}
+
 /// Serialize doc nodes to gzip-compressed MessagePack with a version field.
 pub fn serialize_doc_nodes(doc_nodes: &ParseOutput) -> Bytes {
-  let stored = StoredDocNodes {
+  #[derive(Serialize)]
+  struct StoredDocNodesRef<'a> {
+    version: u32,
+    doc_nodes: &'a ParseOutput,
+  }
+
+  let stored = StoredDocNodesRef {
     version: DOC_NODES_VERSION,
-    doc_nodes: doc_nodes.clone(),
+    doc_nodes,
   };
-  let msgpack = rmp_serde::to_vec_named(&stored).unwrap();
-  let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
-  encoder.write_all(&msgpack).unwrap();
-  encoder.finish().unwrap().into()
+  let mut encoder =
+    std::io::BufWriter::new(GzEncoder::new(Vec::new(), Compression::default()));
+  rmp_serde::encode::write_named(&mut encoder, &stored).unwrap();
+  encoder
+    .into_inner()
+    .map_err(|e| e.into_error())
+    .unwrap()
+    .finish()
+    .unwrap()
+    .into()
 }
 
 pub type URLRewriter =

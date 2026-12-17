@@ -9,7 +9,10 @@
 resource "terraform_data" "api_setup" {
   triggers_replace = [
     var.api_image_id,
-    cloudflare_worker_version.jsr_api.id,
+    sha1(join("", [
+      for module in flatten(values(local.api_worker_modules)) :
+      filesha1(module.content_file)
+    ])),
     sha1(join("", [
       for f in fileset("${path.module}/../shared/migrations", "**") :
       "${f}:${filesha1("${path.module}/../shared/migrations/${f}")}"

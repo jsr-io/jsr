@@ -2070,16 +2070,47 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
       .execute(&tx)
       .await?;
 
-    for new_package_file in new_package_files {
+    if !new_package_files.is_empty() {
+      let scopes = new_package_files
+        .iter()
+        .map(|f| f.scope)
+        .collect::<Vec<_>>();
+      let names = new_package_files.iter().map(|f| f.name).collect::<Vec<_>>();
+      let versions = new_package_files
+        .iter()
+        .map(|f| f.version)
+        .collect::<Vec<_>>();
+      let paths = new_package_files.iter().map(|f| f.path).collect::<Vec<_>>();
+      let sizes = new_package_files.iter().map(|f| f.size).collect::<Vec<_>>();
+      let checksums = new_package_files
+        .iter()
+        .map(|f| f.checksum)
+        .collect::<Vec<_>>();
       query(r#"INSERT INTO package_files (scope, name, version, path, size, checksum)
-        VALUES ($1, $2, $3, $4, $5, $6)"#, &[&new_package_file.scope, &new_package_file.name, &new_package_file.version, &new_package_file.path, &new_package_file.size, &new_package_file.checksum])
+        SELECT * FROM UNNEST($1::TEXT[], $2::TEXT[], $3::TEXT[], $4::TEXT[], $5::INT4[], $6::TEXT[])"#, &[&scopes, &names, &versions, &paths, &sizes, &checksums])
         .execute(&tx)
         .await?;
     }
 
-    for new_package_version_dependency in new_package_version_dependencies {
+    if !new_package_version_dependencies.is_empty() {
+      let deps = new_package_version_dependencies;
+      let scopes = deps.iter().map(|d| d.package_scope).collect::<Vec<_>>();
+      let names = deps.iter().map(|d| d.package_name).collect::<Vec<_>>();
+      let versions = deps.iter().map(|d| d.package_version).collect::<Vec<_>>();
+      let kinds = deps.iter().map(|d| d.dependency_kind).collect::<Vec<_>>();
+      let dependency_names =
+        deps.iter().map(|d| d.dependency_name).collect::<Vec<_>>();
+      let constraints = deps
+        .iter()
+        .map(|d| d.dependency_constraint)
+        .collect::<Vec<_>>();
+      let paths = deps.iter().map(|d| d.dependency_path).collect::<Vec<_>>();
+      let fallback_urls = deps
+        .iter()
+        .map(|d| d.dependency_fallback_url)
+        .collect::<Vec<_>>();
       query(r#"INSERT INTO package_version_dependencies (package_scope, package_name, package_version, dependency_kind, dependency_name, dependency_constraint, dependency_path, dependency_fallback_url)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8)"#, &[&new_package_version_dependency.package_scope, &new_package_version_dependency.package_name, &new_package_version_dependency.package_version, &new_package_version_dependency.dependency_kind, &new_package_version_dependency.dependency_name, &new_package_version_dependency.dependency_constraint, &new_package_version_dependency.dependency_path, &new_package_version_dependency.dependency_fallback_url])
+        SELECT * FROM UNNEST($1::TEXT[], $2::TEXT[], $3::TEXT[], $4::dependency_kind[], $5::TEXT[], $6::TEXT[], $7::TEXT[], $8::TEXT[])"#, &[&scopes, &names, &versions, &kinds, &dependency_names, &constraints, &paths, &fallback_urls])
         .execute(&tx)
         .await?;
     }
@@ -3098,6 +3129,18 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
       })
       .fetch_one(&self.pool)
       .await
+  }
+
+  #[instrument(name = "Database::touch_publishing_task", skip(self), err)]
+  pub async fn touch_publishing_task(&self, id: Uuid) -> Result<()> {
+    query(
+      r#"UPDATE publishing_tasks SET updated_at = now()
+      WHERE id = $1 AND status IN ('pending', 'processed')"#,
+      &[&id],
+    )
+    .execute(&self.pool)
+    .await?;
+    Ok(())
   }
 
   #[instrument(

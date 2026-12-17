@@ -230,6 +230,14 @@ impl<T: PgType> PgType for Option<T> {
   const TYPE: ParamType = T::TYPE;
 }
 
+impl<T: PgArrayElement + ?Sized> PgArrayElement for &T {
+  const ARRAY_TYPE: Type = T::ARRAY_TYPE;
+}
+
+impl<T: PgArrayElement> PgArrayElement for Option<T> {
+  const ARRAY_TYPE: Type = T::ARRAY_TYPE;
+}
+
 impl<T: PgArrayElement> PgType for Vec<T> {
   const TYPE: ParamType = ParamType::Builtin(T::ARRAY_TYPE);
 }

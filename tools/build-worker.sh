@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Builds the API as a wasm32-unknown-emscripten Worker into build/. Run by
-# wrangler's `[build] command`.
+# Builds the crate in the current directory (api/ or tasks/) as a
+# wasm32-unknown-emscripten Worker into build/. Run by wrangler's
+# `[build] command`.
 set -euo pipefail
 
 # emcc skips wasm-opt without an -O on the link. The stack size is set in
