@@ -102,6 +102,7 @@ export async function proxyToBackend(
   backend: string | { fetch: (req: Request) => Promise<Response> },
   pathRewrite?: (path: string) => string,
   ctx?: ExecutionCtx,
+  backendSetsAuthHeaders = false,
 ): Promise<Response> {
   const url = new URL(request.url);
   let path = url.pathname;
@@ -188,10 +189,14 @@ export async function proxyToBackend(
 
     // Identity-independent responses don't vary by auth (so downstream may share
     // them); everything else does. Don't clobber a Vary the backend set.
-    if (shared) {
-      if (!res.headers.has("Vary")) res.headers.set("Vary", "Accept-Encoding");
-    } else {
-      res.headers.set("Vary", "Cookie, Authorization");
+    if (!backendSetsAuthHeaders) {
+      if (shared) {
+        if (!res.headers.has("Vary")) {
+          res.headers.set("Vary", "Accept-Encoding");
+        }
+      } else {
+        res.headers.set("Vary", "Cookie, Authorization");
+      }
     }
 
     // Mark uncacheable responses `private, no-store` so nothing downstream
@@ -199,7 +204,9 @@ export async function proxyToBackend(
     // any authenticated request to a viewer-specific (non-shared) response.
     // Identity-independent responses keep their public Cache-Control so they
     // stay cacheable for everyone.
-    if (!allowCache || (isAuthenticated && !shared)) {
+    if (
+      !allowCache || (isAuthenticated && !shared && !backendSetsAuthHeaders)
+    ) {
       res.headers.set("Cache-Control", "private, no-store");
     }
 

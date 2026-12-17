@@ -92,7 +92,10 @@ const auth = define.middleware(async (ctx) => {
 
 const cache = define.middleware(async (ctx) => {
   const resp = await ctx.next();
-  if (ctx.state.api && !ctx.state.api.hasToken() && ctx.state.cacheControl) {
+  resp.headers.set("vary", "Cookie, Authorization");
+  if (getCookies(ctx.req.headers).token) {
+    resp.headers.set("cache-control", "private, no-store");
+  } else if (ctx.state.api && ctx.state.cacheControl) {
     resp.headers.set("cache-control", ctx.state.cacheControl);
   }
   return resp;
