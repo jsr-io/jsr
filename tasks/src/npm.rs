@@ -280,7 +280,7 @@ mod tests {
       scope: &scope,
       version: &version,
       graph: &graph,
-      parser: &module_analyzer.analyzer,
+      parser: &shared::graph::ModuleParser,
       files: NpmTarballFiles::WithBytes(&files),
       dependencies: deps.iter(),
     })

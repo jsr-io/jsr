@@ -771,10 +771,11 @@ async fn rebuild_npm_tarball_inner(
     resolver: None,
     workspace_fast_check: WorkspaceFastCheckOption::Enabled(&workspace_members),
   });
+  drop(module_analyzer);
 
   let npm_tarball = create_npm_tarball(NpmTarballOptions {
     graph: &graph,
-    parser: &module_analyzer.analyzer,
+    parser: &ModuleParser,
     registry_url: &registry_url,
     scope: &scope,
     package: &name,
