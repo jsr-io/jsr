@@ -307,6 +307,12 @@ pub async fn requeue_stuck_publishing_tasks(
     error!("abandoned stuck publishing task {id}");
   }
 
+  for id in &stale.crashed {
+    error!(
+      "failed publishing task {id} after it repeatedly crashed the worker"
+    );
+  }
+
   for id in stale.claimed {
     let body = serde_json::to_vec(&id)?;
     queue.send(body.into()).await?;

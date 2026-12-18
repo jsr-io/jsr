@@ -3199,12 +3199,19 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
     let task = query_as::<PublishingTask>(
       concatcp!(
         "UPDATE publishing_tasks
-      SET status = $1, error = $2
+      SET status = $1, error = $2,
+        processing_crashes = CASE WHEN $5 THEN 0 ELSE processing_crashes END
       WHERE id = $3 AND status = $4
       RETURNING ",
         PUBLISHING_TASK_SELECT
       ),
-      &[&new_status, &new_error, &id, &prev_status],
+      &[
+        &new_status,
+        &new_error,
+        &id,
+        &prev_status,
+        &staff_id.is_some(),
+      ],
     )
     .fetch_one(&tx)
     .await?;
@@ -3265,7 +3272,8 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
     };
     let crashed: Vec<Uuid> = query_scalar(
       r#"UPDATE publishing_tasks
-      SET status = 'failure', error = $3
+      SET status = 'failure', error = $3,
+        processing_crashes = processing_crashes + 1
       WHERE status = 'processing'
         AND updated_at < now() - ($1::bigint * interval '1 second')
         AND processing_crashes + 1 >= $2
@@ -3293,10 +3301,11 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
 
     tx.commit().await?;
 
-    let mut abandoned: Vec<Uuid> = abandoned;
-    abandoned.extend(crashed);
-
-    Ok(StalePublishingTasks { claimed, abandoned })
+    Ok(StalePublishingTasks {
+      claimed,
+      abandoned,
+      crashed,
+    })
   }
 
   #[cfg(test)]
@@ -5080,6 +5089,7 @@ pub enum CreatePackageResult {
 pub struct StalePublishingTasks {
   pub claimed: Vec<Uuid>,
   pub abandoned: Vec<Uuid>,
+  pub crashed: Vec<Uuid>,
 }
 
 #[derive(Debug)]

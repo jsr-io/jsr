@@ -350,10 +350,91 @@ async fn claim_stale_publishing_tasks_fails_repeated_crashes() {
     .await
     .unwrap();
   assert!(stale.claimed.is_empty(), "{stale:?}");
-  assert_eq!(stale.abandoned, vec![pt.id], "{stale:?}");
+  assert!(stale.abandoned.is_empty(), "{stale:?}");
+  assert_eq!(stale.crashed, vec![pt.id], "{stale:?}");
 
   let (task, _) = db.get_publishing_task(pt.id).await.unwrap().unwrap();
   assert_eq!(task.status, PublishingTaskStatus::Failure);
+}
+
+#[tokio::test]
+async fn staff_requeue_resets_publishing_task_crashes() {
+  let db = EphemeralDatabase::create().await;
+
+  let user_id = uuid::Uuid::default();
+  let scope_name: ScopeName = "scope".try_into().unwrap();
+  let package_name: PackageName = "package".try_into().unwrap();
+  let config_file: PackagePath = "/jsr.json".try_into().unwrap();
+  let version: Version = "1.0.0".try_into().unwrap();
+
+  db.create_scope(
+    &user_id,
+    false,
+    &scope_name,
+    user_id,
+    &ScopeDescription::default(),
+  )
+  .await
+  .unwrap();
+  db.create_package(&scope_name, &package_name).await.unwrap();
+
+  let CreatePublishingTaskResult::Created((pt, _)) = db
+    .create_publishing_task(NewPublishingTask {
+      user_id: Some(user_id),
+      package_scope: &scope_name,
+      package_name: &package_name,
+      package_version: &version,
+      config_file: &config_file,
+    })
+    .await
+    .unwrap()
+  else {
+    unreachable!()
+  };
+
+  let crash = async || {
+    db.update_publishing_task_status(
+      None,
+      pt.id,
+      PublishingTaskStatus::Pending,
+      PublishingTaskStatus::Processing,
+      None,
+    )
+    .await
+    .unwrap();
+    db.backdate_publishing_task(pt.id, 3600, 3600)
+      .await
+      .unwrap();
+    db.claim_stale_publishing_tasks(1800, 86400, 3)
+      .await
+      .unwrap()
+  };
+
+  crash().await;
+  crash().await;
+
+  db.update_publishing_task_status(
+    None,
+    pt.id,
+    PublishingTaskStatus::Pending,
+    PublishingTaskStatus::Processing,
+    None,
+  )
+  .await
+  .unwrap();
+  db.update_publishing_task_status(
+    Some(&user_id),
+    pt.id,
+    PublishingTaskStatus::Processing,
+    PublishingTaskStatus::Pending,
+    None,
+  )
+  .await
+  .unwrap();
+
+  let stale = crash().await;
+  assert_eq!(stale.claimed, vec![pt.id], "{stale:?}");
+  assert!(stale.crashed.is_empty(), "{stale:?}");
 }
 
 #[tokio::test]
