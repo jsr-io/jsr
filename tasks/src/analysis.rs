@@ -183,13 +183,17 @@ async fn analyze_package_inner(
     // collection of errors instead of just the first one. That way we can say
     // everything wrong in one shot instead of the user fixing one error at a
     // time with each publish.
-    if let Some(parsed_source) = module_analyzer
+    let evicted = module_analyzer
+      .evicted_checks
+      .borrow_mut()
+      .remove(module.specifier());
+    if let Some(res) = evicted {
+      res?;
+    } else if let Some(parsed_source) = module_analyzer
       .analyzer
       .get_parsed_source(module.specifier())
     {
-      check_for_banned_extensions(&parsed_source)?;
-      check_for_banned_syntax(&parsed_source)?;
-      check_for_banned_triple_slash_directives(&parsed_source)?;
+      check_parsed_source(&parsed_source)?;
     }
   }
 
@@ -251,9 +255,10 @@ async fn analyze_package_inner(
     });
 
   let module_graph_2 = module_analyzer.take_module_graph_2();
+  drop(module_analyzer);
   let npm_tarball = create_npm_tarball(NpmTarballOptions {
     graph: &graph,
-    analyzer: &module_analyzer.analyzer,
+    parser: &ModuleParser,
     registry_url: &registry_url,
     scope: &scope,
     package: &name,
@@ -266,7 +271,6 @@ async fn analyze_package_inner(
   .await
   .map_err(PublishError::NpmTarballError)?;
   drop(graph);
-  drop(module_analyzer);
 
   let info = shared::docs::get_docs_info(&exports, None);
 
@@ -767,10 +771,11 @@ async fn rebuild_npm_tarball_inner(
     resolver: None,
     workspace_fast_check: WorkspaceFastCheckOption::Enabled(&workspace_members),
   });
+  drop(module_analyzer);
 
   let npm_tarball = create_npm_tarball(NpmTarballOptions {
     graph: &graph,
-    analyzer: &module_analyzer.analyzer,
+    parser: &ModuleParser,
     registry_url: &registry_url,
     scope: &scope,
     package: &name,
@@ -858,6 +863,7 @@ impl deno_graph::source::Loader for S3Loader<'_> {
 pub struct ModuleAnalyzer {
   pub analyzer: CapturingModuleAnalyzer,
   pub module_info: RefCell<HashMap<Url, ModuleInfo>>,
+  evicted_checks: RefCell<HashMap<Url, Result<(), PublishError>>>,
 }
 
 impl Default for ModuleAnalyzer {
@@ -868,6 +874,7 @@ impl Default for ModuleAnalyzer {
         None,
       ),
       module_info: Default::default(),
+      evicted_checks: Default::default(),
     }
   }
 }
@@ -898,12 +905,31 @@ impl deno_graph::analysis::ModuleAnalyzer for ModuleAnalyzer {
   ) -> Result<ModuleInfo, JsErrorBox> {
     let module_info =
       self.analyzer.analyze(specifier, source, media_type).await?;
+    if matches!(
+      media_type,
+      MediaType::JavaScript | MediaType::Mjs | MediaType::Jsx
+    ) && module_info.self_types_specifier.is_some()
+      && let Some(parsed_source) = self.analyzer.remove_parsed_source(specifier)
+    {
+      self
+        .evicted_checks
+        .borrow_mut()
+        .insert(specifier.clone(), check_parsed_source(&parsed_source));
+    }
     self
       .module_info
       .borrow_mut()
       .insert(specifier.clone(), module_info.clone());
     Ok(module_info)
   }
+}
+
+fn check_parsed_source(
+  parsed_source: &ParsedSource,
+) -> Result<(), PublishError> {
+  check_for_banned_extensions(parsed_source)?;
+  check_for_banned_syntax(parsed_source)?;
+  check_for_banned_triple_slash_directives(parsed_source)
 }
 
 fn collect_dependencies(

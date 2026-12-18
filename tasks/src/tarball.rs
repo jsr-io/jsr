@@ -493,6 +493,10 @@ pub async fn process_tarball(
   .map_err(|e| PublishError::UnexpectedError(format!("{:?}", e)))??;
 
   let mut resolved_dependencies: HashSet<ResolvedDependency> = HashSet::new();
+  let mut local_versions: HashMap<ScopedPackageName, Vec<Version>> =
+    HashMap::new();
+  let mut local_exports: HashMap<(ScopedPackageName, Version), ExportsMap> =
+    HashMap::new();
 
   for (kind, req) in dependencies.iter() {
     if kind == &DependencyKind::Jsr {
@@ -501,13 +505,17 @@ pub async fn process_tarball(
           PublishError::InvalidJsrScopedPackageName(req.req.name.clone(), e)
         })?;
 
-      let mut versions = db
-        .list_package_versions_for_resolution(
-          &package_scope.scope,
-          &package_scope.package,
-        )
-        .await?;
-      versions.sort_by(|a, b| b.version.cmp(&a.version));
+      if !local_versions.contains_key(&package_scope) {
+        let mut versions = db
+          .list_package_versions_for_resolution(
+            &package_scope.scope,
+            &package_scope.package,
+          )
+          .await?;
+        versions.sort_by(|a, b| b.cmp(a));
+        local_versions.insert(package_scope.clone(), versions);
+      }
+      let versions = &local_versions[&package_scope];
 
       // A package this registry hosts (in any version) is always served
       // locally: its meta.json is present in the bucket, and the lb only
@@ -518,7 +526,7 @@ pub async fn process_tarball(
         let mut found = false;
 
         for version in versions.iter().rev() {
-          if req.req.version_req.matches(&version.version.0) {
+          if req.req.version_req.matches(&version.0) {
             let exports_key = if let Some(sub_path) = &req.sub_path {
               if sub_path.is_empty() {
                 ".".to_owned()
@@ -529,10 +537,25 @@ pub async fn process_tarball(
               ".".to_owned()
             };
 
-            if !version.exports.contains_key(&exports_key) {
+            let key = (package_scope.clone(), version.clone());
+            if !local_exports.contains_key(&key) {
+              let Some(exports) = db
+                .get_package_version_exports(
+                  &package_scope.scope,
+                  &package_scope.package,
+                  version,
+                )
+                .await?
+              else {
+                continue;
+              };
+              local_exports.insert(key.clone(), exports);
+            }
+
+            if !local_exports[&key].contains_key(&exports_key) {
               return Err(PublishError::InvalidJsrDependencySubPath {
                 req: Box::new(req.clone()),
-                resolved_version: version.version.clone(),
+                resolved_version: version.clone(),
                 exports_key,
               });
             }
@@ -611,6 +634,8 @@ pub async fn process_tarball(
       });
     }
   }
+  drop(local_versions);
+  drop(local_exports);
 
   // TO ENSURE CONSISTENCY OF FILES IN S3, ALL ERRORS RETURNED AFTER THIS POINT MUST BE RETRYABLE
 

@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use deno_graph::ModuleGraph;
-use deno_graph::ast::CapturingModuleAnalyzer;
+use deno_graph::ast::EsParser;
 use deno_semver::package::PackageReqReference;
 use jsr_npm_tarball::NpmPackageJsonOptions;
 use jsr_npm_tarball::PackageFiles;
@@ -37,7 +37,7 @@ pub struct NpmTarballOptions<
   Deps: Iterator<Item = &'a (DependencyKind, PackageReqReference)>,
 > {
   pub graph: &'a ModuleGraph,
-  pub analyzer: &'a CapturingModuleAnalyzer,
+  pub parser: &'a dyn EsParser,
   pub registry_url: &'a Url,
   pub scope: &'a ScopeName,
   pub package: &'a PackageName,
@@ -55,7 +55,7 @@ pub async fn create_npm_tarball<'a>(
 ) -> Result<NpmTarball, anyhow::Error> {
   let NpmTarballOptions {
     graph,
-    analyzer,
+    parser,
     registry_url,
     scope,
     package,
@@ -86,7 +86,7 @@ pub async fn create_npm_tarball<'a>(
 
   jsr_npm_tarball::create_npm_tarball(jsr_npm_tarball::NpmTarballOptions {
     graph,
-    parser: &analyzer.as_capturing_parser(),
+    parser,
     package_json: NpmPackageJsonOptions {
       name: &npm_name,
       version: &version.0,
@@ -280,7 +280,7 @@ mod tests {
       scope: &scope,
       version: &version,
       graph: &graph,
-      analyzer: &module_analyzer.analyzer,
+      parser: &shared::graph::ModuleParser,
       files: NpmTarballFiles::WithBytes(&files),
       dependencies: deps.iter(),
     })
