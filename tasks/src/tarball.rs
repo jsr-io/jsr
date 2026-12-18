@@ -512,7 +512,7 @@ pub async fn process_tarball(
             &package_scope.package,
           )
           .await?;
-        versions.sort();
+        versions.sort_by(|a, b| b.cmp(a));
         local_versions.insert(package_scope.clone(), versions);
       }
       let versions = &local_versions[&package_scope];
@@ -525,7 +525,7 @@ pub async fn process_tarball(
       if !versions.is_empty() {
         let mut found = false;
 
-        for version in versions {
+        for version in versions.iter().rev() {
           if req.req.version_req.matches(&version.0) {
             let exports_key = if let Some(sub_path) = &req.sub_path {
               if sub_path.is_empty() {
@@ -539,16 +539,16 @@ pub async fn process_tarball(
 
             let key = (package_scope.clone(), version.clone());
             if !local_exports.contains_key(&key) {
-              let exports = db
+              let Some(exports) = db
                 .get_package_version_exports(
                   &package_scope.scope,
                   &package_scope.package,
                   version,
                 )
                 .await?
-                .ok_or_else(|| {
-                  PublishError::UnresolvableJsrDependency(req.req.clone())
-                })?;
+              else {
+                continue;
+              };
               local_exports.insert(key.clone(), exports);
             }
 
@@ -634,6 +634,8 @@ pub async fn process_tarball(
       });
     }
   }
+  drop(local_versions);
+  drop(local_exports);
 
   // TO ENSURE CONSISTENCY OF FILES IN S3, ALL ERRORS RETURNED AFTER THIS POINT MUST BE RETRYABLE
 
