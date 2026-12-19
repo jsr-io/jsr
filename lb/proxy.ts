@@ -96,7 +96,8 @@ function isIdentityIndependent(res: Response): boolean {
 
 // Proxies an inbound request to a backend. The backend can be either an
 // HTTP URL (Cloud Run API) or a service-binding Fetcher (frontend Worker).
-// In both cases the caller receives the same cache + header semantics.
+// With `backendSetsAuthHeaders`, the backend owns Vary and the private
+// Cache-Control for authenticated requests, and the lb leaves them alone.
 export async function proxyToBackend(
   request: Request,
   backend: string | { fetch: (req: Request) => Promise<Response> },
@@ -188,7 +189,7 @@ export async function proxyToBackend(
     res.headers.delete(SHARED_CACHE_HEADER);
 
     // Identity-independent responses don't vary by auth (so downstream may share
-    // them); everything else does. Don't clobber a Vary the backend set.
+    // them); everything else does, unless the backend sets Vary itself.
     if (!backendSetsAuthHeaders) {
       if (shared) {
         if (!res.headers.has("Vary")) {
@@ -201,9 +202,9 @@ export async function proxyToBackend(
 
     // Mark uncacheable responses `private, no-store` so nothing downstream
     // stores them: anything not a cacheable safe method (POST, login flow), and
-    // any authenticated request to a viewer-specific (non-shared) response.
-    // Identity-independent responses keep their public Cache-Control so they
-    // stay cacheable for everyone.
+    // any authenticated request to a viewer-specific (non-shared) response,
+    // unless the backend marks those itself. Identity-independent responses
+    // keep their public Cache-Control so they stay cacheable for everyone.
     if (
       !allowCache || (isAuthenticated && !shared && !backendSetsAuthHeaders)
     ) {
