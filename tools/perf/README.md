@@ -26,5 +26,6 @@ Both take `--only a,b`, `--no-real`, `--label` and `--out`. Results go to
 `deno task perf:compare base.json head.json`.
 
 CI runs the staging harness after each staging deploy, uploads the results and
-puts a comparison with the last merge queue run in the job summary. It never
-fails the job.
+puts a comparison with the last merge queue run in the job summary. On PRs with
+the `test-on-staging` label it also keeps one comment on the PR up to date with
+that comparison. It never fails the job.

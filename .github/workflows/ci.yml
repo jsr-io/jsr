@@ -267,6 +267,7 @@ jobs:
     permissions:
       contents: read
       actions: read
+      pull-requests: write
       id-token: write
     steps:
       - name: Clone repository
@@ -364,9 +365,32 @@ jobs:
         run: |
           run_id=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --event merge_group --status success --limit 1 --json databaseId -q '.[0].databaseId')
           if [ -n "$run_id" ] && gh run download "$run_id" --repo "$GITHUB_REPOSITORY" -n perf-staging -D perf-baseline; then
-            deno task perf:compare perf-baseline/perf-staging.json perf-staging.json >> "$GITHUB_STEP_SUMMARY"
+            deno task -q perf:compare perf-baseline/perf-staging.json perf-staging.json > perf-compare.md
           else
-            echo "No baseline perf results to compare against." >> "$GITHUB_STEP_SUMMARY"
+            echo "No baseline perf results to compare against." > perf-compare.md
+          fi
+          cat perf-compare.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Comment perf comparison on the PR
+        if: github.event_name == 'pull_request' && hashFiles('perf-compare.md') != ''
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          marker='<!-- jsr-perf-harness -->'
+          {
+            echo "$marker"
+            cat perf-compare.md
+            echo
+            echo "[Run details]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)"
+          } > perf-comment.md
+          id=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" \
+            -q ".[] | select(.user.login == \"github-actions[bot]\" and (.body | startswith(\"$marker\"))) | .id" | tail -1)
+          if [ -n "$id" ]; then
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$id" -F body=@perf-comment.md > /dev/null
+          else
+            gh api -X POST "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" -F body=@perf-comment.md > /dev/null
           fi
 
       - name: Reindex algolia docs search
