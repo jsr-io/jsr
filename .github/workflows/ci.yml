@@ -266,6 +266,7 @@ jobs:
       url: https://deno-registry-staging.net
     permissions:
       contents: read
+      actions: read
       id-token: write
     steps:
       - name: Clone repository
@@ -338,6 +339,35 @@ jobs:
         run: deno task e2e:staging
         env:
           JSR_E2E_BYPASS_TOKEN: ${{ secrets.E2E_BYPASS_TOKEN }}
+
+      - name: Run perf harness
+        continue-on-error: true
+        run: deno task perf:staging --out perf-staging.json --label "${{ github.event_name }}"
+        env:
+          JSR_PERF_TOKEN: ${{ secrets.STAGING_PERF_TOKEN }}
+          JSR_E2E_BYPASS_TOKEN: ${{ secrets.E2E_BYPASS_TOKEN }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.PERF_CLOUDFLARE_API_TOKEN }}
+
+      - name: Upload perf results
+        if: hashFiles('perf-staging.json') != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: perf-staging
+          path: perf-staging.json
+          retention-days: 90
+
+      - name: Compare perf with the last merge queue run
+        if: hashFiles('perf-staging.json') != ''
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          run_id=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --event merge_group --status success --limit 1 --json databaseId -q '.[0].databaseId')
+          if [ -n "$run_id" ] && gh run download "$run_id" --repo "$GITHUB_REPOSITORY" -n perf-staging -D perf-baseline; then
+            deno task perf:compare perf-baseline/perf-staging.json perf-staging.json >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "No baseline perf results to compare against." >> "$GITHUB_STEP_SUMMARY"
+          fi
 
       - name: Reindex algolia docs search
         env:
