@@ -494,11 +494,14 @@ pub async fn requeue_publishing_tasks(req: Request<Body>) -> ApiResult<()> {
     .await?
     .ok_or(SharedError::PublishNotFound)?;
 
-  if task.0.status == PublishingTaskStatus::Processing {
+  if matches!(
+    task.0.status,
+    PublishingTaskStatus::Processing | PublishingTaskStatus::Pending
+  ) {
     db.update_publishing_task_status(
       Some(&staff.id),
       publishing_task_id,
-      PublishingTaskStatus::Processing,
+      task.0.status.clone(),
       PublishingTaskStatus::Pending,
       None,
     )

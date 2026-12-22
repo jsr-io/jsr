@@ -38,6 +38,7 @@ use shared::PublishQueue;
 use shared::RegistryUrl;
 use shared::db::ABANDON_PUBLISHING_TASK_SECS;
 use shared::db::Database;
+use shared::db::MAX_PUBLISHING_TASK_CRASHES;
 use shared::db::STALE_PUBLISHING_TASK_SECS;
 use shared::emails;
 use shared::emails::EmailQueue;
@@ -298,11 +299,18 @@ pub async fn requeue_stuck_publishing_tasks(
     .claim_stale_publishing_tasks(
       STALE_PUBLISHING_TASK_SECS,
       ABANDON_PUBLISHING_TASK_SECS,
+      MAX_PUBLISHING_TASK_CRASHES,
     )
     .await?;
 
   for id in &stale.abandoned {
     error!("abandoned stuck publishing task {id}");
+  }
+
+  for id in &stale.crashed {
+    error!(
+      "failed publishing task {id} after it repeatedly crashed the worker"
+    );
   }
 
   for id in stale.claimed {
