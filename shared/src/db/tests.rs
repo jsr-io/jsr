@@ -414,6 +414,22 @@ async fn staff_requeue_resets_publishing_task_crashes() {
   crash().await;
 
   db.update_publishing_task_status(
+    Some(&user_id),
+    pt.id,
+    PublishingTaskStatus::Pending,
+    PublishingTaskStatus::Pending,
+    None,
+  )
+  .await
+  .unwrap();
+
+  for _ in 0..2 {
+    let stale = crash().await;
+    assert_eq!(stale.claimed, vec![pt.id], "{stale:?}");
+    assert!(stale.crashed.is_empty(), "{stale:?}");
+  }
+
+  db.update_publishing_task_status(
     None,
     pt.id,
     PublishingTaskStatus::Pending,
@@ -432,9 +448,15 @@ async fn staff_requeue_resets_publishing_task_crashes() {
   .await
   .unwrap();
 
+  for _ in 0..2 {
+    let stale = crash().await;
+    assert_eq!(stale.claimed, vec![pt.id], "{stale:?}");
+    assert!(stale.crashed.is_empty(), "{stale:?}");
+  }
+
   let stale = crash().await;
-  assert_eq!(stale.claimed, vec![pt.id], "{stale:?}");
-  assert!(stale.crashed.is_empty(), "{stale:?}");
+  assert!(stale.claimed.is_empty(), "{stale:?}");
+  assert_eq!(stale.crashed, vec![pt.id], "{stale:?}");
 }
 
 #[tokio::test]
