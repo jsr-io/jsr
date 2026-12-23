@@ -35,7 +35,8 @@ impl SpecifierRewriter<'_> {
     let resolved;
     let specifier = if let Some(dep) = self.dependencies.get(specifier) {
       match kind {
-        RewriteKind::Source => dep.get_code(),
+        // Type-only imports and exports only have a type resolution.
+        RewriteKind::Source => dep.get_code().or_else(|| dep.get_type()),
         RewriteKind::Declaration => dep.get_type().or_else(|| dep.get_code()),
       }?
     } else if matches!(kind, RewriteKind::Declaration)

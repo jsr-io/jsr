@@ -1,0 +1,113 @@
+# mod.ts
+import type { AnyComponent } from "npm:preact@^10.29.1";
+import type { ErrorStatus } from "jsr:@std/http@^1.0.21/status";
+import type { A } from "./a.ts";
+export type { VNode } from "npm:preact@^10.29.1/compat";
+export type * from "./a.ts";
+
+export interface Props {
+  a: A;
+  component: AnyComponent;
+  status: ErrorStatus;
+  options: import("npm:lit@^2.2.7").RenderOptions;
+}
+
+# a.ts
+export type A = number;
+
+# jsr.json
+{
+  "name": "@scope/foo",
+  "version": "0.0.1",
+  "exports": "./mod.ts"
+}
+
+# npm:preact@^10.29.1
+<external>
+
+# npm:preact@^10.29.1/compat
+<external>
+
+# jsr:@std/http@^1.0.21/status
+<external>
+
+# npm:lit@^2.2.7
+<external>
+
+# output
+== /_dist/a.d.ts ==
+export type A = number;
+//# sourceMappingURL=a.d.ts.map
+
+== /_dist/a.d.ts.map ==
+{"version":3,"file":"a.d.ts","sources":["../a.ts"],"names":[],"mappings":"AAAA,YAAY,IAAI,MAAM"}
+
+== /_dist/mod.d.ts ==
+import type { AnyComponent } from "preact";
+import type { ErrorStatus } from "@jsr/std__http/status";
+import type { A } from "./a.js";
+export type { VNode } from "preact/compat";
+export type * from "./a.js";
+export interface Props {
+  a: A;
+  component: AnyComponent;
+  status: ErrorStatus;
+  options: import("lit").RenderOptions;
+}
+//# sourceMappingURL=mod.d.ts.map
+
+== /_dist/mod.d.ts.map ==
+{"version":3,"file":"mod.d.ts","sources":["../mod.ts"],"names":[],"mappings":"AAAA,cAAc,YAAY,iBAA8B;AACxD,cAAc,WAAW,gCAAuC;AAChE,cAAc,CAAC,iBAAiB;AAChC,cAAc,KAAK,wBAAqC;AACxD,4BAA4B;AAE5B,iBAAiB;EACf,GAAG;EACH,WAAW;EACX,QAAQ;EACR,uBAAkC"}
+
+== /a.js ==
+//# sourceMappingURL=a.js.map
+
+== /a.js.map ==
+{"version":3,"file":"a.js","sources":[],"names":[],"mappings":""}
+
+== /a.ts ==
+export type A = number;
+
+== /jsr.json ==
+{
+  "name": "@scope/foo",
+  "version": "0.0.1",
+  "exports": "./mod.ts"
+}
+
+== /mod.js ==
+//# sourceMappingURL=mod.js.map
+
+== /mod.js.map ==
+{"version":3,"file":"mod.js","sources":[],"names":[],"mappings":""}
+
+== /mod.ts ==
+import type { AnyComponent } from "preact";
+import type { ErrorStatus } from "@jsr/std__http/status";
+import type { A } from "./a.js";
+export type { VNode } from "preact/compat";
+export type * from "./a.js";
+
+export interface Props {
+  a: A;
+  component: AnyComponent;
+  status: ErrorStatus;
+  options: import("lit").RenderOptions;
+}
+
+== /package.json ==
+{
+  "name": "@jsr/scope__foo",
+  "version": "0.0.1",
+  "homepage": "http://jsr.test/@scope/foo",
+  "type": "module",
+  "dependencies": {},
+  "exports": {
+    ".": {
+      "types": "./_dist/mod.d.ts",
+      "default": "./mod.js"
+    }
+  },
+  "_jsr_revision": 0
+}
+
