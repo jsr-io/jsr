@@ -164,7 +164,7 @@ function RuntimeCompatEditor(props: { runtimeCompat: RuntimeCompat }) {
         </p>
       </div>
 
-      <div class="max-w-6xl grid md:grid-cols-2 lg:grid-cols-3 gap-8">
+      <div class="max-w-6xl grid md:grid-cols-2 xl:grid-cols-3 gap-8">
         {RUNTIME_COMPAT_KEYS.map(([key, name]) => (
           <RuntimeCompatEditorItem
             key={key}
@@ -192,25 +192,35 @@ function RuntimeCompatEditorItem({ name, id, value }: {
   id: keyof RuntimeCompat;
   value: boolean | undefined;
 }) {
+  const options = [
+    ["true", "Compatible", value === true],
+    ["false", "Incompatible", value === false],
+    ["", "Unknown", value === undefined],
+  ] as const;
+
   return (
-    <label class="block text-secondary font-bold" htmlFor={id}>
-      {name}
-      <select
-        class="block w-64 py-1.5 px-2 input-container select text-sm font-normal mt-1"
-        name={id}
-        value={value === undefined ? "" : value ? "true" : "false"}
-      >
-        <option value="" selected={value === undefined}>
-          Compatibility unknown
-        </option>
-        <option value="true" selected={value === true}>
-          ✅ Supported
-        </option>
-        <option value="false" selected={value === false}>
-          ❌ Not supported
-        </option>
-      </select>
-    </label>
+    <fieldset>
+      <legend class="text-secondary font-bold">{name}</legend>
+      <div class="mt-1 inline-flex input-container divide-x divide-jsr-cyan-900/30 dark:divide-jsr-gray-600">
+        {options.map(([option, label, checked]) => (
+          <label
+            key={option}
+            class="cursor-pointer first:rounded-l-md last:rounded-r-md"
+          >
+            <input
+              class="peer sr-only"
+              type="radio"
+              name={id}
+              value={option}
+              checked={checked}
+            />
+            <span class="block rounded-[inherit] px-2 py-1.5 text-sm font-medium text-primary hover:bg-jsr-gray-50 dark:hover:bg-jsr-gray-950 peer-checked:bg-jsr-cyan-100 dark:peer-checked:bg-jsr-cyan-950 peer-checked:underline peer-focus-visible:outline-2 peer-focus-visible:outline-offset-2 peer-focus-visible:outline-jsr-cyan-700 dark:peer-focus-visible:outline-cyan-400">
+              {label}
+            </span>
+          </label>
+        ))}
+      </div>
+    </fieldset>
   );
 }
 
