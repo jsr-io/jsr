@@ -760,6 +760,19 @@ impl Database {
     .await
   }
 
+  #[instrument(name = "Database::list_private_package_names", skip(self), err)]
+  pub async fn list_private_package_names(
+    &self,
+    scope: &ScopeName,
+  ) -> Result<Vec<PackageName>> {
+    query_scalar::<PackageName>(
+      "SELECT name FROM packages WHERE scope = $1 AND is_private",
+      &[&scope],
+    )
+    .fetch_all(&self.pool)
+    .await
+  }
+
   #[instrument(name = "Database::create_package", skip(self), err)]
   pub async fn create_package(
     &self,

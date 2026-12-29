@@ -130,42 +130,34 @@ impl<'s> IamHandler<'s> {
     scope: &ScopeName,
     package: &PackageName,
   ) -> bool {
-    if let Some(permissions) = &self.permissions {
-      let has_read_permission =
-        permissions.0.iter().any(|permission| match permission {
-          Permission::PackageRead(read) => match read {
-            PackageReadPermission::Package {
-              scope: perm_scope,
-              package: perm_package,
-            } => perm_scope == scope && perm_package == package,
-            PackageReadPermission::Scope { scope: perm_scope } => {
-              perm_scope == scope
-            }
-            PackageReadPermission::Full {} => true,
-          },
-          Permission::PackagePublish(publish) => match publish {
-            PackagePublishPermission::Version {
-              scope: perm_scope,
-              package: perm_package,
-              ..
-            }
-            | PackagePublishPermission::Package {
-              scope: perm_scope,
-              package: perm_package,
-            } => perm_scope == scope && perm_package == package,
-            PackagePublishPermission::Scope { scope: perm_scope } => {
-              perm_scope == scope
-            }
-            PackagePublishPermission::Full {} => true,
-          },
-        });
-      if !has_read_permission {
-        return false;
-      }
+    !self
+      .readable_private_packages(scope, std::slice::from_ref(package))
+      .await
+      .is_empty()
+  }
+
+  pub async fn readable_private_packages(
+    &self,
+    scope: &ScopeName,
+    packages: &[PackageName],
+  ) -> Vec<PackageName> {
+    let permitted = packages
+      .iter()
+      .filter(|package| self.permits_private_read(scope, package))
+      .cloned()
+      .collect::<Vec<_>>();
+    if permitted.is_empty() {
+      return permitted;
     }
 
     match &self.principal {
-      Principal::User(_) => self.is_scope_member(scope).await,
+      Principal::User(_) => {
+        if self.is_scope_member(scope).await {
+          permitted
+        } else {
+          Vec::new()
+        }
+      }
       Principal::OidcCi {
         provider,
         repository_external_id,
@@ -174,22 +166,67 @@ impl<'s> IamHandler<'s> {
         if let Some(user) = user
           && let Ok(Some(_)) = self.db.get_scope_member(scope, user.id).await
         {
-          return true;
+          return permitted;
         }
-        let Ok(Some((package, _, _))) =
-          self.db.get_package(scope, package).await
-        else {
-          return false;
-        };
-        let expected_external_id = match provider {
-          OidcProviderKind::GitHub => {
-            package.github_repository_id.map(|id| id.to_string())
+        let mut readable = Vec::new();
+        for package in permitted {
+          let Ok(Some((db_package, _, _))) =
+            self.db.get_package(scope, &package).await
+          else {
+            continue;
+          };
+          let expected_external_id = match provider {
+            OidcProviderKind::GitHub => {
+              db_package.github_repository_id.map(|id| id.to_string())
+            }
+          };
+          if expected_external_id.as_deref()
+            == Some(repository_external_id.as_str())
+          {
+            readable.push(package);
           }
-        };
-        expected_external_id.as_deref() == Some(repository_external_id.as_str())
+        }
+        readable
       }
-      Principal::Anonymous => false,
+      Principal::Anonymous => Vec::new(),
     }
+  }
+
+  fn permits_private_read(
+    &self,
+    scope: &ScopeName,
+    package: &PackageName,
+  ) -> bool {
+    let Some(permissions) = &self.permissions else {
+      return true;
+    };
+    permissions.0.iter().any(|permission| match permission {
+      Permission::PackageRead(read) => match read {
+        PackageReadPermission::Package {
+          scope: perm_scope,
+          package: perm_package,
+        } => perm_scope == scope && perm_package == package,
+        PackageReadPermission::Scope { scope: perm_scope } => {
+          perm_scope == scope
+        }
+        PackageReadPermission::Full {} => true,
+      },
+      Permission::PackagePublish(publish) => match publish {
+        PackagePublishPermission::Version {
+          scope: perm_scope,
+          package: perm_package,
+          ..
+        }
+        | PackagePublishPermission::Package {
+          scope: perm_scope,
+          package: perm_package,
+        } => perm_scope == scope && perm_package == package,
+        PackagePublishPermission::Scope { scope: perm_scope } => {
+          perm_scope == scope
+        }
+        PackagePublishPermission::Full {} => true,
+      },
+    })
   }
 
   pub async fn check_scope_member_delete_access(

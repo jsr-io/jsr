@@ -2744,6 +2744,7 @@ struct DepTreeLoader {
   /// The public modules bucket, used to resolve dependency files — deps of a
   /// private package still live in the public bucket.
   deps_bucket: shared::s3::BucketWithQueue,
+  private_deps: Option<PrivateDeps>,
   exports: Arc<tokio::sync::Mutex<IndexMap<String, IndexMap<String, String>>>>,
   registry_url: Url,
   fallback_registry_url: Option<Url>,
@@ -2804,6 +2805,7 @@ impl DepTreeLoader {
       }
       "http" | "https" => {
         let bucket = self.deps_bucket.clone();
+        let private_deps = self.private_deps.clone();
         let exports = self.exports.clone();
         let registry_url = self.registry_url.clone();
         let fallback_registry_url = self.fallback_registry_url.clone();
@@ -2887,6 +2889,22 @@ impl DepTreeLoader {
             LoadError::Other(Arc::new(JsErrorBox::from_err(e)))
           })?;
 
+          let package_id = format!("@{}/{}", scope.as_str(), package.as_str());
+          if bytes.is_none()
+            && let Some(private_deps) = &private_deps
+            && private_deps.packages.contains(&package_id)
+          {
+            bytes = private_deps
+              .bucket
+              .download(full_path.clone())
+              .await
+              .map_err(|e| {
+                transient_failure.store(true, Ordering::Relaxed);
+                LoadError::Other(Arc::new(JsErrorBox::from_err(e)))
+              })?
+              .map(|bytes| Arc::<[u8]>::from(&*bytes));
+          }
+
           let mut from_fallback = false;
 
           if bytes.is_none()
@@ -2946,8 +2964,6 @@ impl DepTreeLoader {
             // of one package can therefore come from both registries within a
             // graph — the link tells the reader where the package lives, not
             // which bytes came from where.
-            let package_id =
-              format!("@{}/{}", scope.as_str(), package.as_str());
             fallback_packages.lock().await.insert(package_id);
           }
 
@@ -3180,7 +3196,14 @@ struct DepTreeRegistry {
   fallback_url: Option<Url>,
   bucket: shared::s3::BucketWithQueue,
   deps_bucket: shared::s3::BucketWithQueue,
+  private_deps: Option<PrivateDeps>,
   metadata_cache: RegistryMetadataCache,
+}
+
+#[derive(Clone)]
+struct PrivateDeps {
+  bucket: shared::s3::BucketWithQueue,
+  packages: Arc<HashSet<String>>,
 }
 
 #[allow(clippy::result_large_err)]
@@ -3200,6 +3223,7 @@ async fn analyze_deps_tree(
     fallback_url: fallback_registry_url,
     bucket,
     deps_bucket,
+    private_deps,
     metadata_cache,
   } = registry;
   let VersionMetadata {
@@ -3245,6 +3269,7 @@ async fn analyze_deps_tree(
     version,
     bucket,
     deps_bucket,
+    private_deps,
     exports: Default::default(),
     registry_url: registry_url.clone(),
     fallback_registry_url: fallback_registry_url.clone(),
@@ -3619,7 +3644,7 @@ pub async fn get_dependencies_graph_handler(
   // zero times.
   let s3_path: Arc<str> =
     shared::s3_paths::version_metadata(&scope, &package, &version).into();
-  let (version_meta, root_bucket) = match metadata_cache
+  let (version_meta, root_bucket, private_deps) = match metadata_cache
     .get_or_download(
       MetadataKind::Version,
       s3_path.clone(),
@@ -3627,7 +3652,7 @@ pub async fn get_dependencies_graph_handler(
     )
     .await?
   {
-    Some(version_meta) => (version_meta, buckets.modules_bucket.clone()),
+    Some(version_meta) => (version_meta, buckets.modules_bucket.clone(), None),
     None => {
       let db = req.data::<Database>().unwrap();
       let is_private = check_read_access(&req, db, &scope, &package).await?;
@@ -3639,9 +3664,21 @@ pub async fn get_dependencies_graph_handler(
         .download(s3_path)
         .await?
         .ok_or(SharedError::PackageVersionNotFound)?;
+      let private_packages = db.list_private_package_names(&scope).await?;
+      let packages = req
+        .iam()
+        .readable_private_packages(&scope, &private_packages)
+        .await
+        .into_iter()
+        .map(|name| format!("@{scope}/{name}"))
+        .collect();
       (
         Arc::<[u8]>::from(&*version_meta),
         buckets.modules_private_bucket.clone(),
+        Some(PrivateDeps {
+          bucket: buckets.modules_private_bucket.clone(),
+          packages: Arc::new(packages),
+        }),
       )
     }
   };
@@ -3659,6 +3696,7 @@ pub async fn get_dependencies_graph_handler(
         fallback_url: fallback_registry_url,
         bucket: root_bucket,
         deps_bucket: buckets.modules_bucket,
+        private_deps,
         metadata_cache,
       },
       scope,
@@ -6359,6 +6397,65 @@ ggHohNAjhbzDaY2iBW/m3NC5dehGUP4T2GBo/cwGhg==
         .unwrap()
         .is_some()
     );
+
+    let bar_name = PackageName::try_from("bar").unwrap();
+    let version = Version::try_from("1.2.3").unwrap();
+    let task = process_tarball_setup2(
+      &t,
+      create_mock_tarball("depends_on_ok"),
+      &bar_name,
+      &version,
+      false,
+    )
+    .await;
+    assert_eq!(task.status, PublishingTaskStatus::Failure, "{:?}", task);
+    assert_eq!(task.error.unwrap().code, "privateJsrDependency");
+
+    let mut resp = t
+      .http()
+      .patch("/api/scopes/scope/packages/bar")
+      .body_json(json!({ "isPrivate": true }))
+      .call()
+      .await
+      .unwrap();
+    let package: ApiPackage = resp.expect_ok().await;
+    assert!(package.is_private);
+
+    let task = process_tarball_setup2(
+      &t,
+      create_mock_tarball("depends_on_ok"),
+      &bar_name,
+      &version,
+      false,
+    )
+    .await;
+    assert_eq!(task.status, PublishingTaskStatus::Success, "{:?}", task);
+
+    let mut resp = t
+      .http()
+      .get("/api/scopes/scope/packages/bar/versions/1.2.3/dependencies/graph")
+      .call()
+      .await
+      .unwrap();
+    let graph: Vec<ApiDependencyGraphItem> = resp.expect_ok().await;
+    assert!(
+      !graph.iter().any(|item| matches!(
+        item.dependency,
+        super::DependencyKind::Error { .. }
+      )),
+      "{graph:?}"
+    );
+    let foo = graph
+      .iter()
+      .find(|item| {
+        matches!(
+          &item.dependency,
+          super::DependencyKind::Jsr { scope, package, version, .. }
+            if scope == "scope" && package == "foo" && version == "1.2.3"
+        )
+      })
+      .expect("foo is in the graph");
+    assert!(foo.size.is_some(), "{graph:?}");
 
     // Visibility can no longer be toggled now that a version is published.
     let mut resp = t

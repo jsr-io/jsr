@@ -517,6 +517,16 @@ pub async fn process_tarball(
         })?;
 
       if !local_versions.contains_key(&package_scope) {
+        let dependency_is_private = db
+          .get_package_is_private(&package_scope.scope, &package_scope.package)
+          .await?
+          .unwrap_or(false);
+        if dependency_is_private
+          && (!is_private
+            || package_scope.scope != publishing_task.package_scope)
+        {
+          return Err(PublishError::PrivateJsrDependency(req.req.clone()));
+        }
         let mut versions = db
           .list_package_versions_for_resolution(
             &package_scope.scope,
@@ -947,6 +957,11 @@ pub enum PublishError {
   UnresolvableJsrDependency(PackageReq),
 
   #[error(
+    "private 'jsr:' dependency: '{0}', only private packages in the same scope can depend on a private package"
+  )]
+  PrivateJsrDependency(PackageReq),
+
+  #[error(
     "invalid 'jsr:' dependency subpath: '{req}', resolved to {resolved_version}, has no export '{exports_key}'"
   )]
   InvalidJsrDependencySubPath {
@@ -1026,6 +1041,7 @@ impl PublishError {
       PublishError::InvalidJsrDependencySubPath { .. } => {
         Some("invalidJsrDependencySubPath")
       }
+      PublishError::PrivateJsrDependency(_) => Some("privateJsrDependency"),
       PublishError::PackageNotFound => Some("packageNotFound"),
       PublishError::MissingLicense => Some("missingLicense"),
       PublishError::InvalidLicense => Some("invalidLicense"),
