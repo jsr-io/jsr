@@ -110,7 +110,7 @@ locals {
 resource "cloudflare_ruleset" "custom_firewall" {
   count = var.production ? 1 : 0
 
-  zone_id = var.cloudflare_zone_id
+  zone_id = cloudflare_zone.default.id
   # name, kind, phase, and zone_id force replacement, which would delete every
   # rule in the zone until the new ruleset is created.
   name  = "default"
@@ -174,7 +174,7 @@ resource "cloudflare_ruleset" "custom_firewall" {
 resource "cloudflare_ruleset" "ratelimit" {
   count = var.production ? 1 : 0
 
-  zone_id = var.cloudflare_zone_id
+  zone_id = cloudflare_zone.default.id
   name    = "default"
   kind    = "zone"
   phase   = "http_ratelimit"
@@ -212,11 +212,11 @@ resource "cloudflare_ruleset" "ratelimit" {
 import {
   for_each = var.production ? { "0" = var.cloudflare_custom_firewall_ruleset_id } : {}
   to       = cloudflare_ruleset.custom_firewall[0]
-  id       = "zones/${var.cloudflare_zone_id}/${each.value}"
+  id       = "zones/${cloudflare_zone.default.id}/${each.value}"
 }
 
 import {
   for_each = var.production ? { "0" = var.cloudflare_ratelimit_ruleset_id } : {}
   to       = cloudflare_ruleset.ratelimit[0]
-  id       = "zones/${var.cloudflare_zone_id}/${each.value}"
+  id       = "zones/${cloudflare_zone.default.id}/${each.value}"
 }
