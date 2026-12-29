@@ -392,12 +392,8 @@ those settings through the atomic index swap.
 
 ## Infrastructure
 
-Infrastructure is managed with Terraform across two configurations:
-
-- `terraform/` — main infrastructure (the Workers, Hyperdrive, Queues, Cloud
-  SQL, R2 buckets)
-- `terraform_infra/` — CI/CD setup (GitHub Actions OIDC, Artifact Registry,
-  service accounts)
+Infrastructure is managed with Terraform in `terraform/` (the Workers,
+Hyperdrive, Queues, Cloud SQL, R2 buckets, and GitHub Actions OIDC).
 
 ### Production Deployment
 
@@ -407,7 +403,7 @@ Infrastructure is managed with Terraform across two configurations:
 - **Frontend**: Cloudflare Worker (Fresh build, Workers Assets binding)
 - **Database**: Google Cloud SQL (PostgreSQL, high availability)
 - **Job queues**: Cloudflare Queues (publishing, npm tarball builds, emails)
-- **Analytics**: BigQuery (download metrics)
+- **Analytics**: Cloudflare Workers Analytics Engine (download metrics)
 - **Tracing**: Workers Observability
 - **Email**: Postmark
 - **CDN/Edge**: Cloudflare (Worker + R2 + Cache)

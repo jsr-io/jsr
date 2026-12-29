@@ -4,35 +4,14 @@ locals {
   npm_domain = "npm.${var.domain_name}"
 }
 
-resource "google_dns_managed_zone" "default" {
-  name        = "default"
-  dns_name    = "${var.domain_name}."
-  description = "Managed zone for ${var.domain_name}"
-}
-
-resource "cloudflare_dns_record" "a" {
-  zone_id = var.cloudflare_zone_id
-  name    = "@"
-  type    = "A"
-  content = google_compute_global_address.frontend_ipv4.address
-  proxied = true
-  ttl     = 1
-}
-
+// Originless placeholder records (RFC 6666 discard prefix) so Cloudflare
+// proxies these hostnames and invokes the `jsr_lb` Workers routes. Proxied
+// AAAA records serve both IPv4 and IPv6 at Cloudflare's edge.
 resource "cloudflare_dns_record" "aaaa" {
   zone_id = var.cloudflare_zone_id
   name    = "@"
   type    = "AAAA"
-  content = google_compute_global_address.frontend_ipv6.address
-  proxied = true
-  ttl     = 1
-}
-
-resource "cloudflare_dns_record" "api_a" {
-  zone_id = var.cloudflare_zone_id
-  name    = "api"
-  type    = "A"
-  content = google_compute_global_address.frontend_ipv4.address
+  content = "100::"
   proxied = true
   ttl     = 1
 }
@@ -41,16 +20,7 @@ resource "cloudflare_dns_record" "api_aaaa" {
   zone_id = var.cloudflare_zone_id
   name    = "api"
   type    = "AAAA"
-  content = google_compute_global_address.frontend_ipv6.address
-  proxied = true
-  ttl     = 1
-}
-
-resource "cloudflare_dns_record" "npm_a" {
-  zone_id = var.cloudflare_zone_id
-  name    = "npm"
-  type    = "A"
-  content = google_compute_global_address.frontend_ipv4.address
+  content = "100::"
   proxied = true
   ttl     = 1
 }
@@ -59,7 +29,7 @@ resource "cloudflare_dns_record" "npm_aaaa" {
   zone_id = var.cloudflare_zone_id
   name    = "npm"
   type    = "AAAA"
-  content = google_compute_global_address.frontend_ipv6.address
+  content = "100::"
   proxied = true
   ttl     = 1
 }
