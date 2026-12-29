@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::io;
 use std::io::Read;
+use std::sync::Arc;
 use std::sync::OnceLock;
 
 use bytes::Bytes;
@@ -87,7 +88,6 @@ pub struct ProcessTarballOutput {
   pub npm_tarball_info: NpmTarballInfo,
   pub readme_path: Option<PackagePath>,
   pub meta: PackageVersionMeta,
-  pub doc_search_json: serde_json::Value,
   pub license: String,
 }
 
@@ -360,13 +360,15 @@ pub async fn process_tarball(
     }
     case_insensitive_paths.insert(case_insensitive_path.to_owned());
 
-    if files.insert(path.clone(), bytes).is_some() {
+    if files.insert(path.clone(), Arc::from(bytes)).is_some() {
       unreachable!("duplicate path: {:?}", path);
     }
 
     let file_info = FileInfo { path, hash, size };
     file_infos.push(file_info);
   }
+  drop(archive);
+  drop(compressed);
 
   let config_file_bytes =
     files.get(&publishing_task.config_file).ok_or_else(|| {
@@ -450,13 +452,9 @@ pub async fn process_tarball(
         files.get(&PackagePath::new(license_file_name.to_string()).unwrap())
       {
         let license_content = String::from_utf8_lossy(license_file);
-        let analyzed = license_store
-          .0
-          .analyze(&askalono::TextData::new(license_content.as_ref()));
-        if analyzed.score > 0.8 {
-          license = Some(analyzed.name.to_string());
-        } else {
-          return Err(PublishError::InvalidLicense);
+        match license_store.detect(&license_content) {
+          Some(name) => license = Some(name),
+          None => return Err(PublishError::InvalidLicense),
         }
 
         break;
@@ -476,7 +474,6 @@ pub async fn process_tarball(
     data: PackageAnalysisData { exports, files },
     module_graph_2,
     doc_nodes_bytes,
-    doc_search_json,
     dependencies,
     npm_tarball,
     readme_path,
@@ -496,6 +493,10 @@ pub async fn process_tarball(
   .map_err(|e| PublishError::UnexpectedError(format!("{:?}", e)))??;
 
   let mut resolved_dependencies: HashSet<ResolvedDependency> = HashSet::new();
+  let mut local_versions: HashMap<ScopedPackageName, Vec<Version>> =
+    HashMap::new();
+  let mut local_exports: HashMap<(ScopedPackageName, Version), ExportsMap> =
+    HashMap::new();
 
   for (kind, req) in dependencies.iter() {
     if kind == &DependencyKind::Jsr {
@@ -504,13 +505,17 @@ pub async fn process_tarball(
           PublishError::InvalidJsrScopedPackageName(req.req.name.clone(), e)
         })?;
 
-      let mut versions = db
-        .list_package_versions_for_resolution(
-          &package_scope.scope,
-          &package_scope.package,
-        )
-        .await?;
-      versions.sort_by(|a, b| b.version.cmp(&a.version));
+      if !local_versions.contains_key(&package_scope) {
+        let mut versions = db
+          .list_package_versions_for_resolution(
+            &package_scope.scope,
+            &package_scope.package,
+          )
+          .await?;
+        versions.sort_by(|a, b| b.cmp(a));
+        local_versions.insert(package_scope.clone(), versions);
+      }
+      let versions = &local_versions[&package_scope];
 
       // A package this registry hosts (in any version) is always served
       // locally: its meta.json is present in the bucket, and the lb only
@@ -521,7 +526,7 @@ pub async fn process_tarball(
         let mut found = false;
 
         for version in versions.iter().rev() {
-          if req.req.version_req.matches(&version.version.0) {
+          if req.req.version_req.matches(&version.0) {
             let exports_key = if let Some(sub_path) = &req.sub_path {
               if sub_path.is_empty() {
                 ".".to_owned()
@@ -532,10 +537,25 @@ pub async fn process_tarball(
               ".".to_owned()
             };
 
-            if !version.exports.contains_key(&exports_key) {
+            let key = (package_scope.clone(), version.clone());
+            if !local_exports.contains_key(&key) {
+              let Some(exports) = db
+                .get_package_version_exports(
+                  &package_scope.scope,
+                  &package_scope.package,
+                  version,
+                )
+                .await?
+              else {
+                continue;
+              };
+              local_exports.insert(key.clone(), exports);
+            }
+
+            if !local_exports[&key].contains_key(&exports_key) {
               return Err(PublishError::InvalidJsrDependencySubPath {
                 req: Box::new(req.clone()),
-                resolved_version: version.version.clone(),
+                resolved_version: version.clone(),
                 exports_key,
               });
             }
@@ -614,6 +634,8 @@ pub async fn process_tarball(
       });
     }
   }
+  drop(local_versions);
+  drop(local_exports);
 
   // TO ENSURE CONSISTENCY OF FILES IN S3, ALL ERRORS RETURNED AFTER THIS POINT MUST BE RETRYABLE
 
@@ -664,7 +686,7 @@ pub async fn process_tarball(
 
   let mut uploads = futures::stream::iter(files)
     .map(|(path, data)| {
-      let bytes = Bytes::from(data);
+      let bytes = Bytes::from_owner(data);
       let media_type = MediaType::from_str(&path);
       let maybe_content_type = media_type
         .as_content_type()
@@ -725,7 +747,6 @@ pub async fn process_tarball(
     npm_tarball_info,
     readme_path,
     meta,
-    doc_search_json,
     license,
   })
 }

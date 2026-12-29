@@ -5,6 +5,8 @@ target/
 
 # terraform
 .terraform/
+api-setup-result.txt
+api-setup.log
 *.tfplan
 *.tfstate*
 *.secret.tfvars
@@ -28,3 +30,4 @@ lb/node_modules
 # wrangler
 .wrangler/
 api/build/
+tasks/build/
