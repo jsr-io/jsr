@@ -12,8 +12,8 @@ export const WEBHOOK_EVENTS: Array<{
 }> = [
   {
     id: "package_version_npm_tarball_ready",
-    name: "Package version NPM tarball ready",
-    description: "A NPM tarball for a published version is available.",
+    name: "Package version npm tarball ready",
+    description: "An npm tarball for a published version is available.",
     packageLevel: true,
   },
   {
@@ -215,6 +215,10 @@ export function WebhookEdit(
               Secret{" "}
               <Help href="/docs/webhooks#secrets-and-signature-verification" />
             </h2>
+            <p class="text-sm text-secondary mt-1">
+              Used to sign JSON payloads. The HMAC-SHA256 signature of the
+              request body is sent in the <code>X-JSR-Signature</code> header.
+            </p>
             {webhook?.hasSecret && (
               clearSecret.value
                 ? (

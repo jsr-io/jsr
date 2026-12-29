@@ -1,31 +1,34 @@
 // Copyright 2024 the JSR authors. All rights reserved. MIT license.
-use hyper::Body;
+use crate::router::RequestExt;
+use axum::Router;
+use axum::body::Body;
+use axum::routing::get;
 use hyper::Request;
-use routerify::Router;
-use routerify::ext::RequestExt;
 use tracing::Span;
 use tracing::field;
 use tracing::instrument;
 
-use crate::db::Database;
 use crate::util;
 use crate::util::ApiResult;
 use crate::util::RequestIdExt;
+use shared::db::Database;
 
 use super::ApiError;
 use super::ApiPublishingTask;
 
-pub fn publishing_task_router() -> Router<Body, ApiError> {
-  Router::builder()
-    .get("/:publishing_task_id", util::json(get_handler))
-    .build()
-    .unwrap()
+pub fn publishing_task_router() -> Router {
+  Router::new()
+    // Never cache: `deno publish` polls this for live status, and a cached
+    // non-terminal status would make it hang until the entry expired.
+    .route(
+      "/{publishing_task_id}",
+      get(util::no_store(util::json(get_handler))),
+    )
 }
 
 #[instrument(
   name = "GET /api/publishing_tasks/:publishing_task_id",
   skip(req),
-  err,
   fields(publishing_task_id)
 )]
 pub async fn get_handler(req: Request<Body>) -> ApiResult<ApiPublishingTask> {

@@ -1,17 +1,20 @@
 // Copyright 2024 the JSR authors. All rights reserved. MIT license.
 import type {
-  WebhookDelivery,
   WebhookDeliveryStatus,
+  WebhookDeliverySummary,
   WebhookEndpoint,
 } from "../utils/api_types.ts";
 import { ListDisplay } from "./List.tsx";
-import { TbAlertCircle, TbCheck, TbClockHour3, TbRefresh } from "tb-icons";
+import TbAlertCircle from "tb-icons/TbAlertCircle";
+import TbCheck from "tb-icons/TbCheck";
+import TbClockHour3 from "tb-icons/TbClockHour3";
+import TbRefresh from "tb-icons/TbRefresh";
 import { WEBHOOK_EVENTS } from "../islands/WebhookEdit.tsx";
 
 export function WebhookDeliveries(
   { webhook, deliveries }: {
     webhook: WebhookEndpoint;
-    deliveries: WebhookDelivery[];
+    deliveries: WebhookDeliverySummary[];
   },
 ) {
   return (

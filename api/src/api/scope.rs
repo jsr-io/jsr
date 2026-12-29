@@ -4,15 +4,23 @@ use std::sync::OnceLock;
 
 use crate::RegistryUrl;
 use crate::api::package::package_router;
+use crate::api::webhooks::webhook_router;
+use crate::emails;
 use crate::emails::EmailArgs;
+use crate::emails::EmailQueue;
 use crate::emails::EmailSender;
 use crate::iam::ReqIamExt;
-use hyper::Body;
+use crate::router::RequestExt;
+use axum::Router;
+use axum::body::Body;
+use axum::routing::delete;
+use axum::routing::get;
+use axum::routing::patch;
+use axum::routing::post;
 use hyper::Request;
 use hyper::Response;
 use hyper::StatusCode;
-use routerify::Router;
-use routerify::ext::RequestExt;
+use shared::webhooks::Webhooks;
 use tracing::Span;
 use tracing::error;
 use tracing::field;
@@ -23,93 +31,60 @@ use super::errors::map_unique_violation;
 use super::types::*;
 
 use crate::auth;
-use crate::db::*;
-use crate::ids::PackageName;
-use crate::tasks::WebhookDispatchQueue;
 use crate::util;
 use crate::util::ApiResult;
 use crate::util::CacheDuration;
 use crate::util::RequestIdExt;
 use crate::util::decode_json;
+use shared::db::*;
+use shared::models::*;
 
-pub fn scope_router() -> Router<Body, ApiError> {
-  Router::builder()
-    .scope("/:scope/packages", package_router())
-    .post("/", util::auth(util::json(create_handler)))
-    .get(
-      "/:scope",
-      util::cache(CacheDuration::FIVE_MINUTES, util::json(get_handler)),
+pub fn scope_router() -> Router {
+  Router::new()
+    .nest("/{scope}/packages", package_router())
+    .nest("/{scope}/webhooks", webhook_router())
+    .route("/", post(util::auth(util::json(create_handler))))
+    .route(
+      // Cache-busted on package publish/create/delete via the scope aggregates
+      // in `package_api_cache_urls` / `scope_api_cache_urls`.
+      "/{scope}",
+      get(util::cache(CacheDuration::ONE_DAY, util::json(get_handler))),
     )
-    .patch("/:scope", util::auth(util::json(update_handler)))
-    .delete("/:scope", util::auth(delete_handler))
-    .get(
-      "/:scope/members",
-      util::cache(
-        CacheDuration::FIVE_MINUTES,
+    .route("/{scope}", patch(util::auth(util::json(update_handler))))
+    .route("/{scope}", delete(util::auth(delete_handler)))
+    .route(
+      "/{scope}/members",
+      get(util::cache(
+        CacheDuration::ONE_HOUR,
         util::json(list_members_handler),
-      ),
+      )),
     )
-    .post(
-      "/:scope/members",
-      util::auth(util::json(invite_member_handler)),
+    .route(
+      "/{scope}/members",
+      post(util::auth(util::json(invite_member_handler))),
     )
-    .patch(
-      "/:scope/members/:member",
-      util::auth(util::json(update_member_handler)),
+    .route(
+      "/{scope}/members/{member}",
+      patch(util::auth(util::json(update_member_handler))),
     )
-    .delete("/:scope/members/:member", util::auth(delete_member_handler))
-    .get(
-      "/:scope/invites",
-      util::auth(util::json(list_invites_handler)),
+    .route(
+      "/{scope}/members/{member}",
+      delete(util::auth(delete_member_handler)),
     )
-    .delete(
-      "/:scope/invites/:user_id",
-      util::auth(delete_invite_handler),
+    .route(
+      "/{scope}/invites",
+      get(util::auth(util::json(list_invites_handler))),
     )
-    .post(
-      "/:scope/webhooks",
-      util::auth(util::json(create_webhook_handler)),
+    .route(
+      "/{scope}/invites/{user_id}",
+      delete(util::auth(delete_invite_handler)),
     )
-    .get(
-      "/:scope/webhooks",
-      util::auth(util::json(list_webhooks_handler)),
-    )
-    .get(
-      "/:scope/webhooks/:webhook",
-      util::auth(util::json(get_webhook_handler)),
-    )
-    .patch(
-      "/:scope/webhooks/:webhook",
-      util::auth(util::json(update_webhook_handler)),
-    )
-    .delete(
-      "/:scope/webhooks/:webhook",
-      util::auth(delete_webhook_handler),
-    )
-    .get(
-      "/:scope/webhooks/:webhook/deliveries",
-      util::auth(util::json(list_webhook_deliveries_handler)),
-    )
-    .get(
-      "/:scope/webhooks/:webhook/deliveries/:delivery",
-      util::auth(util::json(get_webhook_delivery_handler)),
-    )
-    .post(
-      "/:scope/webhooks/:webhook/test",
-      util::auth(util::json(test_webhook_handler)),
-    )
-    .post(
-      "/:scope/webhooks/:webhook/deliveries/:delivery/redeliver",
-      util::auth(util::json(redeliver_webhook_handler)),
-    )
-    .build()
-    .unwrap()
 }
 
 static RESERVED_SCOPES: OnceLock<std::collections::HashSet<String>> =
   OnceLock::new();
 
-#[instrument(name = "POST /api/scopes", skip(req), err, fields(scope))]
+#[instrument(name = "POST /api/scopes", skip(req), fields(scope))]
 async fn create_handler(mut req: Request<Body>) -> ApiResult<ApiScope> {
   let ApiCreateScopeRequest { scope, description } =
     decode_json(&mut req).await?;
@@ -124,7 +99,10 @@ async fn create_handler(mut req: Request<Body>) -> ApiResult<ApiScope> {
   // TODO(bartlomieju): this should be done in a transaction and we should check
   // for no of scopes after creating it and if it exceeds the limit rollback.
   // How many scopes has this user created?
-  if user.scope_usage >= user.scope_limit.into() {
+  if user
+    .scope_limit
+    .is_some_and(|scope_limit| user.scope_usage >= scope_limit.into())
+  {
     return Err(ApiError::ScopeLimitReached);
   }
 
@@ -143,6 +121,10 @@ async fn create_handler(mut req: Request<Body>) -> ApiResult<ApiScope> {
     return Err(ApiError::ScopeNameReserved);
   }
 
+  if db.is_similar_scope_taken(&scope).await? {
+    return Err(ApiError::ScopeAlreadyExists);
+  }
+
   let scope = db
     .create_scope(&user.id, false, &scope, user.id, &description)
     .await
@@ -151,7 +133,7 @@ async fn create_handler(mut req: Request<Body>) -> ApiResult<ApiScope> {
   Ok(scope.into())
 }
 
-#[instrument(name = "GET /api/scopes/:scope", skip(req), err, fields(scope))]
+#[instrument(name = "GET /api/scopes/:scope", skip(req), fields(scope))]
 async fn get_handler(req: Request<Body>) -> ApiResult<ApiScopeOrFullScope> {
   let scope_name = req.param_scope()?;
   Span::current().record("scope", field::display(&scope_name));
@@ -175,7 +157,7 @@ async fn get_handler(req: Request<Body>) -> ApiResult<ApiScopeOrFullScope> {
   }
 }
 
-#[instrument(name = "PATCH /api/scopes/:scope", skip(req), err, fields(scope))]
+#[instrument(name = "PATCH /api/scopes/:scope", skip(req), fields(scope))]
 async fn update_handler(
   mut req: Request<Body>,
 ) -> ApiResult<ApiScopeOrFullScope> {
@@ -231,7 +213,7 @@ async fn update_handler(
   ))
 }
 
-#[instrument(name = "DELETE /api/scopes/:scope", skip(req), err, fields(scop))]
+#[instrument(name = "DELETE /api/scopes/:scope", skip(req), fields(scop))]
 pub async fn delete_handler(req: Request<Body>) -> ApiResult<Response<Body>> {
   let scope = req.param_scope()?;
 
@@ -254,12 +236,7 @@ pub async fn delete_handler(req: Request<Body>) -> ApiResult<Response<Body>> {
   Ok(res)
 }
 
-#[instrument(
-  name = "GET /api/scopes/:scope/members",
-  skip(req),
-  err,
-  fields(scope)
-)]
+#[instrument(name = "GET /api/scopes/:scope/members", skip(req), fields(scope))]
 async fn list_members_handler(
   req: Request<Body>,
 ) -> ApiResult<Vec<ApiScopeMember>> {
@@ -283,7 +260,6 @@ async fn list_members_handler(
 #[instrument(
   name = "POST /api/scopes/:scope/members",
   skip(req),
-  err,
   fields(scope, github_login)
 )]
 async fn invite_member_handler(
@@ -360,13 +336,18 @@ async fn invite_member_handler(
         support_email: Cow::Borrowed(&email_sender.from),
         inviter_name: Cow::Borrowed(&current_user.name),
       };
-      email_sender
-        .send(email.clone(), email_args)
-        .await
-        .map_err(|e| {
-          tracing::error!("failed to send email: {:?}", e);
-          ApiError::InternalServerError
-        })?;
+      if let Err(err) = emails::enqueue(
+        db,
+        email_sender,
+        req.data::<EmailQueue>().unwrap(),
+        email.clone(),
+        email_args,
+        None,
+      )
+      .await
+      {
+        tracing::error!("failed to queue email: {:?}", err);
+      }
     }
   }
 
@@ -383,7 +364,6 @@ async fn invite_member_handler(
 #[instrument(
   name = "PATCH /api/scopes/:scope/members/:member",
   skip(req),
-  err,
   fields(scope, member)
 )]
 async fn update_member_handler(
@@ -434,7 +414,6 @@ async fn update_member_handler(
 #[instrument(
   name = "DELETE /api/scopes/:scope/members/:member",
   skip(req),
-  err,
   fields(scope, member)
 )]
 pub async fn delete_member_handler(
@@ -446,9 +425,6 @@ pub async fn delete_member_handler(
   Span::current().record("member", field::display(&member_id));
 
   let db = req.data::<Database>().unwrap();
-  let webhook_dispatch_queue = req.data::<WebhookDispatchQueue>().unwrap();
-  let registry_url = req.data::<RegistryUrl>().unwrap();
-  let enc_key = req.data::<crate::util::WebhookSecretEncryptionKey>().unwrap();
 
   db.get_scope(&scope).await?.ok_or(ApiError::ScopeNotFound)?;
 
@@ -462,14 +438,11 @@ pub async fn delete_member_handler(
     ScopeMemberUpdateResult::Ok {
       webhook_deliveries, ..
     } => {
-      crate::tasks::enqueue_webhook_dispatches(
-        webhook_dispatch_queue,
-        db,
-        registry_url,
-        enc_key,
-        webhook_deliveries.unwrap_or_default(),
-      )
-      .await?;
+      req
+        .data::<Webhooks>()
+        .unwrap()
+        .enqueue(db, webhook_deliveries)
+        .await;
     }
     ScopeMemberUpdateResult::TargetIsLastTransferableAdmin => {
       return Err(ApiError::NoScopeOwnerAvailable);
@@ -489,12 +462,7 @@ pub async fn delete_member_handler(
   Ok(resp)
 }
 
-#[instrument(
-  name = "GET /api/scopes/:scope/invites",
-  skip(req),
-  err,
-  fields(scope)
-)]
+#[instrument(name = "GET /api/scopes/:scope/invites", skip(req), fields(scope))]
 pub async fn list_invites_handler(
   req: Request<Body>,
 ) -> ApiResult<Vec<ApiScopeInvite>> {
@@ -521,7 +489,6 @@ pub async fn list_invites_handler(
 #[instrument(
   name = "DELETE /api/scopes/:scope/invites/:user_id",
   skip(req),
-  err,
   fields(scope, user_id)
 )]
 pub async fn delete_invite_handler(
@@ -549,351 +516,13 @@ pub async fn delete_invite_handler(
   Ok(resp)
 }
 
-#[instrument(
-  name = "POST /api/scopes/:scope/webhooks",
-  skip(req),
-  err,
-  fields(scope)
-)]
-pub async fn create_webhook_handler(
-  mut req: Request<Body>,
-) -> ApiResult<ApiWebhookEndpoint> {
-  let scope = req.param_scope()?;
-  Span::current().record("scope", field::display(&scope));
-
-  let ApiCreateWebhookEndpointRequest {
-    url,
-    description,
-    secret,
-    events,
-    payload_format,
-    is_active,
-  } = decode_json(&mut req).await?;
-
-  if events.is_empty() {
-    return Err(ApiError::MalformedRequest {
-      msg: "events must not be empty".into(),
-    });
-  }
-  crate::util::validate_webhook_url(&url)?;
-
-  let db = req.data::<Database>().unwrap();
-  let enc_key = req.data::<crate::util::WebhookSecretEncryptionKey>().unwrap();
-  let encrypted_secret = secret.as_deref().map(|s| crate::util::encrypt_webhook_secret(enc_key, s));
-
-  let iam = req.iam();
-  let (user, sudo) = iam.check_scope_admin_access(&scope).await?;
-
-  let webhook_endpoint = db
-    .create_webhook_endpoint(
-      NewWebhookEndpoint {
-        scope: &scope,
-        package: None,
-        url: &url,
-        description: &description,
-        secret: encrypted_secret.as_deref(),
-        events,
-        payload_format,
-        is_active,
-      },
-      &user.id,
-      sudo,
-    )
-    .await?;
-
-  Ok(webhook_endpoint.into())
-}
-
-#[instrument(
-  name = "GET /api/scopes/:scope/webhooks/:webhook",
-  skip(req),
-  err,
-  fields(scope)
-)]
-pub async fn get_webhook_handler(
-  req: Request<Body>,
-) -> ApiResult<ApiWebhookEndpoint> {
-  let scope = req.param_scope()?;
-  let webhook_id = req.param_uuid("webhook")?;
-  Span::current().record("scope", field::display(&scope));
-
-  let db = req.data::<Database>().unwrap();
-
-  let iam = req.iam();
-  iam.check_scope_admin_access(&scope).await?;
-
-  let webhook_endpoint =
-    db.get_webhook_endpoint(&scope, None, webhook_id).await?;
-
-  Ok(webhook_endpoint.into())
-}
-
-#[instrument(
-  name = "PATCH /api/scopes/:scope/webhooks/:webhook",
-  skip(req),
-  err,
-  fields(scope)
-)]
-pub async fn update_webhook_handler(
-  mut req: Request<Body>,
-) -> ApiResult<ApiWebhookEndpoint> {
-  let scope = req.param_scope()?;
-  let webhook_id = req.param_uuid("webhook")?;
-  Span::current().record("scope", field::display(&scope));
-
-  let ApiUpdateWebhookEndpointRequest {
-    url,
-    description,
-    secret,
-    clear_secret,
-    events,
-    payload_format,
-    is_active,
-  } = decode_json(&mut req).await?;
-
-  if let Some(ref events) = events {
-    if events.is_empty() {
-      return Err(ApiError::MalformedRequest {
-        msg: "events must not be empty".into(),
-      });
-    }
-  }
-  if let Some(ref url) = url {
-    crate::util::validate_webhook_url(url)?;
-  }
-
-  let db = req.data::<Database>().unwrap();
-  let enc_key = req.data::<crate::util::WebhookSecretEncryptionKey>().unwrap();
-  let encrypted_secret = secret.map(|s| crate::util::encrypt_webhook_secret(enc_key, &s));
-
-  let iam = req.iam();
-  let (user, sudo) = iam.check_scope_admin_access(&scope).await?;
-
-  let webhook_endpoint = db
-    .update_webhook_endpoint(
-      &scope,
-      None,
-      webhook_id,
-      UpdateWebhookEndpoint {
-        url,
-        description,
-        secret: encrypted_secret,
-        clear_secret,
-        events,
-        payload_format,
-        is_active,
-      },
-      &user.id,
-      sudo,
-    )
-    .await?;
-
-  Ok(webhook_endpoint.into())
-}
-
-#[instrument(
-  name = "GET /api/scopes/:scope/webhooks",
-  skip(req),
-  err,
-  fields(scope)
-)]
-pub async fn list_webhooks_handler(
-  req: Request<Body>,
-) -> ApiResult<Vec<ApiWebhookEndpoint>> {
-  let scope = req.param_scope()?;
-  Span::current().record("scope", field::display(&scope));
-
-  let db = req.data::<Database>().unwrap();
-
-  let iam = req.iam();
-  iam.check_scope_admin_access(&scope).await?;
-
-  let webhook_endpoints = db.list_webhook_endpoints(&scope, None).await?;
-
-  Ok(webhook_endpoints.into_iter().map(Into::into).collect())
-}
-
-#[instrument(
-  name = "DELETE /api/scopes/:scope/webhooks/:webhook",
-  skip(req),
-  err,
-  fields(scope)
-)]
-pub async fn delete_webhook_handler(
-  req: Request<Body>,
-) -> ApiResult<Response<Body>> {
-  let scope = req.param_scope()?;
-  let webhook_id = req.param_uuid("webhook")?;
-  Span::current().record("scope", field::display(&scope));
-
-  let db = req.data::<Database>().unwrap();
-
-  let iam = req.iam();
-  let (user, sudo) = iam.check_scope_admin_access(&scope).await?;
-
-  db.delete_webhook_endpoint(&user.id, sudo, &scope, None, webhook_id)
-    .await?;
-
-  let res = Response::builder()
-    .status(StatusCode::NO_CONTENT)
-    .body(Body::empty())
-    .unwrap();
-  Ok(res)
-}
-
-#[instrument(
-  name = "GET /api/scopes/:scope/webhooks/:webhook/deliveries",
-  skip(req),
-  err,
-  fields(scope)
-)]
-pub async fn list_webhook_deliveries_handler(
-  req: Request<Body>,
-) -> ApiResult<Vec<ApiWebhookDelivery>> {
-  let scope = req.param_scope()?;
-  let webhook_id = req.param_uuid("webhook")?;
-  Span::current().record("scope", field::display(&scope));
-
-  let db = req.data::<Database>().unwrap();
-
-  let iam = req.iam();
-  iam.check_scope_admin_access(&scope).await?;
-
-  let webhook_endpoints =
-    db.list_webhook_deliveries(&scope, None, webhook_id).await?;
-
-  Ok(webhook_endpoints.into_iter().map(Into::into).collect())
-}
-
-#[instrument(
-  name = "GET /api/scopes/:scope/webhooks/:webhook/deliveries/:delivery",
-  skip(req),
-  err,
-  fields(scope)
-)]
-pub async fn get_webhook_delivery_handler(
-  req: Request<Body>,
-) -> ApiResult<ApiWebhookDelivery> {
-  let scope = req.param_scope()?;
-  let webhook_id = req.param_uuid("webhook")?;
-  let delivery_id = req.param_uuid("delivery")?;
-  Span::current().record("scope", field::display(&scope));
-
-  let db = req.data::<Database>().unwrap();
-
-  let iam = req.iam();
-  iam.check_scope_admin_access(&scope).await?;
-
-  let webhook_endpoint = db
-    .get_webhook_delivery(&scope, None, webhook_id, delivery_id)
-    .await?;
-
-  Ok(webhook_endpoint.into())
-}
-
-#[instrument(
-  name = "POST /api/scopes/:scope/webhooks/:webhook/test",
-  skip(req),
-  err,
-  fields(scope)
-)]
-pub async fn test_webhook_handler(
-  req: Request<Body>,
-) -> ApiResult<ApiWebhookDelivery> {
-  let scope = req.param_scope()?;
-  let webhook_id = req.param_uuid("webhook")?;
-  Span::current().record("scope", field::display(&scope));
-
-  let db = req.data::<Database>().unwrap();
-  let webhook_dispatch_queue = req.data::<WebhookDispatchQueue>().unwrap();
-  let registry_url = req.data::<crate::RegistryUrl>().unwrap();
-  let enc_key = req.data::<crate::util::WebhookSecretEncryptionKey>().unwrap();
-
-  let iam = req.iam();
-  iam.check_scope_admin_access(&scope).await?;
-
-  let webhook = db.get_webhook_endpoint(&scope, None, webhook_id).await?;
-
-  let payload = WebhookPayload::ScopePackageCreated {
-    scope: scope.clone(),
-    package: PackageName::try_from("test").unwrap(),
-  };
-
-  let event_id = db
-    .insert_webhook_event_for_test(&scope, None, WebhookEventKind::ScopePackageCreated, payload)
-    .await?;
-
-  let delivery_id = db.redeliver_webhook(webhook.id, event_id).await?;
-
-  crate::tasks::enqueue_webhook_dispatches(
-    webhook_dispatch_queue,
-    db,
-    registry_url,
-    enc_key,
-    vec![delivery_id],
-  )
-  .await?;
-
-  let delivery = db
-    .get_webhook_delivery(&scope, None, webhook_id, delivery_id)
-    .await?;
-
-  Ok(delivery.into())
-}
-
-#[instrument(
-  name = "POST /api/scopes/:scope/webhooks/:webhook/deliveries/:delivery/redeliver",
-  skip(req),
-  err,
-  fields(scope)
-)]
-pub async fn redeliver_webhook_handler(
-  req: Request<Body>,
-) -> ApiResult<ApiWebhookDelivery> {
-  let scope = req.param_scope()?;
-  let webhook_id = req.param_uuid("webhook")?;
-  let delivery_id = req.param_uuid("delivery")?;
-  Span::current().record("scope", field::display(&scope));
-
-  let db = req.data::<Database>().unwrap();
-  let webhook_dispatch_queue = req.data::<WebhookDispatchQueue>().unwrap();
-  let registry_url = req.data::<crate::RegistryUrl>().unwrap();
-  let enc_key = req.data::<crate::util::WebhookSecretEncryptionKey>().unwrap();
-
-  let iam = req.iam();
-  iam.check_scope_admin_access(&scope).await?;
-
-  let (original_delivery, _event) = db
-    .get_webhook_delivery(&scope, None, webhook_id, delivery_id)
-    .await?;
-
-  let new_delivery_id = db
-    .redeliver_webhook(original_delivery.endpoint_id, original_delivery.event_id)
-    .await?;
-
-  crate::tasks::enqueue_webhook_dispatches(
-    webhook_dispatch_queue,
-    db,
-    registry_url,
-    enc_key,
-    vec![new_delivery_id],
-  )
-  .await?;
-
-  let delivery = db
-    .get_webhook_delivery(&scope, None, webhook_id, new_delivery_id)
-    .await?;
-
-  Ok(delivery.into())
-}
-
 #[cfg(test)]
 pub mod tests {
   use super::*;
-  use crate::ids::{PackageName, ScopeDescription, ScopeName};
   use crate::util::test::ApiResultExt;
   use crate::util::test::TestSetup;
   use serde_json::json;
+  use shared::ids::{PackageName, ScopeDescription, ScopeName};
   use uuid::Uuid;
 
   #[tokio::test]
@@ -2707,240 +2336,6 @@ pub mod tests {
     remove_member(&mut t, token, false, user_id)
       .await
       .expect_err_code(StatusCode::BAD_REQUEST, "noScopeOwnerAvailable")
-      .await;
-  }
-
-  // --- Webhook Tests ---
-
-  use crate::api::ApiWebhookEndpoint;
-
-  #[tokio::test]
-  async fn webhook_crud() {
-    let mut t = TestSetup::new().await;
-
-    let scope_name = ScopeName::try_from("scope1").unwrap();
-    t.db()
-      .create_scope(
-        &t.user1.user.id,
-        false,
-        &scope_name,
-        t.user1.user.id,
-        &ScopeDescription::default(),
-      )
-      .await
-      .unwrap();
-
-    // Create webhook
-    let mut resp = t
-      .http()
-      .post("/api/scopes/scope1/webhooks")
-      .body_json(json!({
-        "url": "https://example.com/webhook",
-        "description": "Test webhook",
-        "secret": "my-secret-key",
-        "events": ["package_version_published", "scope_member_added"],
-        "payloadFormat": "json",
-        "isActive": true
-      }))
-      .call()
-      .await
-      .unwrap();
-    let webhook: ApiWebhookEndpoint = resp.expect_ok().await;
-    assert_eq!(webhook.url, "https://example.com/webhook");
-    assert_eq!(webhook.description, "Test webhook");
-    assert!(webhook.has_secret);
-    assert!(webhook.is_active);
-    assert_eq!(webhook.events.len(), 2);
-    let webhook_id = webhook.id;
-
-    // Get webhook
-    let mut resp = t
-      .http()
-      .get(&format!("/api/scopes/scope1/webhooks/{}", webhook_id))
-      .call()
-      .await
-      .unwrap();
-    let webhook: ApiWebhookEndpoint = resp.expect_ok().await;
-    assert_eq!(webhook.id, webhook_id);
-    assert_eq!(webhook.url, "https://example.com/webhook");
-
-    // List webhooks
-    let mut resp = t
-      .http()
-      .get("/api/scopes/scope1/webhooks")
-      .call()
-      .await
-      .unwrap();
-    let webhooks: Vec<ApiWebhookEndpoint> = resp.expect_ok().await;
-    assert_eq!(webhooks.len(), 1);
-    assert_eq!(webhooks[0].id, webhook_id);
-
-    // Update webhook
-    let mut resp = t
-      .http()
-      .patch(&format!("/api/scopes/scope1/webhooks/{}", webhook_id))
-      .body_json(json!({
-        "url": "https://example.com/webhook-updated",
-        "isActive": false
-      }))
-      .call()
-      .await
-      .unwrap();
-    let webhook: ApiWebhookEndpoint = resp.expect_ok().await;
-    assert_eq!(webhook.url, "https://example.com/webhook-updated");
-    assert!(!webhook.is_active);
-    assert!(webhook.has_secret); // secret unchanged
-
-    // Delete webhook
-    t.http()
-      .delete(&format!("/api/scopes/scope1/webhooks/{}", webhook_id))
-      .call()
-      .await
-      .unwrap()
-      .expect_ok_no_content()
-      .await;
-
-    // Verify deleted
-    t.http()
-      .get(&format!("/api/scopes/scope1/webhooks/{}", webhook_id))
-      .call()
-      .await
-      .unwrap()
-      .expect_err(StatusCode::NOT_FOUND)
-      .await;
-
-    // List should be empty
-    let mut resp = t
-      .http()
-      .get("/api/scopes/scope1/webhooks")
-      .call()
-      .await
-      .unwrap();
-    let webhooks: Vec<ApiWebhookEndpoint> = resp.expect_ok().await;
-    assert_eq!(webhooks.len(), 0);
-  }
-
-  #[tokio::test]
-  async fn webhook_empty_events_rejected() {
-    let mut t = TestSetup::new().await;
-
-    let scope_name = ScopeName::try_from("scope1").unwrap();
-    t.db()
-      .create_scope(
-        &t.user1.user.id,
-        false,
-        &scope_name,
-        t.user1.user.id,
-        &ScopeDescription::default(),
-      )
-      .await
-      .unwrap();
-
-    // Create with empty events should fail
-    t.http()
-      .post("/api/scopes/scope1/webhooks")
-      .body_json(json!({
-        "url": "https://example.com/webhook",
-        "description": "",
-        "events": [],
-        "payloadFormat": "json",
-        "isActive": true
-      }))
-      .call()
-      .await
-      .unwrap()
-      .expect_err_code(StatusCode::BAD_REQUEST, "malformedRequest")
-      .await;
-  }
-
-  #[tokio::test]
-  async fn webhook_auth_required() {
-    let mut t = TestSetup::new().await;
-
-    let scope_name = ScopeName::try_from("scope1").unwrap();
-    t.db()
-      .create_scope(
-        &t.user1.user.id,
-        false,
-        &scope_name,
-        t.user1.user.id,
-        &ScopeDescription::default(),
-      )
-      .await
-      .unwrap();
-
-    // Unauthenticated access should fail
-    t.unauthed_http()
-      .get("/api/scopes/scope1/webhooks")
-      .call()
-      .await
-      .unwrap()
-      .expect_err(StatusCode::UNAUTHORIZED)
-      .await;
-
-    // Non-admin access should fail
-    t.db()
-      .add_user_to_scope(NewScopeMember {
-        scope: &scope_name,
-        user_id: t.user2.user.id,
-        is_admin: false,
-      })
-      .await
-      .unwrap();
-
-    let token = t.user2.token.clone();
-    t.http()
-      .get("/api/scopes/scope1/webhooks")
-      .token(Some(&token))
-      .call()
-      .await
-      .unwrap()
-      .expect_err_code(StatusCode::FORBIDDEN, "actorNotScopeAdmin")
-      .await;
-  }
-
-  #[tokio::test]
-  async fn webhook_update_empty_events_rejected() {
-    let mut t = TestSetup::new().await;
-
-    let scope_name = ScopeName::try_from("scope1").unwrap();
-    t.db()
-      .create_scope(
-        &t.user1.user.id,
-        false,
-        &scope_name,
-        t.user1.user.id,
-        &ScopeDescription::default(),
-      )
-      .await
-      .unwrap();
-
-    // Create valid webhook first
-    let mut resp = t
-      .http()
-      .post("/api/scopes/scope1/webhooks")
-      .body_json(json!({
-        "url": "https://example.com/webhook",
-        "description": "",
-        "events": ["scope_member_added"],
-        "payloadFormat": "json",
-        "isActive": true
-      }))
-      .call()
-      .await
-      .unwrap();
-    let webhook: ApiWebhookEndpoint = resp.expect_ok().await;
-
-    // Update with empty events should fail
-    t.http()
-      .patch(&format!("/api/scopes/scope1/webhooks/{}", webhook.id))
-      .body_json(json!({
-        "events": []
-      }))
-      .call()
-      .await
-      .unwrap()
-      .expect_err_code(StatusCode::BAD_REQUEST, "malformedRequest")
       .await;
   }
 }

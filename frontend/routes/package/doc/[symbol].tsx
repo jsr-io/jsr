@@ -25,6 +25,8 @@ export default define.page<typeof handler>(function Symbol(
         versionCount={data.package.versionCount}
         dependencyCount={data.package.dependencyCount}
         dependentCount={data.package.dependentCount}
+        symbolCount={data.selectedVersion?.symbolCount ??
+          data.package.symbolCount}
         iam={iam}
         params={params as unknown as Params}
         latestVersion={data.package.latestVersion}
@@ -116,7 +118,10 @@ export const handler = define.handlers({
         docs,
         member: scopeMember,
       },
-      headers: { ...(ctx.params.version ? { "X-Robots-Tag": "noindex" } : {}) },
+      // Per-symbol doc pages are unbounded cardinality (every symbol of every
+      // version) and each is a cold docs render at the origin. `noindex`
+      // unconditionally — including "latest" — so crawlers stop walking them.
+      headers: { "X-Robots-Tag": "noindex" },
     };
   },
 });

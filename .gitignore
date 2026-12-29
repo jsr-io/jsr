@@ -5,6 +5,8 @@ target/
 
 # terraform
 .terraform/
+api-setup-result.txt
+api-setup.log
 *.tfplan
 *.tfstate*
 *.secret.tfvars
@@ -15,10 +17,17 @@ target/
 frontend/coverage
 frontend/dist
 frontend/node_modules
+frontend/_fresh
 
 lb/dist
+lb/node_modules
 
 .gcs
 .minio
 
 .idea
+
+# wrangler
+.wrangler/
+api/build/
+tasks/build/

@@ -1,8 +1,4 @@
 // Copyright 2024 the JSR authors. All rights reserved. MIT license.
-locals {
-  postgres_url = "postgres://${google_sql_user.api.name}:${google_sql_user.api.password}@${google_sql_database_instance.main_pg15.private_ip_address}/${google_sql_database.database.name}"
-}
-
 resource "google_sql_database_instance" "main_pg15" {
   name             = "main-pg15"
   database_version = "POSTGRES_15"
@@ -10,8 +6,8 @@ resource "google_sql_database_instance" "main_pg15" {
 
   settings {
     edition           = "ENTERPRISE"
-    tier              = var.production ? "db-custom-2-3840" : "db-f1-micro"
-    availability_type = var.production ? "REGIONAL" : "ZONAL"
+    tier              = var.production ? "db-custom-4-6144" : "db-f1-micro"
+    availability_type = "ZONAL"
 
     disk_type             = "PD_SSD"
     disk_autoresize       = true
@@ -22,13 +18,33 @@ resource "google_sql_database_instance" "main_pg15" {
     ip_configuration {
       ipv4_enabled    = true
       private_network = google_compute_network.main.self_link
-      ssl_mode        = "ENCRYPTED_ONLY"
+      # Cloudflare Hyperdrive (fronting the `api` Worker) reaches Cloud SQL over
+      # the public IP — Hyperdrive's egress isn't a pinnable range, so it can't
+      # be an allowlist entry. The public IP is left open and a required client
+      # certificate (mTLS) is the access boundary instead of a network ACL: the
+      # client key is secret, so only cert holders connect. Database setup
+      # connects the same way (see google_sql_ssl_cert.api + api_setup.tf).
+      ssl_mode = "TRUSTED_CLIENT_CERTIFICATE_REQUIRED"
+      # Setup and Hyperdrive verify the server against this CA but not its
+      # name, which is only safe while the CA belongs to this instance alone.
+      # An instance can't move back to it after switching to a shared CA.
+      server_ca_mode = "GOOGLE_MANAGED_INTERNAL_CA"
+
+      authorized_networks {
+        name  = "hyperdrive-public-egress"
+        value = "0.0.0.0/0"
+      }
     }
 
     backup_configuration {
       enabled                        = true
       point_in_time_recovery_enabled = true
       transaction_log_retention_days = 7
+    }
+
+    database_flags {
+      name  = "max_connections"
+      value = "150"
     }
 
     insights_config {
@@ -42,6 +58,14 @@ resource "google_sql_database_instance" "main_pg15" {
 resource "google_sql_database" "database" {
   name     = "registry"
   instance = google_sql_database_instance.main_pg15.name
+}
+
+# Client certificate presented when connecting to Cloud SQL, which requires
+# one. Used by the Hyperdrive config that fronts the workers (see
+# cloudflare_api_worker.tf) and by database setup (see api_setup.tf).
+resource "google_sql_ssl_cert" "api" {
+  common_name = "api-client"
+  instance    = google_sql_database_instance.main_pg15.name
 }
 
 resource "google_sql_user" "api" {

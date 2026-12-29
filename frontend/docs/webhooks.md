@@ -179,7 +179,7 @@ Each webhook request includes the following HTTP headers:
 
 | Header            | Description                                           |
 | ----------------- | ----------------------------------------------------- |
-| `X-JSR-Event`     | The event type (e.g., `"package_version_published"`)  |
+| `X-JSR-Event`     | The event type (e.g., `package_version_published`)    |
 | `X-JSR-Event-Id`  | Unique identifier for this event                      |
 | `X-JSR-Signature` | HMAC signature of the request body (if secret is set) |
 
@@ -191,9 +191,10 @@ originate from JSR and have not been tampered with in transit.
 ### How secrets work
 
 When you configure a secret for your webhook, JSR computes an HMAC-SHA256
-signature of the request body using your secret which in the `X-JSR-Signature`
-header. Your server can verify this signature to validate that the request is
-genuine.
+signature of the request body using your secret and sends it in the
+`X-JSR-Signature` header. Your server can verify this signature to validate that
+the request is genuine. Signatures are only sent with the JSON payload format,
+since Discord and Slack don't verify them.
 
 The signature format is: `sha256=<hex-encoded-signature>`
 
@@ -210,6 +211,8 @@ To verify a webhook signature:
 JSR delivers webhooks with the following behavior:
 
 - Webhooks are delivered asynchronously after events occur
-- Failed deliveries (non-2xx responses) are retried up to 3 times
+- Failed deliveries (non-2xx responses, timeouts after 30 seconds, or network
+  errors) are retried up to 3 times
+- Redirects are not followed
 - You can view delivery history and debug failed deliveries in the webhook
-  settings
+  settings, where deliveries are kept for 30 days

@@ -7,7 +7,7 @@ import { PackageHeader } from "./(_components)/PackageHeader.tsx";
 import { DocsView } from "./(_components)/Docs.tsx";
 import { scopeIAM } from "../../utils/iam.ts";
 
-const FRONTEND_ROOT = Deno.env.get("FRONTEND_ROOT") ?? "http://jsr.test";
+const FRONTEND_ROOT = process.env.FRONTEND_ROOT ?? "http://jsr.test";
 
 export default define.page<typeof handler>(function PackagePage(
   { data, params, state },
@@ -26,6 +26,8 @@ export default define.page<typeof handler>(function PackagePage(
         versionCount={data.package.versionCount}
         dependencyCount={data.package.dependencyCount}
         dependentCount={data.package.dependentCount}
+        symbolCount={data.selectedVersion?.symbolCount ??
+          data.package.symbolCount}
         iam={iam}
         params={params as unknown as Params}
         latestVersion={data.package.latestVersion}
@@ -41,6 +43,19 @@ export default define.page<typeof handler>(function PackagePage(
             pkg={data.package.name}
             showProvenanceBadge
           />
+        )
+        : data.selectedVersion
+        ? (
+          <div class="mt-8 text-tertiary text-center">
+            Documentation is only available for the{" "}
+            <a
+              class="link"
+              href={`/@${data.package.scope}/${data.package.name}`}
+            >
+              latest version
+            </a>{" "}
+            of a package.
+          </div>
         )
         : (
           <div class="mt-8 text-tertiary text-center">

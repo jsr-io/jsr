@@ -99,9 +99,10 @@ the package.
 
 Code in a package is published as a version. A version is a snapshot of the
 package's code at a point in time. Versions are immutable - once a version is
-published, it cannot be changed or deleted. This ensures that packages are
-reliable and that users can trust that a package will not change out from under
-them. [Learn more about registry immutability.](/docs/immutability)
+published, it cannot be changed or deleted
+([with one narrow exception](#deleting-a-version)). This ensures that packages
+are reliable and that users can trust that a package will not change out from
+under them. [Learn more about registry immutability.](/docs/immutability)
 
 Versions are published using the `jsr publish` or `deno publish` command.
 [Learn more about publishing packages.](/docs/publishing-packages)
@@ -116,11 +117,48 @@ packages follow semantic versioning policies. These work as follows:
 To publish a new version of a package, you must bump the version in your config
 file before running `jsr publish` or `deno publish`.
 
+### Pre-release versions
+
+JSR supports SemVer pre-release versions. A pre-release version is any version
+that contains a hyphen after the patch number, such as `1.0.0-alpha.1`,
+`2.0.0-beta.3`, or `3.0.0-rc.1`.
+
+Pre-release versions are treated specially by JSR:
+
+- Pre-release versions are **not** considered when determining the latest
+  version of a package. For example, if a package has versions `1.0.0` and
+  `2.0.0-beta.1`, the latest version shown on the package page will be `1.0.0`.
+- Semver resolution **excludes** pre-release versions by default. A version
+  range like `^2.0.0` will not match `2.0.0-beta.1`. Users must explicitly
+  specify the pre-release version to use it (e.g. `2.0.0-beta.1`).
+- Pre-release versions are visible in the version list on the package page, but
+  are not highlighted as the latest version.
+
+This makes pre-release versions useful for testing new features or breaking
+changes before a stable release. To publish a pre-release version, set the
+version in your config file to a pre-release version:
+
+```json
+{
+  "name": "@scope/my-package",
+  "version": "2.0.0-beta.1",
+  "exports": "./mod.ts"
+}
+```
+
+Then run `jsr publish` or `deno publish` as normal. Users can install the
+pre-release version by specifying it explicitly:
+
+```ts
+import { foo } from "jsr:@scope/my-package@2.0.0-beta.1";
+```
+
 ### Yanking versions
 
-Package versions cannot be deleted. However, sometimes you may want to prevent
-users from using a specific version of your package, for example because it
-contains a critical bug. In this case you can "yank" the version.
+Package versions generally cannot be deleted
+([with one narrow exception](#deleting-a-version)). However, sometimes you may
+want to prevent users from using a specific version of your package, for example
+because it contains a critical bug. In this case you can "yank" the version.
 
 Yanking a version does multiple things:
 
@@ -166,6 +204,34 @@ for the following import:
 import { foo } from "jsr:foo@1";
 ```
 
+### Deleting a version
+
+As an exception to [registry immutability](/docs/immutability), a version can be
+deleted shortly after publishing — for example when you published something by
+accident. A version can only be deleted if all of the following are true:
+
+- The version was published less than 24 hours ago.
+- The version has fewer than 10 downloads.
+- No published package depends on the version, unless the dependents' version
+  constraints can also be satisfied by another (non-yanked) version of the
+  package. For example, with versions `1.1.0` and `1.1.1` published and a
+  dependent using `^1.0.0`, either of the two can be deleted (but not both), as
+  the dependent can resolve to the remaining one.
+
+To delete a version, head to the "Versions" tab on the package page and click
+the "Delete" button next to the version. Only scope admins can delete versions.
+
+Deleting a version permanently removes its contents from the registry. Note that
+caches may still serve the version's files for some time after deletion. The
+version number of a deleted version stays reserved: the same version can not be
+published again. If a deleted version was the latest version of the package, the
+latest version is recomputed from the remaining versions.
+
+If you need to remove a version that does not meet these requirements — for
+example because it contains a secret or personal information — please contact us
+at [help@jsr.io](mailto:help@jsr.io). Otherwise, use
+[yanking](#yanking-versions).
+
 ## Documentation
 
 Documentation for a package is automatically generated from the package's source
@@ -178,11 +244,18 @@ how a package's documentation will look on JSR, by running `deno doc --html`
 locally. This will generate HTML files with very similar looking documentation
 to what is shown on the JSR site.
 
-The "Overview" tab on the package page shows the module doc of the default
-entrypoint of the package. If the package does not have a default entrypoint, or
-the default entrypoint does not have a module doc, then the "Overview" tab will
-show the README of the package instead. If no README is present, then the
-"Overview" tab will only show the package outline in the sidebar.
+The content shown on the "Overview" tab is controlled by the **Readme Source**
+setting on the package's "Settings" tab. There are two options:
+
+- **JSDoc (with Readme fallback)** (default): Shows the module doc of the
+  default entrypoint (the `.` export). A module doc is a JSDoc comment at the
+  top of the file that includes the `@module` tag. If the default entrypoint
+  does not have a module doc, the README is shown instead.
+- **Readme**: Always shows the README file, ignoring any module doc on the
+  default entrypoint.
+
+If neither a module doc nor a README is present, the "Overview" tab will only
+show the package outline in the sidebar.
 
 The sidebar at the base of the package page contains links to all exports from
 the default entrypoint of the package, and links to all other entrypoints in the

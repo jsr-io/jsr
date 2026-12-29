@@ -13,13 +13,18 @@ declare global {
 export type PartialBucket = Pick<R2Bucket, "get" | "head">;
 
 export interface WorkerEnv {
-  REGISTRY_API_URL: string;
+  API: Fetcher;
 
-  REGISTRY_FRONTEND_URL: string;
+  // The frontend is a sibling Cloudflare Worker, wired up via a service
+  // binding rather than an HTTP URL so traffic stays inside Cloudflare.
+  FRONTEND: Fetcher;
 
   ROOT_DOMAIN: string;
   API_DOMAIN: string;
   NPM_DOMAIN: string;
+
+  FALLBACK_ROOT_URL?: string;
+  FALLBACK_NPM_URL?: string;
 
   DOWNLOADS?: AnalyticsEngineDataset;
   NPM_BUCKET: PartialBucket;

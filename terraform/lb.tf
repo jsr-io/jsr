@@ -11,11 +11,16 @@ resource "cloudflare_workers_script" "jsr_lb" {
   main_module = "worker.js"
 
   observability = {
-    enabled            = true
+    enabled = true
     logs = {
       enabled            = true
-      invocation_logs    = true
-      head_sampling_rate = 0.01
+      invocation_logs    = false
+      head_sampling_rate = 1
+      persist            = true
+    }
+    traces = {
+      enabled            = true
+      head_sampling_rate = 1
       persist            = true
     }
   }
@@ -29,7 +34,7 @@ resource "cloudflare_workers_script" "jsr_lb" {
       type        = "r2_bucket"
       name        = "MODULES_BUCKET"
       bucket_name = cloudflare_r2_bucket.modules.name
-    }, {
+      }, {
       type        = "r2_bucket"
       name        = "NPM_BUCKET"
       bucket_name = cloudflare_r2_bucket.npm.name
@@ -46,14 +51,24 @@ resource "cloudflare_workers_script" "jsr_lb" {
       name = "NPM_DOMAIN"
       text = local.npm_domain
       }, {
-      type = "secret_text"
-      name = "REGISTRY_API_URL"
-      text = google_cloud_run_v2_service.registry_api.uri
+      type    = "service"
+      name    = "API"
+      service = cloudflare_worker.jsr_api.name
       }, {
-      type = "secret_text"
-      name = "REGISTRY_FRONTEND_URL"
-      text = google_cloud_run_v2_service.registry_frontend["us-central1"].uri
+      # Service binding to the frontend Worker. Terraform uploads new
+      # versions via `cloudflare_worker_version.jsr_frontend` and
+      # promotes them via `cloudflare_workers_deployment.jsr_frontend`;
+      # the `depends_on` below makes the LB binding wait for the
+      # promotion so the LB never references an un-promoted version.
+      type    = "service"
+      name    = "FRONTEND"
+      service = "${var.gcp_project}-jsr-frontend"
     }
+  ]
+
+  depends_on = [
+    cloudflare_workers_deployment.jsr_frontend,
+    cloudflare_workers_deployment.jsr_api,
   ]
 
   lifecycle {

@@ -1,7 +1,12 @@
 // Copyright 2024 the JSR authors. All rights reserved. MIT license.
 
 import type { WorkerEnv } from "./types.ts";
-import { proxyToCloudRun, proxyToR2 } from "./proxy.ts";
+import {
+  type ExecutionCtx,
+  isBucketCachePath,
+  proxyToBackend,
+  proxyToR2,
+} from "./proxy.ts";
 import {
   handleCORSPreflight,
   isCORSPreflight,
@@ -22,9 +27,10 @@ export default {
   async fetch(
     request: Request,
     env: WorkerEnv,
+    ctx: ExecutionCtx,
   ): Promise<Response> {
     try {
-      const response = await route(request, env);
+      const response = await route(request, env, ctx);
       return response;
     } catch (error) {
       console.error("LB error:", error);
@@ -42,16 +48,30 @@ export default {
 export async function route(
   request: Request,
   env: WorkerEnv,
+  ctx?: ExecutionCtx,
 ): Promise<Response> {
   const url = new URL(request.url);
   const hostname = url.hostname.toLowerCase();
 
+  // Reserved namespace the lb keys its own bucket cache entries under (see
+  // BUCKET_CACHE_PREFIX). Nothing is served from here; rejecting it up front —
+  // before any backend, and before any cache read or write — keeps a crafted
+  // request from planting a response under, or reading, a bucket cache key.
+  if (isBucketCachePath(url.pathname)) {
+    return new Response("404 - Not Found", {
+      status: 404,
+      headers: {
+        "Content-Type": "text/plain",
+      },
+    });
+  }
+
   if (hostname === env.API_DOMAIN) {
-    return await handleAPIRequest(request, env);
+    return await handleAPIRequest(request, env, true, ctx);
   } else if (hostname === env.NPM_DOMAIN) {
-    return await handleNPMRequest(request, env);
+    return await handleNPMRequest(request, env, ctx);
   } else if (hostname === env.ROOT_DOMAIN) {
-    return await handleRootRequest(request, env);
+    return await handleRootRequest(request, env, ctx);
   } else {
     return new Response(`Unknown hostname: ${hostname}`, {
       status: 404,
@@ -66,15 +86,17 @@ export async function handleAPIRequest(
   request: Request,
   env: WorkerEnv,
   rewritePath: boolean = true,
+  ctx?: ExecutionCtx,
 ): Promise<Response> {
   if (isCORSPreflight(request)) {
     return handleCORSPreflight(API);
   }
 
-  const response = await proxyToCloudRun(
+  const response = await proxyToBackend(
     request,
-    env.REGISTRY_API_URL,
+    env.API,
     rewritePath ? (path) => `/api${path}` : undefined,
+    ctx,
   );
 
   setSecurityHeaders(response, API);
@@ -89,6 +111,7 @@ export async function handleAPIRequest(
 export async function handleNPMRequest(
   request: Request,
   env: WorkerEnv,
+  ctx?: ExecutionCtx,
 ): Promise<Response> {
   if (isCORSPreflight(request)) {
     return handleCORSPreflight(NPM);
@@ -104,6 +127,8 @@ export async function handleNPMRequest(
       }
       return path;
     },
+    ctx,
+    env.FALLBACK_NPM_URL,
   );
 
   setSecurityHeaders(response, NPM);
@@ -113,15 +138,16 @@ export async function handleNPMRequest(
   });
 
   if ((response.ok || response.status === 304) && request.method === "GET") {
-    trackNPMDownload(url.pathname, env);
+    trackNPMDownload(url.pathname, request.headers.get("User-Agent"), env);
   }
 
   return response;
 }
 
 /**
- * By default, requests to jsr.io are proxied to the frontend hosted on Cloud
- * Run.
+ * By default, requests to jsr.io are proxied to the frontend, which runs
+ * as its own Cloudflare Worker bound here via the `FRONTEND` service
+ * binding.
  *
  * GET or HEAD requests to jsr.io/@* are routed to the modules bucket if they
  * do no have an 'Accept' header that starts with 'text/html' and either:
@@ -154,22 +180,23 @@ export async function handleNPMRequest(
 export async function handleRootRequest(
   request: Request,
   env: WorkerEnv,
+  ctx?: ExecutionCtx,
 ): Promise<Response> {
   const url = new URL(request.url);
   const path = url.pathname;
 
   if (isAPIRoute(path)) {
-    return await handleAPIRequest(request, env, false);
+    return await handleAPIRequest(request, env, false, ctx);
   } else if (isBot(request)) {
-    return await handleFrontendRoute(request, env, true);
+    return await handleFrontendRoute(request, env, true, ctx);
   } else if (path.startsWith("/@")) {
     if (canAccessModuleFile(request) && isModuleFilePath(path)) {
-      return await handleModuleFileRoute(request, env);
+      return await handleModuleFileRoute(request, env, ctx);
     } else {
-      return await handleFrontendRoute(request, env, false);
+      return await handleFrontendRoute(request, env, false, ctx);
     }
   } else {
-    return await handleFrontendRoute(request, env, false);
+    return await handleFrontendRoute(request, env, false, ctx);
   }
 }
 
@@ -220,8 +247,15 @@ async function handleFrontendRoute(
   request: Request,
   env: WorkerEnv,
   isBot: boolean,
+  ctx?: ExecutionCtx,
 ): Promise<Response> {
-  const response = await proxyToCloudRun(request, env.REGISTRY_FRONTEND_URL);
+  const response = await proxyToBackend(
+    request,
+    env.FRONTEND,
+    undefined,
+    ctx,
+    true,
+  );
 
   setSecurityHeaders(response, FRONTEND);
   setDebugHeaders(response, {
@@ -232,14 +266,29 @@ async function handleFrontendRoute(
   return response;
 }
 
+/**
+ * Serves module files out of the modules bucket, falling back to
+ * `FALLBACK_ROOT_URL` for artifacts this instance does not host.
+ *
+ * The fallback is deliberately limited to artifacts: a package resolved from
+ * the fallback at publish time is *linked*, not mirrored, so the API
+ * (`/api/scopes/…`, package/version metadata, search) still 404s for it and the
+ * frontend links out to the fallback registry instead of rendering a local
+ * page. Do not "fix" that by wiring the fallback into the API routes — a
+ * package this registry does not have must not appear to be one it does.
+ */
 async function handleModuleFileRoute(
   request: Request,
   env: WorkerEnv,
+  ctx?: ExecutionCtx,
 ): Promise<Response> {
   const url = new URL(request.url);
   const response = await proxyToR2(
     request,
     env.MODULES_BUCKET,
+    undefined,
+    ctx,
+    env.FALLBACK_ROOT_URL,
   );
 
   setSecurityHeaders(response, MODULES);
@@ -249,7 +298,7 @@ async function handleModuleFileRoute(
   });
 
   if ((response.ok || response.status === 304) && request.method === "GET") {
-    trackJSRDownload(url.pathname, env);
+    trackJSRDownload(url.pathname, request.headers.get("User-Agent"), env);
   }
 
   return response;

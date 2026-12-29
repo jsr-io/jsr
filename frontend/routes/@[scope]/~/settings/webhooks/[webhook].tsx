@@ -6,7 +6,7 @@ import { ScopeNav } from "../../../(_components)/ScopeNav.tsx";
 import { WebhookEdit } from "../../../../../islands/WebhookEdit.tsx";
 import {
   FullScope,
-  WebhookDelivery,
+  WebhookDeliverySummary,
   WebhookEndpoint,
 } from "../../../../../utils/api_types.ts";
 import { scopeDataWithMember } from "../../../../../utils/data.ts";
@@ -56,7 +56,7 @@ export const handler = define.handlers({
       ctx.state.api.get<WebhookEndpoint>(
         path`/scopes/${ctx.params.scope}/webhooks/${ctx.params.webhook}`,
       ),
-      ctx.state.api.get<WebhookDelivery[]>(
+      ctx.state.api.get<WebhookDeliverySummary[]>(
         path`/scopes/${ctx.params.scope}/webhooks/${ctx.params.webhook}/deliveries`,
       ),
     ]);
