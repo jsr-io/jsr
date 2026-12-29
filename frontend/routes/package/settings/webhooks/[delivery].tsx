@@ -33,17 +33,19 @@ export default define.page<typeof handler>(function ScopeSettingsPage(
         latestVersion={data.package.latestVersion}
       />
 
-      <div class="flex items-center justify-between mt-8">
-        <h2 class="text-lg sm:text-xl font-semibold">Delivery Details</h2>
-        <WebhookRedeliverButton
-          scope={data.package.scope}
-          package={data.package.name}
-          webhookId={data.webhook.id}
-          deliveryId={data.webhookDelivery.id}
-        />
-      </div>
-
-      <WebhookDelivery delivery={data.webhookDelivery} />
+      <WebhookDelivery
+        delivery={data.webhookDelivery}
+        webhook={data.webhook}
+        backHref={`/@${data.package.scope}/${data.package.name}/settings/webhooks/${data.webhook.id}`}
+        actions={
+          <WebhookRedeliverButton
+            scope={data.package.scope}
+            package={data.package.name}
+            webhookId={data.webhook.id}
+            deliveryId={data.webhookDelivery.id}
+          />
+        }
+      />
     </div>
   );
 });
