@@ -16,9 +16,11 @@ use deno_ast::oxc::ast_visit::VisitMut;
 use deno_ast::oxc::ast_visit::walk;
 use deno_ast::oxc::ast_visit::walk_mut;
 use deno_ast::oxc::str::JSStr;
+use deno_ast::oxc::str::Str;
 
 use super::specifiers::RewriteKind;
 use super::specifiers::SpecifierRewriter;
+use super::specifiers::rewrite_template_prefix;
 
 pub struct ImportRewriteTransformer<'a, 'r> {
   pub allocator: &'a Allocator,
@@ -75,8 +77,28 @@ impl<'a> VisitMut<'a> for ImportRewriteTransformer<'a, '_> {
   // callee; oxc has a dedicated node for it.
   fn visit_import_expression(&mut self, node: &mut ImportExpression<'a>) {
     walk_mut::walk_import_expression(self, node);
-    if let Expression::StringLiteral(lit) = &mut node.source {
-      self.rewrite_lit(lit, self.kind);
+    match &mut node.source {
+      Expression::StringLiteral(lit) => self.rewrite_lit(lit, self.kind),
+      // `import(`jsr:@std/path@^1/${name}`)`: rewrite the static prefix. A
+      // template without expressions is rewritten like a string.
+      Expression::TemplateLiteral(tpl) => {
+        let has_expressions = !tpl.expressions.is_empty();
+        if let Some(quasi) = tpl.quasis.first_mut()
+          && let Some(value) = quasi.value.cooked.and_then(|c| c.as_str())
+        {
+          let rewritten = if has_expressions {
+            rewrite_template_prefix(value)
+          } else {
+            self.specifier_rewriter.rewrite(value, self.kind)
+          };
+          if let Some(rewritten) = rewritten {
+            quasi.value.raw = Str::from_str_in(&rewritten, &self.allocator);
+            quasi.value.cooked =
+              Some(JSStr::from_str_in(&rewritten, &self.allocator));
+          }
+        }
+      }
+      _ => {}
     }
   }
 

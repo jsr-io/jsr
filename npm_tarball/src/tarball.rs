@@ -18,6 +18,7 @@ use deno_graph::Position;
 use deno_graph::PositionRange;
 use deno_graph::Resolution;
 use deno_graph::analysis::DependencyDescriptor;
+use deno_graph::analysis::DynamicTemplatePart;
 use deno_graph::analysis::ModuleInfo;
 use deno_graph::ast::EsParser;
 use deno_graph::ast::ParseOptions;
@@ -27,11 +28,12 @@ use deno_semver::package::PackageReqReference;
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use futures::StreamExt;
-use futures::TryStreamExt;
 use indexmap::IndexMap;
 use serde::Serialize;
 use sha2::Digest;
 
+use crate::emit::JSX_IMPORT_SOURCE_PRAGMA;
+use crate::emit::rewrite_jsx_import_source_comments;
 use crate::emit::transpile_to_dts;
 use crate::emit::transpile_to_js;
 use crate::import_transform::ImportMetaResolveCollector;
@@ -42,6 +44,8 @@ use crate::specifiers::follow_specifier;
 use crate::specifiers::jsr_to_npm_package_name;
 use crate::specifiers::relative_import_specifier;
 use crate::specifiers::rewrite_file_specifier;
+use crate::specifiers::rewrite_npm_and_jsr_specifier;
+use crate::specifiers::rewrite_template_prefix;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DependencyKind {
@@ -73,7 +77,7 @@ pub trait PackageFiles {
 
   /// Reads a file. It's only called for files that aren't replaced by
   /// generated ones.
-  async fn read(&self, path: &str) -> Result<Vec<u8>, anyhow::Error>;
+  async fn read(&self, path: &str) -> Result<Cow<'_, [u8]>, anyhow::Error>;
 }
 
 impl PackageFiles for HashMap<String, Vec<u8>> {
@@ -81,10 +85,10 @@ impl PackageFiles for HashMap<String, Vec<u8>> {
     self.keys().map(String::as_str)
   }
 
-  async fn read(&self, path: &str) -> Result<Vec<u8>, anyhow::Error> {
+  async fn read(&self, path: &str) -> Result<Cow<'_, [u8]>, anyhow::Error> {
     self
       .get(path)
-      .cloned()
+      .map(|bytes| Cow::Borrowed(bytes.as_slice()))
       .ok_or_else(|| anyhow::anyhow!("file missing: {path}"))
   }
 }
@@ -163,7 +167,6 @@ pub async fn create_npm_tarball<'a>(
   let npm_dependencies =
     create_npm_dependencies(dependencies.map(Cow::Borrowed))?;
 
-  let mut package_files = IndexMap::new();
   let mut to_be_rewritten = vec![];
 
   // Mapping of original specifiers in the module graph to where one can find
@@ -233,138 +236,50 @@ pub async fn create_npm_tarball<'a>(
     to_be_rewritten.push(js);
   }
 
+  let mut outputs = IndexMap::new();
   for js in to_be_rewritten {
     match js.media_type {
       MediaType::JavaScript | MediaType::Mjs => {
-        let allocator = Allocator::default();
-        let parsed_source = parse(&allocator, parser, js)?;
-        let module_info = ParserModuleAnalyzer::module_info(&parsed_source);
-        let specifier_rewriter = SpecifierRewriter {
-          base_specifier: &js.specifier,
-          module_specifier: &js.specifier,
-          source_rewrites: &source_rewrites,
-          declaration_rewrites: &declaration_rewrites,
-          dependencies: &js.dependencies,
-        };
-        let rewritten = rewrite_specifiers(
-          &parsed_source,
-          &module_info,
-          specifier_rewriter,
-          RewriteKind::Source,
+        outputs.insert(
+          js.specifier.path().to_owned(),
+          Output::Rewritten(js, RewriteKind::Source),
         );
-        package_files
-          .insert(js.specifier.path().to_owned(), rewritten.into_bytes());
       }
       MediaType::Dts | MediaType::Dmts => {
-        let allocator = Allocator::default();
-        let parsed_source = parse(&allocator, parser, js)?;
-        let module_info = ParserModuleAnalyzer::module_info(&parsed_source);
-        let specifier_rewriter = SpecifierRewriter {
-          base_specifier: &js.specifier,
-          module_specifier: &js.specifier,
-          source_rewrites: &source_rewrites,
-          declaration_rewrites: &declaration_rewrites,
-          dependencies: &js.dependencies,
-        };
-        let rewritten = rewrite_specifiers(
-          &parsed_source,
-          &module_info,
-          specifier_rewriter,
-          RewriteKind::Declaration,
+        outputs.insert(
+          js.specifier.path().to_owned(),
+          Output::Rewritten(js, RewriteKind::Declaration),
         );
-        package_files
-          .insert(js.specifier.path().to_owned(), rewritten.into_bytes());
       }
       MediaType::Jsx => {
-        let allocator = Allocator::default();
-        let mut parsed_source = parse(&allocator, parser, js)?;
         let source_target = source_rewrites.get(&js.specifier).unwrap();
-        let specifier_rewriter = SpecifierRewriter {
-          base_specifier: source_target,
-          module_specifier: &js.specifier,
-          source_rewrites: &source_rewrites,
-          declaration_rewrites: &declaration_rewrites,
-          dependencies: &js.dependencies,
-        };
-        let (source, source_map) = transpile_to_js(
-          &allocator,
-          &mut parsed_source,
-          specifier_rewriter,
-          source_target,
-          transpile_options,
-          source_maps,
-        )?;
-        package_files.insert(source_target.path().to_owned(), source);
-        if let Some(source_map) = source_map {
-          package_files
-            .insert(format!("{}.map", source_target.path()), source_map);
+        outputs.insert(source_target.path().to_owned(), Output::Js(js));
+        if source_maps {
+          outputs
+            .insert(format!("{}.map", source_target.path()), Output::JsMap(js));
         }
       }
       MediaType::TypeScript | MediaType::Mts | MediaType::Tsx => {
-        let allocator = Allocator::default();
-        let mut parsed_source = parse(&allocator, parser, js)?;
-        let module_info = ParserModuleAnalyzer::module_info(&parsed_source);
-        let specifier_rewriter = SpecifierRewriter {
-          base_specifier: &js.specifier,
-          module_specifier: &js.specifier,
-          source_rewrites: &source_rewrites,
-          declaration_rewrites: &declaration_rewrites,
-          dependencies: &js.dependencies,
-        };
-        let rewritten = rewrite_specifiers(
-          &parsed_source,
-          &module_info,
-          specifier_rewriter,
-          RewriteKind::Source,
+        outputs.insert(
+          js.specifier.path().to_owned(),
+          Output::Rewritten(js, RewriteKind::Source),
         );
-        package_files
-          .insert(js.specifier.path().to_owned(), rewritten.into_bytes());
 
         let source_target = source_rewrites.get(&js.specifier).unwrap();
-        let specifier_rewriter = SpecifierRewriter {
-          base_specifier: source_target,
-          module_specifier: &js.specifier,
-          source_rewrites: &source_rewrites,
-          declaration_rewrites: &declaration_rewrites,
-          dependencies: &js.dependencies,
-        };
-        let (source, source_map) = transpile_to_js(
-          &allocator,
-          &mut parsed_source,
-          specifier_rewriter,
-          source_target,
-          transpile_options,
-          source_maps,
-        )?;
-        package_files.insert(source_target.path().to_owned(), source);
-        if let Some(source_map) = source_map {
-          package_files
-            .insert(format!("{}.map", source_target.path()), source_map);
+        outputs.insert(source_target.path().to_owned(), Output::Js(js));
+        if source_maps {
+          outputs
+            .insert(format!("{}.map", source_target.path()), Output::JsMap(js));
         }
 
-        if let Some(fast_check_module) = js.fast_check_module() {
+        if js.fast_check_module().is_some() {
           let declaration_target =
             declaration_rewrites.get(&js.specifier).unwrap();
-          let specifier_rewriter = SpecifierRewriter {
-            base_specifier: declaration_target,
-            module_specifier: &js.specifier,
-            source_rewrites: &source_rewrites,
-            declaration_rewrites: &declaration_rewrites,
-            dependencies: &js.dependencies,
-          };
-          let (declaration, declaration_map) = transpile_to_dts(
-            &js.specifier,
-            fast_check_module,
-            specifier_rewriter,
-            declaration_target,
-            source_maps,
-          )?;
-          package_files
-            .insert(declaration_target.path().to_owned(), declaration);
-          if let Some(declaration_map) = declaration_map {
-            package_files.insert(
+          outputs.insert(declaration_target.path().to_owned(), Output::Dts(js));
+          if source_maps {
+            outputs.insert(
               format!("{}.map", declaration_target.path()),
-              declaration_map,
+              Output::DtsMap(js),
             );
           }
         }
@@ -373,24 +288,15 @@ pub async fn create_npm_tarball<'a>(
     }
   }
 
-  let paths_to_read = files
-    .paths()
-    .filter(|path| !package_files.contains_key(*path))
-    .collect::<Vec<_>>();
-  let read_files = futures::stream::iter(paths_to_read)
-    .map(|path| async move {
-      Ok::<_, anyhow::Error>((path, files.read(path).await?))
-    })
-    .buffer_unordered(64)
-    .try_collect::<Vec<_>>()
-    .await?;
-  for (path, content) in read_files {
-    package_files.insert(path.to_string(), content);
+  for path in files.paths() {
+    if !outputs.contains_key(path) {
+      outputs.insert(path.to_string(), Output::File);
+    }
   }
 
   let npm_exports = create_npm_exports(
     exports,
-    &package_files,
+    |path| outputs.contains_key(path),
     &source_rewrites,
     &declaration_rewrites,
   );
@@ -407,30 +313,70 @@ pub async fn create_npm_tarball<'a>(
   };
 
   let pkg_json_str = serde_json::to_string_pretty(&pkg_json)?;
-  package_files.insert("/package.json".to_string(), pkg_json_str.into());
+  outputs.insert("/package.json".to_string(), Output::PackageJson);
 
-  package_files.sort_keys();
+  outputs.sort_keys();
 
-  let mut tar_gz_bytes = Vec::new();
+  let mut read_files = futures::stream::iter(
+    outputs
+      .iter()
+      .filter(|(_, output)| matches!(output, Output::File))
+      .map(|(path, _)| path.as_str()),
+  )
+  .map(|path| files.read(path))
+  .buffered(64);
+
+  let emitter = Emitter {
+    parser,
+    source_rewrites: &source_rewrites,
+    declaration_rewrites: &declaration_rewrites,
+    transpile_options,
+    source_maps,
+  };
+
+  let mut pending_maps = HashMap::<String, Vec<u8>>::new();
+  let mut entries = Vec::with_capacity(outputs.len());
+  let mut tar_gz_bytes = LinearGrowthWriter(Vec::new());
   let mut gz_encoder =
     GzEncoder::new(&mut tar_gz_bytes, Compression::default());
   let mut tarball = tar::Builder::new(&mut gz_encoder);
-  for (path, content) in package_files.iter() {
-    append_reproducible(&mut tarball, &format!("package{path}"), content)?;
+  for (path, output) in &outputs {
+    let content = match *output {
+      Output::Rewritten(js, kind) => Cow::Owned(emitter.rewrite(js, kind)?),
+      Output::Js(js) | Output::Dts(js) => {
+        let (content, map) = emitter.emit(js, output)?;
+        if let Some(map) = map {
+          let map_path = format!("{path}.map");
+          if outputs
+            .get(&map_path)
+            .is_some_and(|map_output| map_output.is_map_of(output))
+          {
+            pending_maps.insert(map_path, map);
+          }
+        }
+        Cow::Owned(content)
+      }
+      Output::JsMap(js) | Output::DtsMap(js) => {
+        Cow::Owned(match pending_maps.remove(path) {
+          Some(map) => map,
+          None => emitter
+            .emit(js, output)?
+            .1
+            .ok_or_else(|| anyhow::anyhow!("no source map for {path}"))?,
+        })
+      }
+      Output::File => read_files.next().await.unwrap()?,
+      Output::PackageJson => Cow::Borrowed(pkg_json_str.as_bytes()),
+    };
+    append_reproducible(&mut tarball, &format!("package{path}"), &content)?;
+    entries.push(NpmTarballEntry {
+      path: path.clone(),
+      size: content.len(),
+    });
   }
   tarball.into_inner()?;
   gz_encoder.finish()?;
-
-  let entries = package_files
-    .iter()
-    .map(|(path, content)| NpmTarballEntry {
-      path: path.clone(),
-      size: content.len(),
-    })
-    .collect();
-
-  // Free the in-memory file map now that the tarball is built
-  drop(package_files);
+  let LinearGrowthWriter(tar_gz_bytes) = tar_gz_bytes;
 
   let sha1_digest = sha1::Sha1::digest(&tar_gz_bytes);
   let sha1 = format!("{sha1_digest:X}");
@@ -443,6 +389,139 @@ pub async fn create_npm_tarball<'a>(
     sha512,
     entries,
   })
+}
+
+struct LinearGrowthWriter(Vec<u8>);
+
+impl std::io::Write for LinearGrowthWriter {
+  fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+    let available = self.0.capacity() - self.0.len();
+    if available < buf.len() {
+      let step = (self.0.len() / 8).max(1024 * 1024);
+      self.0.reserve_exact(step.max(buf.len()));
+    }
+    self.0.extend_from_slice(buf);
+    Ok(buf.len())
+  }
+
+  fn flush(&mut self) -> std::io::Result<()> {
+    Ok(())
+  }
+}
+
+#[derive(Clone, Copy)]
+enum Output<'a> {
+  Rewritten(&'a JsModule, RewriteKind),
+  Js(&'a JsModule),
+  JsMap(&'a JsModule),
+  Dts(&'a JsModule),
+  DtsMap(&'a JsModule),
+  File,
+  PackageJson,
+}
+
+impl Output<'_> {
+  fn is_map_of(&self, output: &Output) -> bool {
+    match (self, output) {
+      (Output::JsMap(a), Output::Js(b))
+      | (Output::DtsMap(a), Output::Dts(b)) => std::ptr::eq(*a, *b),
+      _ => false,
+    }
+  }
+}
+
+struct Emitter<'a> {
+  parser: &'a dyn EsParser,
+  source_rewrites: &'a HashMap<&'a ModuleSpecifier, ModuleSpecifier>,
+  declaration_rewrites: &'a HashMap<&'a ModuleSpecifier, ModuleSpecifier>,
+  transpile_options: &'a TranspileOptions,
+  source_maps: bool,
+}
+
+impl Emitter<'_> {
+  fn specifier_rewriter<'b>(
+    &'b self,
+    js: &'b JsModule,
+    base_specifier: &'b ModuleSpecifier,
+  ) -> SpecifierRewriter<'b> {
+    SpecifierRewriter {
+      base_specifier,
+      module_specifier: &js.specifier,
+      source_rewrites: self.source_rewrites,
+      declaration_rewrites: self.declaration_rewrites,
+      dependencies: &js.dependencies,
+    }
+  }
+
+  fn rewrite(
+    &self,
+    js: &JsModule,
+    kind: RewriteKind,
+  ) -> Result<Vec<u8>, anyhow::Error> {
+    let allocator = Allocator::default();
+    let parsed_source = parse(&allocator, self.parser, js)?;
+    let module_info = ParserModuleAnalyzer::module_info(&parsed_source);
+    let rewritten = rewrite_specifiers(
+      &parsed_source,
+      &module_info,
+      self.specifier_rewriter(js, &js.specifier),
+      kind,
+    );
+    Ok(rewritten.into_bytes())
+  }
+
+  fn emit(
+    &self,
+    js: &JsModule,
+    output: &Output,
+  ) -> Result<(Vec<u8>, Option<Vec<u8>>), anyhow::Error> {
+    match output {
+      Output::Js(_) | Output::JsMap(_) => {
+        let allocator = Allocator::default();
+        let mut parsed_source = parse(&allocator, self.parser, js)?;
+        // Comments are emitted from the source text, and the JSX transform
+        // reads the import source from it, so rewrite the `@jsxImportSource`
+        // pragmas in the text and parse it again if needed.
+        if js.source.text.contains(JSX_IMPORT_SOURCE_PRAGMA)
+          && let Some(text) = rewrite_jsx_import_source_comments(
+            &parsed_source.program().comments,
+            &js.source.text,
+          )
+        {
+          parsed_source = self.parser.parse_program(
+            &allocator,
+            ParseOptions {
+              specifier: &js.specifier,
+              source: text.into(),
+              media_type: js.media_type,
+              scope_analysis: false,
+            },
+          )?;
+        }
+        let source_target = self.source_rewrites.get(&js.specifier).unwrap();
+        transpile_to_js(
+          &allocator,
+          &mut parsed_source,
+          self.specifier_rewriter(js, source_target),
+          source_target,
+          self.transpile_options,
+          self.source_maps,
+        )
+      }
+      Output::Dts(_) | Output::DtsMap(_) => {
+        let declaration_target =
+          self.declaration_rewrites.get(&js.specifier).unwrap();
+        transpile_to_dts(
+          &js.specifier,
+          js.fast_check_module().unwrap(),
+          self.specifier_rewriter(js, declaration_target),
+          declaration_target,
+          self.source_maps,
+        )
+      }
+      _ => unreachable!(),
+    }
+  }
 }
 
 fn parse<'a>(
@@ -544,7 +623,35 @@ fn rewrite_specifiers(
             add_text_change(&mut text_changes, specifier, &desc.argument_range);
           }
         }
-        deno_graph::analysis::DynamicArgument::Template(_) => {}
+        deno_graph::analysis::DynamicArgument::Template(parts) => {
+          if let [DynamicTemplatePart::String { value: specifier }] =
+            parts.as_slice()
+          {
+            if let Some(specifier) = specifier_rewriter.rewrite(specifier, kind)
+            {
+              add_text_change(
+                &mut text_changes,
+                specifier,
+                &desc.argument_range,
+              );
+            }
+          } else if let Some(DynamicTemplatePart::String { value: prefix }) =
+            parts.first()
+            && let Some(new_text) = rewrite_template_prefix(prefix)
+          {
+            let start = position_to_byte_index(
+              source_text_info,
+              desc.argument_range.start,
+            ) + 1;
+            let end = start + prefix.len();
+            if source_text_info.text_str().get(start..end) == Some(prefix) {
+              text_changes.push(TextChange {
+                new_text,
+                range: start..end,
+              });
+            }
+          }
+        }
         deno_graph::analysis::DynamicArgument::Expr => {}
       },
     }
@@ -611,6 +718,18 @@ fn rewrite_specifiers(
     }
   }
 
+  for s in [
+    &module_info.jsx_import_source,
+    &module_info.jsx_import_source_types,
+  ]
+  .into_iter()
+  .flatten()
+  {
+    if let Some(specifier) = rewrite_npm_and_jsr_specifier(&s.text) {
+      add_text_change(&mut text_changes, specifier, &s.range);
+    }
+  }
+
   if matches!(kind, RewriteKind::Source) {
     let mut collector = ImportMetaResolveCollector::default();
     collector.visit_program(parsed_source.program());
@@ -673,7 +792,7 @@ pub fn create_npm_dependencies<'a>(
 
 fn create_npm_exports<'a>(
   exports: impl Iterator<Item = (&'a str, &'a str)>,
-  package_files: &IndexMap<String, Vec<u8>>,
+  has_file: impl Fn(&str) -> bool,
   source_rewrites: &HashMap<&ModuleSpecifier, ModuleSpecifier>,
   declaration_rewrites: &HashMap<&ModuleSpecifier, ModuleSpecifier>,
 ) -> IndexMap<String, NpmExportConditions> {
@@ -696,7 +815,7 @@ fn create_npm_exports<'a>(
     if let Some(source_specifier) =
       follow_specifier(&specifier, source_rewrites)
       && source_specifier.scheme() == "file"
-      && package_files.contains_key(source_specifier.path())
+      && has_file(source_specifier.path())
     {
       let new_specifier =
         relative_import_specifier(&package_json_specifier, source_specifier);
@@ -706,7 +825,7 @@ fn create_npm_exports<'a>(
     if let Some(types_specifier) =
       follow_specifier(&specifier, declaration_rewrites)
       && types_specifier.scheme() == "file"
-      && package_files.contains_key(types_specifier.path())
+      && has_file(types_specifier.path())
     {
       let new_specifier =
         relative_import_specifier(&package_json_specifier, types_specifier);

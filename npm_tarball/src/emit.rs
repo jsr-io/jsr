@@ -12,8 +12,11 @@ use deno_ast::ParsedSource;
 use deno_ast::SourceMapOption;
 use deno_ast::TranspileModuleOptions;
 use deno_ast::TranspileOptions;
+use deno_ast::TextChange;
+use deno_ast::apply_text_changes;
 use deno_ast::emit;
 use deno_ast::oxc::allocator::Allocator;
+use deno_ast::oxc::ast::ast::Comment;
 use deno_ast::oxc::ast_visit::VisitMut;
 use deno_ast::oxc::sourcemap::SourceMap;
 use deno_graph::FastCheckTypeModule;
@@ -21,6 +24,7 @@ use url::Url;
 
 use crate::import_transform::ImportRewriteTransformer;
 use crate::specifiers::relative_import_specifier;
+use crate::specifiers::rewrite_jsx_import_source_pragmas;
 
 use super::specifiers::RewriteKind;
 use super::specifiers::SpecifierRewriter;
@@ -92,19 +96,35 @@ pub fn transpile_to_dts(
 
   // deno_graph only hands out the emitted text of the declaration file, so
   // parse it again to rewrite the specifiers in it.
+  fn parse<'a>(
+    allocator: &'a Allocator,
+    specifier: &Url,
+    text: &std::sync::Arc<str>,
+  ) -> Result<ParsedSource<'a>, deno_ast::ParseDiagnostic> {
+    deno_ast::parse_module(
+      allocator,
+      ParseParams {
+        specifier: specifier.clone(),
+        text: text.clone(),
+        media_type: MediaType::Dts,
+        capture_tokens: false,
+        scope_analysis: false,
+        maybe_source_type: None,
+      },
+    )
+  }
+  let mut text: std::sync::Arc<str> = dts.program_text.as_str().into();
+  if text.contains(JSX_IMPORT_SOURCE_PRAGMA) {
+    let allocator = Allocator::default();
+    let parsed = parse(&allocator, target_specifier, &text)?;
+    if let Some(rewritten) =
+      rewrite_jsx_import_source_comments(&parsed.program().comments, &text)
+    {
+      text = rewritten.into();
+    }
+  }
   let allocator = Allocator::default();
-  let text: std::sync::Arc<str> = dts.program_text.as_str().into();
-  let mut parsed = deno_ast::parse_module(
-    &allocator,
-    ParseParams {
-      specifier: target_specifier.clone(),
-      text: text.clone(),
-      media_type: MediaType::Dts,
-      capture_tokens: false,
-      scope_analysis: false,
-      maybe_source_type: None,
-    },
-  )?;
+  let mut parsed = parse(&allocator, target_specifier, &text)?;
 
   let mut import_rewrite_transformer = ImportRewriteTransformer {
     allocator: &allocator,
@@ -122,6 +142,38 @@ pub fn transpile_to_dts(
       Some(compose_source_maps(&source_map, &dts.source_map)?);
   }
   finish_emit(emitted, basename, &file_name)
+}
+
+/// Cheap check for whether a text may contain a pragma that
+/// [`rewrite_jsx_import_source_comments`] rewrites.
+pub const JSX_IMPORT_SOURCE_PRAGMA: &str = "@jsxImportSource";
+
+/// Rewrites the `jsr:` and `npm:` specifiers of `@jsxImportSource` and
+/// `@jsxImportSourceTypes` pragmas in the given comments of `text`, returning
+/// the new text if anything changed.
+///
+/// oxc emits comments straight from the source text (and reads the JSX import
+/// source from it), so the pragmas have to be rewritten in the text itself,
+/// which then has to be parsed again.
+pub fn rewrite_jsx_import_source_comments(
+  comments: &[Comment],
+  text: &str,
+) -> Option<String> {
+  let text_changes = comments
+    .iter()
+    .filter_map(|comment| {
+      let span = comment.content_span();
+      let range = span.start as usize..span.end as usize;
+      let new_text =
+        rewrite_jsx_import_source_pragmas(text.get(range.clone())?)?;
+      Some(TextChange { range, new_text })
+    })
+    .collect::<Vec<_>>();
+  if text_changes.is_empty() {
+    None
+  } else {
+    Some(apply_text_changes(text, text_changes))
+  }
 }
 
 /// Composes `generated` (a map from the emitted code to some intermediate

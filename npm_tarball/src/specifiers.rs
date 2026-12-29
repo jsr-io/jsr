@@ -197,6 +197,47 @@ pub fn rewrite_npm_and_jsr_specifier(specifier: &str) -> Option<String> {
   }
 }
 
+pub fn rewrite_template_prefix(prefix: &str) -> Option<String> {
+  let package = prefix.strip_suffix('/')?;
+  rewrite_npm_and_jsr_specifier(package)
+    .map(|rewritten| format!("{rewritten}/"))
+}
+
+pub fn rewrite_jsx_import_source_pragmas(comment: &str) -> Option<String> {
+  const PRAGMA: &str = "@jsxImportSource";
+  let mut result = String::with_capacity(comment.len());
+  let mut rest = comment;
+  let mut changed = false;
+  while let Some(index) = rest.find(PRAGMA) {
+    let mut end = index + PRAGMA.len();
+    if rest[end..].starts_with("Types") {
+      end += "Types".len();
+    }
+    let after = &rest[end..];
+    let value = after.trim_start();
+    if value.len() == after.len() {
+      result.push_str(&rest[..end]);
+      rest = after;
+      continue;
+    }
+    let value_start = end + (after.len() - value.len());
+    let value_end =
+      value_start + value.find(char::is_whitespace).unwrap_or(value.len());
+    result.push_str(&rest[..value_start]);
+    let specifier = &rest[value_start..value_end];
+    match rewrite_npm_and_jsr_specifier(specifier) {
+      Some(rewritten) => {
+        result.push_str(&rewritten);
+        changed = true;
+      }
+      None => result.push_str(specifier),
+    }
+    rest = &rest[value_end..];
+  }
+  result.push_str(rest);
+  changed.then_some(result)
+}
+
 pub enum Extension {
   Js,
   Dts,
