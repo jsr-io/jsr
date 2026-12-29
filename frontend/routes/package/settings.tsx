@@ -1,5 +1,6 @@
 // Copyright 2024 the JSR authors. All rights reserved. MIT license.
 import { HttpError, RouteConfig } from "fresh";
+import { asset } from "fresh/runtime";
 import type { Package, RuntimeCompat } from "../../utils/api_types.ts";
 import { assertOk, path } from "../../utils/api.ts";
 import { define } from "../../util.ts";
@@ -165,11 +166,12 @@ function RuntimeCompatEditor(props: { runtimeCompat: RuntimeCompat }) {
       </div>
 
       <div class="max-w-6xl grid md:grid-cols-2 xl:grid-cols-3 gap-8">
-        {RUNTIME_COMPAT_KEYS.map(([key, name]) => (
+        {RUNTIME_COMPAT_KEYS.map(([key, name, icon]) => (
           <RuntimeCompatEditorItem
             key={key}
             id={key}
             name={name}
+            icon={icon}
             value={props.runtimeCompat[key]}
           />
         ))}
@@ -187,9 +189,10 @@ function RuntimeCompatEditor(props: { runtimeCompat: RuntimeCompat }) {
   );
 }
 
-function RuntimeCompatEditorItem({ name, id, value }: {
+function RuntimeCompatEditorItem({ name, id, icon, value }: {
   name: string;
   id: keyof RuntimeCompat;
+  icon: string;
   value: boolean | undefined;
 }) {
   const options = [
@@ -200,13 +203,13 @@ function RuntimeCompatEditorItem({ name, id, value }: {
 
   return (
     <fieldset>
-      <legend class="text-secondary font-bold">{name}</legend>
-      <div class="mt-1 inline-flex input-container divide-x divide-jsr-cyan-900/30 dark:divide-jsr-gray-600">
+      <legend class="flex items-center gap-2 font-bold">
+        <img src={asset(icon)} alt="" class="h-5 w-auto" draggable={false} />
+        {name}
+      </legend>
+      <div class="mt-2 inline-flex overflow-hidden input-container divide-x divide-jsr-cyan-900/30 dark:divide-jsr-gray-600">
         {options.map(([option, label, checked]) => (
-          <label
-            key={option}
-            class="cursor-pointer first:rounded-l-md last:rounded-r-md"
-          >
+          <label key={option} class="cursor-pointer select-none">
             <input
               class="peer sr-only"
               type="radio"
@@ -214,7 +217,10 @@ function RuntimeCompatEditorItem({ name, id, value }: {
               value={option}
               checked={checked}
             />
-            <span class="block rounded-[inherit] px-2 py-1.5 text-sm font-medium text-primary hover:bg-jsr-gray-50 dark:hover:bg-jsr-gray-950 peer-checked:bg-jsr-cyan-100 dark:peer-checked:bg-jsr-cyan-950 peer-checked:underline peer-focus-visible:outline-2 peer-focus-visible:outline-offset-2 peer-focus-visible:outline-jsr-cyan-700 dark:peer-focus-visible:outline-cyan-400">
+            <span
+              class="nav-item-text px-3 py-2 text-sm leading-none hover:bg-jsr-cyan-50 dark:hover:bg-jsr-cyan peer-checked:bg-jsr-cyan-200 dark:peer-checked:bg-jsr-cyan-800 peer-checked:text-jsr-cyan-950 dark:peer-checked:text-white peer-checked:font-bold peer-focus-visible:ring-2 ring-inset ring-jsr-cyan-700 dark:ring-cyan-500"
+              data-text={label}
+            >
               {label}
             </span>
           </label>
