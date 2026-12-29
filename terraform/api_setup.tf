@@ -2,9 +2,8 @@
 
 // Migrates the database and upserts the service account token
 // (`registry_api setup`), from the machine running terraform, whenever the
-// worker version or migrations change. The workers depend on this, so a new
-// version only starts serving once the schema is migrated; nothing sets up
-// on its own (`--setup=false`).
+// worker version, binary or migrations change. The workers depend on this, so
+// a new version only starts serving once the schema is migrated.
 
 resource "terraform_data" "api_setup" {
   triggers_replace = [
@@ -16,6 +15,7 @@ resource "terraform_data" "api_setup" {
       for f in fileset("${path.module}/../shared/migrations", "**") :
       "${f}:${filesha1("${path.module}/../shared/migrations/${f}")}"
     ])),
+    filesha1("${path.module}/../target/release/registry_api"),
   ]
 
   provisioner "local-exec" {

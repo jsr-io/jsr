@@ -41,12 +41,6 @@ resource "google_project_service" "service_sqladmin" {
   disable_on_destroy = false
 }
 
-resource "google_project_service" "service_cloudtrace" {
-  project            = var.gcp_project
-  service            = "cloudtrace.googleapis.com"
-  disable_on_destroy = false
-}
-
 resource "google_project_service" "service_bigquery" {
   project            = var.gcp_project
   service            = "bigquery.googleapis.com"
