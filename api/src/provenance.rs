@@ -1,5 +1,5 @@
 // Copyright 2024 the JSR authors. All rights reserved. MIT license.
-use anyhow::{Result, bail};
+use anyhow::Result;
 use base64::Engine as _;
 use base64::prelude::BASE64_STANDARD;
 use base64::prelude::BASE64_URL_SAFE;
@@ -25,6 +25,18 @@ const GITHUB_ACTIONS_ISSUER: &str =
 /// See <https://github.com/sigstore/fulcio/blob/main/docs/oid-info.md>.
 const FULCIO_OID_ISSUER_V1: &str = "1.3.6.1.4.1.57264.1.1";
 const FULCIO_OID_ISSUER_V2: &str = "1.3.6.1.4.1.57264.1.8";
+
+#[derive(Debug, thiserror::Error)]
+pub enum ProvenanceError {
+  #[error("{0}")]
+  InvalidBundle(String),
+  #[error(transparent)]
+  Internal(#[from] anyhow::Error),
+}
+
+fn invalid(msg: impl std::fmt::Display) -> ProvenanceError {
+  ProvenanceError::InvalidBundle(msg.to_string())
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -191,9 +203,11 @@ struct RepoIdentity {
 fn verify_certificate_identity(
   cert: &x509_parser::certificate::X509Certificate,
   now: ASN1Time,
-) -> Result<RepoIdentity> {
+) -> Result<RepoIdentity, ProvenanceError> {
   if !cert.validity().is_valid_at(now) {
-    bail!("provenance certificate is expired or not yet valid");
+    return Err(invalid(
+      "provenance certificate is expired or not yet valid",
+    ));
   }
 
   // The certificate must have been issued to a GitHub Actions OIDC identity.
@@ -203,14 +217,19 @@ fn verify_certificate_identity(
       && find_subslice(ext.value, GITHUB_ACTIONS_ISSUER.as_bytes())
   });
   if !has_github_issuer {
-    bail!("provenance certificate was not issued to GitHub Actions");
+    return Err(invalid(
+      "provenance certificate was not issued to GitHub Actions",
+    ));
   }
 
   // The SAN encodes the signing workflow identity as a URI such as
   // `https://github.com/<owner>/<repo>/.github/workflows/<file>@<ref>`.
   let san = cert
-    .subject_alternative_name()?
-    .ok_or_else(|| anyhow::anyhow!("provenance certificate has no SAN"))?;
+    .subject_alternative_name()
+    .map_err(|e| {
+      invalid(format!("provenance certificate SAN is invalid: {e}"))
+    })?
+    .ok_or_else(|| invalid("provenance certificate has no SAN"))?;
   for name in &san.value.general_names {
     if let GeneralName::URI(uri) = name
       && let Some(repo) = parse_github_repo(uri)
@@ -218,7 +237,9 @@ fn verify_certificate_identity(
       return Ok(repo);
     }
   }
-  bail!("provenance certificate SAN is not a github.com workflow identity")
+  Err(invalid(
+    "provenance certificate SAN is not a github.com workflow identity",
+  ))
 }
 
 /// Parse `https://github.com/<owner>/<repo>/...` into its owner and repo.
@@ -281,7 +302,7 @@ pub fn verify(
   expected_repo: Option<(String, String)>,
   expected_manifest_digest: &str,
   bundle: ProvenanceBundle,
-) -> Result<String> {
+) -> Result<String, ProvenanceError> {
   verify_at(
     subject_name,
     expected_repo,
@@ -301,21 +322,35 @@ fn verify_at(
   expected_manifest_digest: &str,
   bundle: ProvenanceBundle,
   now: ASN1Time,
-) -> Result<String> {
+) -> Result<String, ProvenanceError> {
   let key = &bundle
     .verification_material
     .content
     .x509_certificate_chain
     .certificates[0]
     .raw_bytes;
-  let (_, pem) = parse_x509_pem(key.as_bytes())?;
-  let (_, x509) = parse_x509_certificate(&pem.contents)?;
+  let (_, pem) = parse_x509_pem(key.as_bytes()).map_err(|e| {
+    invalid(format!("provenance certificate is not valid PEM: {e}"))
+  })?;
+  let (_, x509) = parse_x509_certificate(&pem.contents).map_err(|e| {
+    invalid(format!(
+      "provenance certificate is not a valid X.509 certificate: {e}"
+    ))
+  })?;
 
-  let (_, fulcio_pem) = parse_x509_pem(FULCIO_CERT)?;
-  let (_, fulcio) = parse_x509_certificate(&fulcio_pem.contents)?;
+  let (_, fulcio_pem) =
+    parse_x509_pem(FULCIO_CERT).map_err(anyhow::Error::from)?;
+  let (_, fulcio) = parse_x509_certificate(&fulcio_pem.contents)
+    .map_err(anyhow::Error::from)?;
 
   // 1. The signing certificate must be issued by the Fulcio intermediate.
-  x509.verify_signature(Some(fulcio.public_key()))?;
+  x509
+    .verify_signature(Some(fulcio.public_key()))
+    .map_err(|e| {
+      invalid(format!(
+        "provenance certificate was not issued by Fulcio: {e}"
+      ))
+    })?;
 
   // 2. The signing certificate must be a GitHub Actions identity, optionally
   //    matching the repository linked to the package.
@@ -324,51 +359,60 @@ fn verify_at(
     && (!owner.eq_ignore_ascii_case(&repo.owner)
       || !name.eq_ignore_ascii_case(&repo.name))
   {
-    bail!(
+    return Err(invalid(format!(
       "provenance certificate identity {}/{} does not match the package's linked repository {}/{}",
-      repo.owner,
-      repo.name,
-      owner,
-      name
-    );
+      repo.owner, repo.name, owner, name
+    )));
   }
 
   // 3. The DSSE envelope signature must verify against the certificate's key.
   //    Until this passes, the payload is attacker-controlled and untrusted.
   let envelope = &bundle.content.dsse_envelope;
-  let payload = decode_base64(&envelope.payload)?;
-  let signature = decode_base64(&envelope.signatures[0].sig)?;
+  let payload = decode_base64(&envelope.payload).map_err(|e| {
+    invalid(format!("provenance DSSE payload is not valid base64: {e}"))
+  })?;
+  let signature = decode_base64(&envelope.signatures[0].sig).map_err(|e| {
+    invalid(format!(
+      "provenance DSSE signature is not valid base64: {e}"
+    ))
+  })?;
   let pae = dsse_pae(&envelope.payload_type, &payload);
-  let ec_point = match x509.public_key().parsed()? {
+  let ec_point = match x509.public_key().parsed().map_err(|e| {
+    invalid(format!("provenance certificate public key is invalid: {e}"))
+  })? {
     PublicKey::EC(ec) => ec.data().to_vec(),
-    _ => bail!("provenance certificate does not use an EC key"),
+    _ => {
+      return Err(invalid("provenance certificate does not use an EC key"));
+    }
   };
   if !verify_ecdsa_p256(&ec_point, &pae, &signature) {
-    bail!("provenance DSSE signature verification failed");
+    return Err(invalid("provenance DSSE signature verification failed"));
   }
 
   // 4. The (now trusted) payload must attest exactly this package version.
-  let subject =
-    match serde_json::from_slice::<ProvenanceAttestation>(&payload)?.subject {
-      ProvenanceAttestationSubject::Subjects(subjects) => {
-        if subjects.len() != 1 {
-          bail!("Invalid subject");
-        }
-        subjects.into_iter().next().unwrap()
+  let attestation = serde_json::from_slice::<ProvenanceAttestation>(&payload)
+    .map_err(|e| {
+    invalid(format!("provenance attestation is malformed: {e}"))
+  })?;
+  let subject = match attestation.subject {
+    ProvenanceAttestationSubject::Subjects(subjects) => {
+      if subjects.len() != 1 {
+        return Err(invalid("Invalid subject"));
       }
-      ProvenanceAttestationSubject::Subject(subject) => subject,
-    };
+      subjects.into_iter().next().unwrap()
+    }
+    ProvenanceAttestationSubject::Subject(subject) => subject,
+  };
   if subject.name != subject_name {
-    bail!("Invalid subject name");
+    return Err(invalid("Invalid subject name"));
   }
 
   // The attested digest must match the manifest actually published.
   if !digest_matches(expected_manifest_digest, &subject.digest.sha256) {
-    bail!(
+    return Err(invalid(format!(
       "Invalid subject digest: attested {}, published manifest is {}",
-      subject.digest.sha256,
-      expected_manifest_digest
-    );
+      subject.digest.sha256, expected_manifest_digest
+    )));
   }
 
   let tls = &bundle.verification_material.tlog_entries[0];
@@ -431,7 +475,7 @@ mod tests {
   fn verify_neat_ai(
     expected_repo: Option<(String, String)>,
     expected_manifest_digest: &str,
-  ) -> Result<String> {
+  ) -> Result<String, ProvenanceError> {
     verify_at(
       "pkg:jsr/@stsoftware/neat-ai@6.2.0".to_string(),
       expected_repo,
@@ -475,6 +519,7 @@ mod tests {
     )
     .unwrap_err();
     assert!(err.to_string().contains("does not match"), "{err}");
+    assert!(matches!(err, ProvenanceError::InvalidBundle(_)), "{err}");
   }
 
   #[test]

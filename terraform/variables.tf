@@ -7,11 +7,6 @@ variable "domain_name" {
   type = string
 }
 
-variable "api_image_id" {
-  description = "the Docker image ID for the API service"
-  type        = string
-}
-
 variable "github_client_id" {
   type = string
 }
@@ -31,6 +26,11 @@ variable "gitlab_client_secret" {
 }
 
 variable "postmark_token" {
+  type      = string
+  sensitive = true
+}
+
+variable "postmark_webhook_password" {
   type      = string
   sensitive = true
 }
@@ -69,38 +69,31 @@ variable "cloudflare_zone_id" {
   type = string
 }
 
-# OTLP/HTTP telemetry export (wired into the API Cloud Run services). Leave empty
-# to disable; set both to point traces and logs at an OTLP/HTTP backend such as
-# Grafana Cloud.
-variable "otlp_endpoint" {
-  description = "Base OTLP/HTTP endpoint, no per-signal path (e.g. Grafana Cloud's https://otlp-gateway-<zone>.grafana.net/otlp). The API appends the signal path itself (/v1/traces for spans, /v1/logs for logs). Empty disables export."
+variable "cloudflare_custom_firewall_ruleset_id" {
+  description = "ID of the zone's existing http_request_firewall_custom entrypoint ruleset, imported into cloudflare_ruleset.custom_firewall. Only used in production."
   type        = string
   default     = ""
 }
 
-variable "otlp_headers" {
-  description = "Headers sent with every OTLP request, OTEL `key=value,key2=value2` format, carrying the backend auth (e.g. `Authorization=Basic <base64>` for Grafana Cloud)."
+variable "cloudflare_ratelimit_ruleset_id" {
+  description = "ID of the zone's existing http_ratelimit entrypoint ruleset, imported into cloudflare_ruleset.ratelimit. Only used in production."
+  type        = string
+  default     = ""
+
+  validation {
+    condition     = can(regex("^([0-9a-f]{32})?$", var.cloudflare_ratelimit_ruleset_id))
+    error_message = "cloudflare_ratelimit_ruleset_id must be a ruleset ID (32 hex digits)."
+  }
+}
+
+variable "e2e_bypass_token" {
+  description = "Value of the `x-jsr-e2e` header that exempts the post-deploy e2e tests from the website bot rules. Empty disables the exemption."
   type        = string
   default     = ""
   sensitive   = true
-}
 
-# Cloudflare Workers Observability exports traces and logs to a "destination"
-# (the OTLP endpoint + auth headers) that is created once per account in the
-# Cloudflare dashboard (Workers & Pages > Observability > Telemetry). The
-# `cloudflare_workers_observability_destination` resource is advertised but not
-# yet implemented in the pinned provider (see cloudflare/terraform-provider-
-# cloudflare#7127), so the destination is dashboard-managed and we only
-# reference it by name here. Leave empty to keep export disabled (Cloudflare
-# still stores traces/logs in its own dashboard).
-variable "cloudflare_otlp_traces_destination" {
-  description = "Name of the Workers Observability destination to export traces to. Empty disables trace export."
-  type        = string
-  default     = ""
-}
-
-variable "cloudflare_otlp_logs_destination" {
-  description = "Name of the Workers Observability destination to export logs to. Empty disables log export."
-  type        = string
-  default     = ""
+  validation {
+    condition     = can(regex("^[A-Za-z0-9]*$", var.e2e_bypass_token))
+    error_message = "e2e_bypass_token may only contain letters and digits."
+  }
 }

@@ -1,24 +1,26 @@
 // Copyright 2024 the JSR authors. All rights reserved. MIT license.
+use crate::router::RequestExt;
+use axum::Router;
+use axum::body::Body;
+use axum::routing::get;
+use axum::routing::post;
 use base64::Engine;
 use chrono::Utc;
-use hyper::Body;
 use hyper::Request;
 use hyper::Response;
 use rand::Rng;
-use routerify::Router;
-use routerify::prelude::RequestExt;
 use sha2::Digest;
 use url::Url;
 
 use crate::RegistryUrl;
-use crate::db::Database;
-use crate::db::NewAuthorization;
-use crate::db::TokenType;
 use crate::iam::ReqIamExt;
 use crate::token::create_token;
 use crate::util;
 use crate::util::ApiResult;
 use crate::util::decode_json;
+use shared::db::Database;
+use shared::models::NewAuthorization;
+use shared::models::TokenType;
 
 use super::ApiAuthorization;
 use super::ApiAuthorizationExchangeRequest;
@@ -27,19 +29,17 @@ use super::ApiCreateAuthorizationRequest;
 use super::ApiCreateAuthorizationResponse;
 use super::ApiError;
 
-pub fn authorization_router() -> Router<Body, ApiError> {
-  Router::builder()
-    .post("/", util::json(create_authorization))
-    .post("/exchange", util::json(exchange_authorization))
+pub fn authorization_router() -> Router {
+  Router::new()
+    .route("/", post(util::json(create_authorization)))
+    .route("/exchange", post(util::json(exchange_authorization)))
     // Never cache: OAuth authorization details are dynamic and per-flow.
-    .get(
-      "/details/:code",
-      util::no_store(util::json(get_authorization)),
+    .route(
+      "/details/{code}",
+      get(util::no_store(util::json(get_authorization))),
     )
-    .post("/approve/:code", util::auth(approve_authorization))
-    .post("/deny/:code", util::auth(decline_authorization))
-    .build()
-    .unwrap()
+    .route("/approve/{code}", post(util::auth(approve_authorization)))
+    .route("/deny/{code}", post(util::auth(decline_authorization)))
 }
 
 async fn create_authorization(
@@ -246,9 +246,9 @@ async fn decline_authorization(
 
 #[cfg(test)]
 mod tests {
+  use axum::body::Body;
   use base64::Engine;
   use chrono::Utc;
-  use hyper::Body;
   use hyper::Response;
   use hyper::StatusCode;
   use serde_json::json;
@@ -259,11 +259,11 @@ mod tests {
   use crate::api::ApiAuthorizationExchangeResponse;
   use crate::api::ApiCreateAuthorizationResponse;
   use crate::api::ApiFullUser;
-  use crate::db::PackagePublishPermission;
-  use crate::db::Permission;
-  use crate::db::Permissions;
   use crate::util::test::ApiResultExt;
   use crate::util::test::TestSetup;
+  use shared::models::PackagePublishPermission;
+  use shared::models::Permission;
+  use shared::models::Permissions;
 
   fn new_verifier_and_challenge() -> (String, String) {
     let verifier = Uuid::new_v4().to_string();

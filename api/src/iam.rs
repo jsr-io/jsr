@@ -1,22 +1,23 @@
 // Copyright 2024 the JSR authors. All rights reserved. MIT license.
-use hyper::Body;
+use crate::router::RequestExt;
+use axum::body::Body;
 use hyper::Request;
-use routerify::prelude::RequestExt;
 use uuid::Uuid;
 
 use crate::api::ApiError;
-use crate::db::Database;
-use crate::db::PackagePublishPermission;
-use crate::db::PackageReadPermission;
-use crate::db::Permission;
-use crate::db::Permissions;
-use crate::db::Token;
-use crate::db::TokenType;
-use crate::db::User;
 use crate::external::oidc::OidcProviderKind;
-use crate::ids::PackageName;
-use crate::ids::ScopeName;
-use crate::ids::Version;
+
+use shared::db::Database;
+use shared::ids::PackageName;
+use shared::ids::ScopeName;
+use shared::ids::Version;
+use shared::models::PackagePublishPermission;
+use shared::models::PackageReadPermission;
+use shared::models::Permission;
+use shared::models::Permissions;
+use shared::models::Token;
+use shared::models::TokenType;
+use shared::models::User;
 
 pub struct IamHandler<'s> {
   db: &'s Database,
@@ -166,15 +167,28 @@ impl<'s> IamHandler<'s> {
     match &self.principal {
       Principal::User(_) => self.is_scope_member(scope).await,
       Principal::OidcCi {
-        user: Some(user), ..
-      } => self
-        .db
-        .get_scope_member(scope, user.id)
-        .await
-        .ok()
-        .flatten()
-        .is_some(),
-      Principal::OidcCi { user: None, .. } | Principal::Anonymous => false,
+        provider,
+        repository_external_id,
+        user,
+      } => {
+        if let Some(user) = user
+          && let Ok(Some(_)) = self.db.get_scope_member(scope, user.id).await
+        {
+          return true;
+        }
+        let Ok(Some((package, _, _))) =
+          self.db.get_package(scope, package).await
+        else {
+          return false;
+        };
+        let expected_external_id = match provider {
+          OidcProviderKind::GitHub => {
+            package.github_repository_id.map(|id| id.to_string())
+          }
+        };
+        expected_external_id.as_deref() == Some(repository_external_id.as_str())
+      }
+      Principal::Anonymous => false,
     }
   }
 
@@ -345,38 +359,6 @@ impl<'s> IamHandler<'s> {
       Principal::User(_) => Err(ApiError::ActorNotAuthorized),
       Principal::OidcCi { .. } => Err(ApiError::ActorNotAuthorized),
       Principal::Anonymous => Err(ApiError::MissingAuthentication),
-    }
-  }
-
-  pub async fn check_package_read_access(
-    &self,
-    scope: &ScopeName,
-    package: &PackageName,
-  ) -> Result<Option<&User>, ApiError> {
-    let (pkg, _, _) = self
-      .db
-      .get_package(scope, package)
-      .await?
-      .ok_or(ApiError::PackageNotFound)?;
-
-    if !pkg.is_private {
-      return Ok(match &self.principal {
-        Principal::User(user) => Some(user),
-        _ => None,
-      });
-    }
-
-    if self.can_read_private_package(scope, package).await {
-      Ok(match &self.principal {
-        Principal::User(user) => Some(user),
-        Principal::OidcCi { user, .. } => user.as_ref(),
-        Principal::Anonymous => None,
-      })
-    } else {
-      match &self.principal {
-        Principal::Anonymous => Err(ApiError::MissingAuthentication),
-        _ => Err(ApiError::ActorNotScopeMember),
-      }
     }
   }
 }
