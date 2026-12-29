@@ -200,6 +200,8 @@ revision of a tarball is not considered part of the package version, and does
 not affect semver resolution.
 
 Historically, tarballs were served from revision-specific URLs (of the form
-`https://npm.jsr.io/~/11/@jsr/luca__cases/1.0.0.tgz`). These URLs continue to be
-available forever, so package manager lock files that reference them keep
-working.
+`https://npm.jsr.io/~/11/@jsr/luca__cases/1.0.0.tgz`). These URLs remain
+available, so package manager lock files that reference them keep working. The
+one exception is [version deletion](/docs/packages#deleting-a-version): when a
+package version is deleted, all of its tarballs are removed from the registry,
+although caches may still serve them for some time.

@@ -13,7 +13,7 @@ declare global {
 export type PartialBucket = Pick<R2Bucket, "get" | "head">;
 
 export interface WorkerEnv {
-  REGISTRY_API_URL: string;
+  API: Fetcher;
 
   // The frontend is a sibling Cloudflare Worker, wired up via a service
   // binding rather than an HTTP URL so traffic stays inside Cloudflare.
@@ -29,14 +29,4 @@ export interface WorkerEnv {
   DOWNLOADS?: AnalyticsEngineDataset;
   NPM_BUCKET: PartialBucket;
   MODULES_BUCKET: PartialBucket;
-
-  // Optional: omitted in local dev. Applied only to the frontend route —
-  // not modules (R2), the API server, or npm compat. Keeps scrapers from
-  // generating cache-miss load on the frontend Worker.
-  FRONTEND_RATELIMIT?: RateLimit;
-
-  // Optional: omitted in local dev. Stricter per-IP limit applied only to the
-  // doc, diff, and source package pages (see isDocsDiffSourceRoute), the
-  // expensive-to-render routes scrapers walk symbol-by-symbol.
-  DOCS_RATELIMIT?: RateLimit;
 }

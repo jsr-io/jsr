@@ -15,15 +15,13 @@ resource "cloudflare_workers_script" "jsr_lb" {
     logs = {
       enabled            = true
       invocation_logs    = false
-      head_sampling_rate = 0.01
-      persist            = false
-      destinations       = [var.cloudflare_otlp_logs_destination]
+      head_sampling_rate = 1
+      persist            = true
     }
     traces = {
       enabled            = true
-      head_sampling_rate = 0.01
-      persist            = false
-      destinations       = [var.cloudflare_otlp_traces_destination]
+      head_sampling_rate = 1
+      persist            = true
     }
   }
 
@@ -53,12 +51,9 @@ resource "cloudflare_workers_script" "jsr_lb" {
       name = "NPM_DOMAIN"
       text = local.npm_domain
       }, {
-      # Cloud Run service URLs aren't secret; keep as plain_text so the
-      # current value is visible from the worker's bindings page (needed
-      # to verify the LB is pointing at a live Cloud Run revision).
-      type = "plain_text"
-      name = "REGISTRY_API_URL"
-      text = google_cloud_run_v2_service.registry_api.uri
+      type    = "service"
+      name    = "API"
+      service = cloudflare_worker.jsr_api.name
       }, {
       # Service binding to the frontend Worker. Terraform uploads new
       # versions via `cloudflare_worker_version.jsr_frontend` and
@@ -68,38 +63,13 @@ resource "cloudflare_workers_script" "jsr_lb" {
       type    = "service"
       name    = "FRONTEND"
       service = "${var.gcp_project}-jsr-frontend"
-      }, {
-      # Per-IP rate limit applied only on the frontend proxy path (see
-      # handleFrontendRoute in lb/main.ts). Keeps scrapers from generating
-      # cache-miss load on the frontend Worker without touching modules,
-      # API, or npm.
-      # namespace_id is a per-account identifier for this rate-limit binding;
-      # any unused value works (no Cloudflare-reserved meaning for "1001").
-      type         = "ratelimit"
-      name         = "FRONTEND_RATELIMIT"
-      namespace_id = "1001"
-      simple = {
-        limit  = 240
-        period = 60
-      }
-      }, {
-      # Stricter per-IP limit applied only to the doc, diff, and source package
-      # pages (see isDocsDiffSourceRoute in lb/main.ts) — the expensive-to-render
-      # routes scrapers walk symbol-by-symbol. Stacks on top of FRONTEND_RATELIMIT
-      # so these pages are capped well below the general frontend allowance.
-      # namespace_id is a per-account identifier for this rate-limit binding;
-      # any unused value works (no Cloudflare-reserved meaning for "1002").
-      type         = "ratelimit"
-      name         = "DOCS_RATELIMIT"
-      namespace_id = "1002"
-      simple = {
-        limit  = 20
-        period = 60
-      }
     }
   ]
 
-  depends_on = [cloudflare_workers_deployment.jsr_frontend]
+  depends_on = [
+    cloudflare_workers_deployment.jsr_frontend,
+    cloudflare_workers_deployment.jsr_api,
+  ]
 
   lifecycle {
     create_before_destroy = true

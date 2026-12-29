@@ -8,7 +8,8 @@ codebase and users curious about how the system works.
 
 jsr.io is composed of four main components:
 
-1. **API** — a Rust backend that handles all business logic
+1. **API** — a Rust backend that handles all business logic, deployed as a
+   Cloudflare Worker, with background tasks on a second one
 2. **Frontend** — a Fresh (Deno + Preact) server-rendered web application,
    bundled and deployed as a Cloudflare Worker
 3. **Load Balancer** — a Cloudflare Worker that routes requests
@@ -23,18 +24,24 @@ graph LR
     Worker["Cloudflare Worker<br/>(Load Balancer)"]
 
     Worker --> Frontend["Frontend Worker<br/>(Fresh / Preact)"]
-    Worker --> API["API (Rust, Cloud Run)"]
+    Worker --> API["API Worker<br/>(Rust, wasm)"]
     Worker --> R2["Cloudflare R2<br/>(modules, docs, npm)"]
 
     Frontend --> API
     Frontend -. "search" .-> Algolia["Algolia Search"]
 
     API --> R2
-    API --> Postgres["PostgreSQL"]
+    API -- "Hyperdrive" --> Postgres["PostgreSQL"]
     API --> Algolia
-    API <-- "callbacks" --> CloudTasks["Cloud Tasks"]
     API --> Postmark["Postmark"]
-    API --> Trace["Cloud Trace"]
+    API -- "enqueue" --> Queues["Cloudflare Queues"]
+    Queues --> Tasks["Tasks Worker<br/>(Rust, wasm)"]
+    Cron["Cron Triggers"] --> Tasks
+
+    Tasks --> R2
+    Tasks -- "Hyperdrive" --> Postgres
+    Tasks --> Algolia
+    Tasks --> Postmark
 ```
 
 ## Request Routing
@@ -44,8 +51,8 @@ the hostname and path to route each request:
 
 | Request                                                      | Routed to         |
 | ------------------------------------------------------------ | ----------------- |
-| `api.jsr.io/*`                                               | Cloud Run API     |
-| `jsr.io/api/*`                                               | Cloud Run API     |
+| `api.jsr.io/*`                                               | API Worker        |
+| `jsr.io/api/*`                                               | API Worker        |
 | `npm.jsr.io/*`                                               | R2 npm bucket     |
 | `jsr.io/@scope/pkg/meta.json`, `jsr.io/@scope/pkg/version/*` | R2 modules bucket |
 | Everything else on `jsr.io`                                  | Frontend Worker   |
@@ -54,10 +61,32 @@ The worker also handles CORS, security headers (including a strict Content
 Security Policy for module files), bot detection for SEO, and download analytics
 via the Cloudflare Analytics Engine.
 
-## API (`api/`)
+## API (`api/`, `tasks/`, `shared/`)
 
-The API is a Rust HTTP server built with Hyper and Routerify. It is the single
-source of truth for all write operations and business logic.
+The API is a Rust HTTP server built with Hyper and axum. It is the single source
+of truth for all write operations and business logic. It is split into three
+crates:
+
+- **`api/`** — the HTTP API. Built for `wasm32-unknown-emscripten` by
+  `tools/build-worker.sh` and deployed as the API Worker, which serves all API
+  traffic. The load balancer and the frontend reach it through `API` service
+  bindings. Each request runs on its own tokio runtime.
+- **`tasks/`** — the background tasks, built and deployed the same way as the
+  Tasks Worker. Its `queue` handler runs the tasks delivered by Cloudflare
+  Queues (publishing, npm tarball builds, emails) and its `scheduled` handler
+  the periodic ones, on Cron Triggers. Both hand the task to the worker's own
+  `fetch` handler through a `SELF` service binding, because placement only
+  applies to `fetch` handlers. The `fetch` handler serves the `/tasks` routes,
+  to those and to the API Worker over the `TASKS` service binding, for the work
+  the API needs done right away (`api/src/task_dispatch.rs`).
+- **`shared/`** — what both use: the database, storage, external service
+  clients, models and the Workers runtime bindings. The workers reach PostgreSQL
+  through a Hyperdrive binding, R2 through bucket bindings, and other services
+  through the runtime's `fetch` (`worker_js.rs`).
+
+Natively, `cargo run` in `api/` and in `tasks/` starts each as an HTTP server,
+for local development. Without queues, the API asks the tasks server
+(`TASKS_URL`) to run a task where the worker would queue it.
 
 ### Directory Structure
 
@@ -75,23 +104,37 @@ api/
 │   │   ├── types.rs         # Request/response types
 │   │   └── errors.rs        # Error definitions
 │   ├── auth/                # OAuth handlers (GitHub, GitLab)
-│   ├── db/                  # Database models and queries (sqlx)
-│   ├── publish.rs           # Publishing pipeline
-│   ├── tarball.rs           # Tarball processing
-│   ├── npm/                 # NPM compatibility tarball generation
-│   ├── docs.rs              # Documentation generation (deno_doc)
-│   ├── analysis.rs          # Code analysis
-│   ├── external/            # External service clients (Cloudflare, Algolia)
+│   ├── docs.rs              # Documentation rendering (deno_doc)
 │   ├── emails/              # Email templates (Postmark)
 │   ├── iam.rs               # Permissions and access control
-│   ├── ids.rs               # Type-safe identifiers
 │   ├── provenance.rs        # Package provenance verification
+│   └── task_dispatch.rs     # Client for the tasks service
+├── wrangler.toml            # Local `wrangler dev` configuration for the Worker
+└── Cargo.toml
+tasks/
+├── src/
+│   ├── main.rs              # Entry point: HTTP server, queue and cron handlers
+│   ├── tasks.rs             # Background task handlers
+│   ├── publish.rs           # Publishing pipeline
+│   ├── tarball.rs           # Tarball processing
+│   ├── analysis.rs          # Code analysis
+│   └── npm/                 # NPM compatibility tarball generation
+├── wrangler.toml
+└── Cargo.toml
+shared/
+├── src/
+│   ├── db/                  # Database queries (tokio-postgres)
+│   ├── models.rs            # Database models
+│   ├── ids.rs               # Type-safe identifiers
+│   ├── docs.rs              # Documentation generation (deno_doc)
+│   ├── external/            # External service clients (Cloudflare, Algolia)
+│   ├── emails.rs            # Email delivery (Postmark)
 │   ├── s3.rs                # R2/S3 storage operations
 │   ├── task_queue.rs        # Rate-limited background job queue
-│   ├── tasks.rs             # Background task handlers
-│   └── tracing.rs           # OpenTelemetry setup
-├── macros/                  # Procedural macros
-├── migrations/              # SQL migration files (sqlx)
+│   ├── tracing.rs           # Logging and OpenTelemetry setup
+│   ├── worker_js.rs         # Worker only: fetch, R2 and Hyperdrive bindings
+│   └── worker_spans.rs      # Worker only: tracing spans as Workers trace spans
+├── migrations/              # SQL migration files
 └── Cargo.toml
 ```
 
@@ -108,18 +151,19 @@ api/
 - **Search indexing**: Pushes package metadata, symbols, and documentation to
   Algolia for full-text search.
 - **Background tasks**: Long-running work (publishing, npm tarball generation)
-  is queued via Google Cloud Tasks and processed asynchronously.
+  is queued via Cloudflare Queues and processed asynchronously.
 
 ### Key Dependencies
 
-- **sqlx** — compile-time verified SQL queries against PostgreSQL
-- **hyper + routerify** — HTTP server and routing
+- **tokio-postgres / deadpool-postgres** — PostgreSQL client and connection pool
+- **hyper + axum** — HTTP server and routing
 - **deno_doc / deno_ast / deno_graph** — documentation generation and dependency
   analysis
-- **rust-s3** — Cloudflare R2 / S3 integration
-- **tree-sitter** — syntax highlighting for source code
-- **opentelemetry** — distributed tracing
-- **jemalloc** — memory allocator (with profiling support)
+- **rusty-s3** — Cloudflare R2 / S3 integration (native; the Worker uses R2
+  bindings)
+- **workers-rs / wasm-bindgen** — the Worker's bindings to the Workers runtime
+- **opentelemetry** — distributed tracing (native only)
+- **jemalloc** — memory allocator (native only, with profiling support)
 
 ## Frontend (`frontend/`)
 
@@ -140,6 +184,10 @@ In production the frontend ships as its own Cloudflare Worker:
   forwarded to the Workers ASSETS binding.
 - Static files are served by the Workers Assets binding (asset-first routing).
   Dynamic routes fall through to the worker.
+- Syntax highlighting happens here, server-side, with Prism
+  (`utils/source_highlight.ts`): the file view highlights the raw source the API
+  returns, and docs code blocks, which the API emits unhighlighted with a
+  `data-lang` attribute, are highlighted as the docs payload is loaded.
 
 Environment variables (`API_ROOT`, `FRONTEND_ROOT`, the `ALGOLIA_*` keys, etc.)
 are configured as `plain_text` bindings on the worker by Terraform; no
@@ -195,8 +243,8 @@ A Cloudflare Worker that acts as the edge router. See
 Key files:
 
 - `main.ts` — request routing logic
-- `proxy.ts` — proxy to backends (Cloud Run for API, service binding for the
-  frontend Worker) and R2
+- `proxy.ts` — proxy to backends (service bindings for the API and frontend
+  Workers) and R2
 - `headers.ts` — security headers, CORS, CSP
 - `bots.ts` — bot/crawler detection
 - `analytics.ts` — download tracking
@@ -223,21 +271,83 @@ database — they live in R2.
 | `authorizations`               | OAuth tokens and personal access tokens             |
 | `download_counts`              | JSR and npm download metrics                        |
 | `audit_log`                    | Administrative action history                       |
-| `support_tickets`              | User support tickets and messages                   |
+| `email_deliveries`             | Outbox for outgoing email, delivered by a queue     |
+| `tickets`                      | Support tickets, opened on the web or by email      |
+| `ticket_messages`              | Messages on a ticket, in either direction           |
+| `ticket_attachments`           | Files that arrived attached to an inbound email     |
 
-Migrations are in `api/migrations/` and managed by sqlx. Version columns use
+Migrations are in `shared/migrations/` and applied by `registry_api setup`
+(`shared/src/db/migrate.rs`), which the deploy runs from CI before the new
+version serves. CI takes the binary from the API image; a local
+`terraform apply` runs `target/release/registry_api`, so build it first with
+`cargo build --release -p registry_api`. Its output can hold database values, so
+it goes to the private `<project>-setup-logs` R2 bucket, kept for 30 days. If
+the upload fails, a local apply keeps it in `terraform/api-setup.log`; in CI it
+is lost. The deploy log only shows a one-line result, the object's key and the
+upload's status. `cargo run` applies the migrations at startup. Version columns
 natural collation so `1.10.0` sorts after `1.9.0`.
+
+## Support tickets
+
+A ticket is opened either through the web UI by a signed-in user, or by anyone
+emailing the support address. Postmark delivers inbound mail to
+`POST /api/hooks/postmark` (`api/src/api/hooks.rs`), authenticated with basic
+auth against `POSTMARK_WEBHOOK_PASSWORD`.
+
+An email-opened ticket has no `creator` — it belongs to `reporter_email` until
+somebody claims it with the token from the auto-reply, which binds it to their
+account. Every ticket email is sent under a `Message-ID` that is recorded on the
+message it announces, so a reply's `In-Reply-To` / `References` headers identify
+the ticket it belongs to; the `TICKET-YYYYMMDD-XXXXX` number in the subject is
+the fallback for clients that drop those headers.
+`ticket_messages.email_message_id` is unique, which is what makes a redelivered
+webhook a no-op rather than a duplicate.
+
+Whether a sender's address is proven is recorded per message and shown in the
+UI. Postmark's own SPF check only means something for mail delivered to it
+directly: support mail is forwarded from the Google Workspace inbox, so Postmark
+sees the forwarder as the sender and SPF fails regardless of who wrote in. The
+result Workspace recorded before forwarding survives the hop, so that is read
+instead — but only from the server named by `INBOUND_TRUSTED_AUTHSERV_ID`, and
+only the first such header, because each hop prepends its own and anyone can put
+a forged `Authentication-Results` in the mail they send. Unset the variable and
+only Postmark's own check is used.
+
+The Postmark inbound stream's webhook URL is configured in the Postmark
+dashboard, not in terraform:
+`https://webhook:<POSTMARK_WEBHOOK_PASSWORD>@api.jsr.io/hooks/postmark`.
+
+## Outgoing email
+
+Email is never sent inline in a request. Sending is rendered at the point of the
+action and written to `email_deliveries`, then handed to a queue whose messages
+run `/tasks/send_email`; that handler is what talks to Postmark. A transient
+Postmark failure therefore retries out of band instead of failing the request
+that caused the mail — an admin ticket reply is saved once and delivered
+independently, rather than returning 500 with the reply already committed.
+
+The delivery row is committed before the queue is told about it, so a failed
+hand-off leaves a row nothing would pick up. `/tasks/sweep_pending_emails`, run
+every five minutes by a cron trigger, re-drives those. Re-driving is safe: a row
+that has already been sent is skipped, and a redelivered task reuses the same
+`Message-ID`, so even a genuine double-send is collapsed by the recipient's mail
+client. A delivery that keeps failing is abandoned after eight attempts and kept
+with its last error rather than deleted.
+
+With no queue configured — local development and tests — deliveries are sent
+inline instead.
 
 ## Storage (Cloudflare R2)
 
-Four R2 buckets hold all published artifacts:
+Five R2 buckets hold all stored files:
 
-| Bucket       | Contents                                    |
-| ------------ | ------------------------------------------- |
-| `publishing` | Temporary tarball uploads during publish    |
-| `modules`    | Published package source files and metadata |
-| `docs`       | Generated HTML documentation                |
-| `npm`        | NPM compatibility tarballs                  |
+| Bucket               | Contents                                    |
+| -------------------- | ------------------------------------------- |
+| `publishing`         | Temporary tarball uploads during publish    |
+| `modules`            | Published package source files and metadata |
+| `docs`               | Generated HTML documentation                |
+| `npm`                | NPM compatibility tarballs                  |
+| `ticket-attachments` | Files attached to inbound support email     |
 
 The `modules` bucket is served directly through the Cloudflare Worker with
 strict access controls — browsers cannot navigate directly to untrusted source
@@ -251,7 +361,7 @@ This is the core workflow of the registry:
 2. The CLI packages the source into a tarball and POSTs it to the API.
 3. The API validates authorization, metadata (`deno.json`), and file contents.
 4. A `publishing_task` record is created with status `pending`.
-5. The task is queued to Google Cloud Tasks.
+5. The task is queued to a Cloudflare Queue.
 6. A background worker picks it up and:
    - Extracts files from the tarball
    - Uploads source files to the `modules` R2 bucket
@@ -284,19 +394,21 @@ those settings through the atomic index swap.
 
 Infrastructure is managed with Terraform across two configurations:
 
-- `terraform/` — main infrastructure (Cloud Run, Cloud SQL, R2 buckets, Cloud
-  Tasks, load balancer, secrets)
+- `terraform/` — main infrastructure (the Workers, Hyperdrive, Queues, Cloud
+  SQL, R2 buckets)
 - `terraform_infra/` — CI/CD setup (GitHub Actions OIDC, Artifact Registry,
   service accounts)
 
 ### Production Deployment
 
-- **API**: Google Cloud Run, `us-central1`
+- **API**: Cloudflare Worker (wasm), reaching Cloud SQL through Hyperdrive
+- **API background tasks**: the Tasks Worker, from Cloudflare Queues and Cron
+  Triggers.
 - **Frontend**: Cloudflare Worker (Fresh build, Workers Assets binding)
 - **Database**: Google Cloud SQL (PostgreSQL, high availability)
-- **Job queues**: Google Cloud Tasks (publishing, npm tarball builds)
+- **Job queues**: Cloudflare Queues (publishing, npm tarball builds, emails)
 - **Analytics**: BigQuery (download metrics)
-- **Tracing**: Google Cloud Trace (OpenTelemetry)
+- **Tracing**: Workers Observability
 - **Email**: Postmark
 - **CDN/Edge**: Cloudflare (Worker + R2 + Cache)
 

@@ -1,7 +1,12 @@
 // Copyright 2024 the JSR authors. All rights reserved. MIT license.
 
 import type { WorkerEnv } from "./types.ts";
-import { type ExecutionCtx, proxyToBackend, proxyToR2 } from "./proxy.ts";
+import {
+  type ExecutionCtx,
+  isBucketCachePath,
+  proxyToBackend,
+  proxyToR2,
+} from "./proxy.ts";
 import {
   handleCORSPreflight,
   isCORSPreflight,
@@ -48,6 +53,19 @@ export async function route(
   const url = new URL(request.url);
   const hostname = url.hostname.toLowerCase();
 
+  // Reserved namespace the lb keys its own bucket cache entries under (see
+  // BUCKET_CACHE_PREFIX). Nothing is served from here; rejecting it up front —
+  // before any backend, and before any cache read or write — keeps a crafted
+  // request from planting a response under, or reading, a bucket cache key.
+  if (isBucketCachePath(url.pathname)) {
+    return new Response("404 - Not Found", {
+      status: 404,
+      headers: {
+        "Content-Type": "text/plain",
+      },
+    });
+  }
+
   if (hostname === env.API_DOMAIN) {
     return await handleAPIRequest(request, env, true, ctx);
   } else if (hostname === env.NPM_DOMAIN) {
@@ -76,7 +94,7 @@ export async function handleAPIRequest(
 
   const response = await proxyToBackend(
     request,
-    env.REGISTRY_API_URL,
+    env.API,
     rewritePath ? (path) => `/api${path}` : undefined,
     ctx,
   );
@@ -225,39 +243,19 @@ export function isModuleFilePath(path: string): boolean {
     );
 }
 
-/**
- * Doc, diff, and source package pages are the expensive-to-render routes that
- * scrapers walk symbol-by-symbol. They get a stricter per-IP limit than the
- * general frontend limit. Patterns (the package segment may carry an
- * `@version` suffix; source pins the version as its own path segment):
- *   docs:   /@scope/pkg[@version]/doc(/...)?
- *   diff:   /@scope/pkg/diff/...
- *   source: /@scope/pkg/<semver>/...
- */
-const DOCS_DIFF_SOURCE_ROUTE =
-  /^\/@[^/]+\/[^/]+(?:\/doc(?:\/|$)|\/diff(?:\/|$)|\/\d+\.\d+\.\d+)/;
-
-export function isDocsDiffSourceRoute(path: string): boolean {
-  return DOCS_DIFF_SOURCE_ROUTE.test(path);
-}
-
 async function handleFrontendRoute(
   request: Request,
   env: WorkerEnv,
   isBot: boolean,
   ctx?: ExecutionCtx,
 ): Promise<Response> {
-  // Doc, diff, and source pages are the expensive renders scrapers walk;
-  // give them a stricter per-IP limit before the general frontend limit.
-  if (isDocsDiffSourceRoute(new URL(request.url).pathname)) {
-    const limited = await rateLimitGuard(request, env.DOCS_RATELIMIT);
-    if (limited) return limited;
-  }
-
-  const limited = await rateLimitGuard(request, env.FRONTEND_RATELIMIT);
-  if (limited) return limited;
-
-  const response = await proxyToBackend(request, env.FRONTEND, undefined, ctx);
+  const response = await proxyToBackend(
+    request,
+    env.FRONTEND,
+    undefined,
+    ctx,
+    true,
+  );
 
   setSecurityHeaders(response, FRONTEND);
   setDebugHeaders(response, {
@@ -265,33 +263,6 @@ async function handleFrontendRoute(
     isBot,
   });
 
-  return response;
-}
-
-/**
- * Per-IP rate limit, keyed on the real client IP (`CF-Connecting-IP`) at the
- * edge. Applied only to frontend routes — module files (R2), the API, and npm
- * compat are never rate-limited here. Callers pass the binding to enforce:
- * the general `FRONTEND_RATELIMIT` for all frontend routes, or the stricter
- * `DOCS_RATELIMIT` for the expensive doc/diff/source pages.
- */
-async function rateLimitGuard(
-  request: Request,
-  limiter: RateLimit | undefined,
-): Promise<Response | null> {
-  if (!limiter) return null;
-  const ip = request.headers.get("CF-Connecting-IP");
-  if (!ip) return null;
-  const { success } = await limiter.limit({ key: ip });
-  if (success) return null;
-  const response = new Response("Too Many Requests", {
-    status: 429,
-    headers: {
-      "Content-Type": "text/plain",
-      "Retry-After": "60",
-    },
-  });
-  setSecurityHeaders(response, FRONTEND);
   return response;
 }
 
