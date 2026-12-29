@@ -1,11 +1,11 @@
 // Copyright 2024 the JSR authors. All rights reserved. MIT license.
-resource "cloudflare_email_routing_settings" "default" {
+resource "cloudflare_email_routing_dns" "default" {
   zone_id = cloudflare_zone.default.id
 }
 
 resource "cloudflare_email_routing_catch_all" "default" {
   depends_on = [
-    cloudflare_email_routing_settings.default,
+    cloudflare_email_routing_dns.default,
     cloudflare_workers_deployment.jsr_api,
   ]
 
