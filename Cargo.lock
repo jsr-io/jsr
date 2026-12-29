@@ -905,7 +905,7 @@ dependencies = [
 [[package]]
 name = "deno_ast"
 version = "0.53.3"
-source = "git+https://github.com/nathanwhit/deno_ast?branch=oxc-port#0000704b5d2437157502605f12f00234a19bbcd3"
+source = "git+https://github.com/nathanwhit/deno_ast?branch=oxc-port#f5503a5189840d0585b83bb9f78ef4e72ddeef1a"
 dependencies = [
  "base64 0.22.1",
  "capacity_builder",
