@@ -55,17 +55,6 @@ resource "cloudflare_dns_record" "npm_aaaa" {
   ttl     = 1
 }
 
-resource "cloudflare_dns_record" "google_mx" {
-  for_each = {}
-
-  zone_id  = cloudflare_zone.default.id
-  name     = "@"
-  type     = "MX"
-  content  = each.value.content
-  priority = each.value.priority
-  ttl      = 1
-}
-
 resource "cloudflare_dns_record" "spf" {
   count = var.production ? 1 : 0
 
