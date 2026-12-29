@@ -624,7 +624,7 @@ pub async fn clean_webhook_data(db: &Database) -> TaskResult<()> {
   Ok(())
 }
 
-const WEBHOOK_DATA_RETENTION_DAYS: i64 = 30;
+const WEBHOOK_DATA_RETENTION_DAYS: i64 = 7;
 
 const STALE_WEBHOOK_DELIVERY_SECS: i64 = 300;
 

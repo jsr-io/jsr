@@ -215,4 +215,4 @@ JSR delivers webhooks with the following behavior:
   errors) are retried up to 3 times
 - Redirects are not followed
 - You can view delivery history and debug failed deliveries in the webhook
-  settings, where deliveries are kept for 30 days
+  settings, where deliveries are kept for 7 days
