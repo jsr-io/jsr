@@ -115,3 +115,23 @@ resource "cloudflare_dns_record" "google_site_verification" {
   content = each.value
   ttl     = 1
 }
+
+resource "cloudflare_email_routing_dns" "default" {
+  zone_id = cloudflare_zone.default.id
+}
+
+resource "cloudflare_email_routing_catch_all" "default" {
+  depends_on = [
+    cloudflare_email_routing_dns.default,
+    cloudflare_workers_deployment.jsr_api,
+  ]
+
+  zone_id  = cloudflare_zone.default.id
+  name     = "Support tickets"
+  enabled  = true
+  matchers = [{ type = "all" }]
+  actions = [{
+    type  = "worker"
+    value = [cloudflare_worker.jsr_api.name]
+  }]
+}
