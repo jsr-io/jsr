@@ -9,7 +9,7 @@ on:
   merge_group:
 
 env:
-  TERRAFORM_VERSION: "1.4.2"
+  TERRAFORM_VERSION: "1.9.8"
 
 # Read-only by default; the jobs that need more declare their own block.
 permissions:
@@ -64,6 +64,10 @@ jobs:
 
       - name: Lint
         run: deno task lint:lb
+
+      - name: Test
+        run: deno test --allow-read
+        working-directory: lb
 
       - name: Build worker
         run: deno task build
@@ -171,9 +175,8 @@ jobs:
   # The binary deploys run as `registry_api setup`, see terraform/api_setup.tf.
   api-setup:
     if: github.event_name == 'merge_group' || github.event_name == 'push' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'test-on-staging'))
-    runs-on: ubuntu-22.04
-    permissions:
-      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
     steps:
       - name: Clone repository
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -192,10 +195,12 @@ jobs:
         with:
           name: api-setup
           path: target/release/registry_api
+          retention-days: 7
 
   staging:
     if: github.event_name == 'merge_group' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'test-on-staging'))
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
     needs: [api-wasm, api-setup]
     environment:
       name: staging
@@ -257,16 +262,19 @@ jobs:
           TF_VAR_algolia_app_id: ${{ vars.ALGOLIA_APP_ID }}
           TF_VAR_algolia_admin_api_key: ${{ secrets.ALGOLIA_ADMIN_API_KEY }}
           TF_VAR_cloudflare_api_token: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          TF_VAR_e2e_bypass_token: ${{ secrets.E2E_BYPASS_TOKEN }}
 
       - name: terraform apply
         run: deno task tf:staging:apply
 
-      - name: Database setup log
+      - name: Database setup result
         if: always()
-        run: cat terraform/api-setup.log || true
+        run: cat terraform/api-setup-result.txt || true
 
       - name: Run e2e tests
         run: deno task e2e:staging
+        env:
+          JSR_E2E_BYPASS_TOKEN: ${{ secrets.E2E_BYPASS_TOKEN }}
 
       - name: Reindex algolia docs search
         env:
@@ -277,7 +285,8 @@ jobs:
 
   prod:
     if: github.event_name == 'push' || github.ref == 'refs/heads/main'
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
     needs: [api-wasm, api-setup]
     environment:
       name: prod
@@ -339,16 +348,19 @@ jobs:
           TF_VAR_algolia_app_id: ${{ vars.ALGOLIA_APP_ID }}
           TF_VAR_algolia_admin_api_key: ${{ secrets.ALGOLIA_ADMIN_API_KEY }}
           TF_VAR_cloudflare_api_token: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          TF_VAR_e2e_bypass_token: ${{ secrets.E2E_BYPASS_TOKEN }}
 
       - name: terraform apply
         run: deno task tf:prod:apply
 
-      - name: Database setup log
+      - name: Database setup result
         if: always()
-        run: cat terraform/api-setup.log || true
+        run: cat terraform/api-setup-result.txt || true
 
       - name: Run e2e tests
         run: deno task e2e:prod
+        env:
+          JSR_E2E_BYPASS_TOKEN: ${{ secrets.E2E_BYPASS_TOKEN }}
 
       - name: Reindex algolia docs search
         env:

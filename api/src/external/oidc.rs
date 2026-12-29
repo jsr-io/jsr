@@ -55,7 +55,7 @@ pub struct OidcProvider {
 /// Fetch the provider's JWKS, verify the token's signature against it, and
 /// validate that the token's `iss` matches `provider.issuer`. Provider-specific
 /// claim fields are decoded into the caller-chosen `Claims` shape.
-#[instrument(name = "oidc::verify_token", err, skip(provider, token), fields(oidc.kind = provider.kind.span_kind()))]
+#[instrument(name = "oidc::verify_token", skip(provider, token), fields(oidc.kind = provider.kind.span_kind()))]
 pub async fn verify_token<Claims: DeserializeOwned>(
   provider: &OidcProvider,
   token: &str,

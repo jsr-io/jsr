@@ -6,7 +6,7 @@ resource "google_sql_database_instance" "main_pg15" {
 
   settings {
     edition           = "ENTERPRISE"
-    tier              = var.production ? "db-custom-2-6144" : "db-f1-micro"
+    tier              = var.production ? "db-custom-4-6144" : "db-f1-micro"
     availability_type = "ZONAL"
 
     disk_type             = "PD_SSD"
@@ -25,6 +25,10 @@ resource "google_sql_database_instance" "main_pg15" {
       # client key is secret, so only cert holders connect. Database setup
       # connects the same way (see google_sql_ssl_cert.api + api_setup.tf).
       ssl_mode = "TRUSTED_CLIENT_CERTIFICATE_REQUIRED"
+      # Setup and Hyperdrive verify the server against this CA but not its
+      # name, which is only safe while the CA belongs to this instance alone.
+      # An instance can't move back to it after switching to a shared CA.
+      server_ca_mode = "GOOGLE_MANAGED_INTERNAL_CA"
 
       authorized_networks {
         name  = "hyperdrive-public-egress"

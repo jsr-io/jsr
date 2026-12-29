@@ -4,14 +4,18 @@
 //! `fetch` and R2 through bucket bindings. Those calls are made with the
 //! current span active, so the runtime's spans for them nest under it.
 
+use std::cell::Cell;
 use std::cell::RefCell;
 use std::future::Future;
 use std::io;
+use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::task::Context;
 use std::task::Poll;
+use std::task::Waker;
 use std::task::ready;
 
 use bytes::Bytes;
@@ -23,12 +27,25 @@ use tokio::io::AsyncWrite;
 use tokio::io::ReadBuf;
 use wasm_bindgen::JsCast;
 use wasm_bindgen::JsValue;
-use wasm_bindgen_futures::JsFuture;
+use wasm_bindgen::closure::Closure;
 
 use crate::worker_spans::in_current;
 
 thread_local! {
-  static ENV: RefCell<Option<JsValue>> = const { RefCell::new(None) };
+  // A `Cell`, not a `RefCell`: a JS exception or emscripten abort that
+  // unwinds through wasm frames can skip Rust destructors (imports are
+  // nounwind), so a `RefCell` borrow could stay set and make every later
+  // `set_env` panic.
+  static ENV: Cell<Option<JsValue>> = const { Cell::new(None) };
+}
+
+/// The env of the request that most recently started on this isolate.
+fn env() -> Option<JsValue> {
+  ENV.with(|cell| {
+    let env = cell.take();
+    cell.set(env.clone());
+    env
+  })
 }
 
 tokio::task_local! {
@@ -66,20 +83,17 @@ pub async fn with_background<T>(fut: impl Future<Output = T>) -> T {
 }
 
 pub fn set_env(env: JsValue) {
-  ENV.with(|cell| *cell.borrow_mut() = Some(env));
+  ENV.with(|cell| cell.set(Some(env)));
 }
 
 /// The Hyperdrive binding's connection string. Only its credentials and
 /// database name are used: connections go through the binding's `connect()`
 /// (see [`WorkerConnect`]), never to the host in it.
 pub fn hyperdrive_database_url() -> Option<String> {
-  ENV.with(|env| {
-    let binding =
-      Reflect::get(env.borrow().as_ref()?, &"HYPERDRIVE".into()).ok()?;
-    Reflect::get(&binding, &"connectionString".into())
-      .ok()?
-      .as_string()
-  })
+  let binding = Reflect::get(&env()?, &"HYPERDRIVE".into()).ok()?;
+  Reflect::get(&binding, &"connectionString".into())
+    .ok()?
+    .as_string()
 }
 
 /// SAFETY: the worker is single-threaded (linked without `-pthread`), so
@@ -96,7 +110,52 @@ impl<F: Future> Future for AssertSend<F> {
   }
 }
 
-fn js_error(err: JsValue) -> String {
+#[derive(Default)]
+struct PromiseState {
+  result: Option<Result<JsValue, JsValue>>,
+  waker: Option<Waker>,
+}
+
+struct JsFuture(Rc<RefCell<PromiseState>>);
+
+impl From<js_sys::Promise> for JsFuture {
+  fn from(promise: js_sys::Promise) -> Self {
+    let state = Rc::new(RefCell::new(PromiseState::default()));
+    let settle = |ok: bool| {
+      let state = AssertUnwindSafe(Rc::downgrade(&state));
+      Closure::<dyn FnMut(JsValue)>::once_into_js(move |value: JsValue| {
+        let Some(state) = state.upgrade() else { return };
+        let waker = {
+          let mut state = state.borrow_mut();
+          state.result = Some(if ok { Ok(value) } else { Err(value) });
+          state.waker.take()
+        };
+        if let Some(waker) = waker {
+          waker.wake();
+        }
+      })
+    };
+    let _ = call2(&promise, "then", &settle(true), &settle(false));
+    Self(state)
+  }
+}
+
+impl Future for JsFuture {
+  type Output = Result<JsValue, JsValue>;
+
+  fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+    let mut state = self.0.borrow_mut();
+    match state.result.take() {
+      Some(result) => Poll::Ready(result),
+      None => {
+        state.waker = Some(cx.waker().clone());
+        Poll::Pending
+      }
+    }
+  }
+}
+
+pub(crate) fn js_error(err: JsValue) -> String {
   err
     .dyn_ref::<js_sys::Error>()
     .map(|err| String::from(err.message()))
@@ -221,11 +280,8 @@ async fn fetch_inner(
   }
   let promise = match service {
     Some(binding) => {
-      let service = ENV
-        .with(|env| {
-          let env = env.borrow();
-          Reflect::get(env.as_ref()?, &binding.into()).ok()
-        })
+      let service = env()
+        .and_then(|env| Reflect::get(&env, &binding.into()).ok())
         .filter(|service| !service.is_undefined())
         .ok_or_else(|| format!("no service binding {binding}"))?;
       let fetch: Function = Reflect::get(&service, &"fetch".into())
@@ -275,18 +331,28 @@ pub struct Queue(AssertSend<JsValue>);
 
 impl Queue {
   pub fn new(binding: &str) -> Option<Self> {
-    ENV.with(|env| {
-      let value = Reflect::get(env.borrow().as_ref()?, &binding.into()).ok()?;
-      (!value.is_undefined()).then(|| Self(AssertSend(value)))
-    })
+    let value = Reflect::get(&env()?, &binding.into()).ok()?;
+    (!value.is_undefined()).then(|| Self(AssertSend(value)))
   }
 
   /// Sends a message whose body is the value `body` is the JSON of.
   pub async fn send(&self, body: Bytes) -> Result<(), anyhow::Error> {
+    self.send_delayed(body, 0).await
+  }
+
+  pub async fn send_delayed(
+    &self,
+    body: Bytes,
+    delay_seconds: u32,
+  ) -> Result<(), anyhow::Error> {
     AssertSend(async {
       let body = std::str::from_utf8(&body).map_err(|err| err.to_string())?;
       let body = js_sys::JSON::parse(body).map_err(js_error)?;
-      let promise = in_current(|| call1(&self.0.0, "send", &body));
+      let options = js_sys::Object::new();
+      Reflect::set(&options, &"delaySeconds".into(), &delay_seconds.into())
+        .map_err(js_error)?;
+      let promise =
+        in_current(|| call2(&self.0.0, "send", &body, &options.into()));
       resolve(promise.map(js_sys::Promise::from)).await?;
       Ok(())
     })
@@ -325,10 +391,8 @@ pub struct SendEmailError {
 
 impl SendEmail {
   pub fn new(binding: &str) -> Option<Self> {
-    ENV.with(|env| {
-      let value = Reflect::get(env.borrow().as_ref()?, &binding.into()).ok()?;
-      (!value.is_undefined()).then(|| Self(AssertSend(value)))
-    })
+    let value = Reflect::get(&env()?, &binding.into()).ok()?;
+    (!value.is_undefined()).then(|| Self(AssertSend(value)))
   }
 
   pub async fn send(
@@ -397,10 +461,8 @@ pub struct R2Bucket(AssertSend<worker_sys::R2Bucket>);
 impl R2Bucket {
   pub fn new(bucket_name: &str) -> Option<Self> {
     let binding = format!("R2_{}", bucket_name.replace('-', "_"));
-    ENV.with(|env| {
-      let value = Reflect::get(env.borrow().as_ref()?, &binding.into()).ok()?;
-      (!value.is_undefined()).then(|| Self(AssertSend(value.unchecked_into())))
-    })
+    let value = Reflect::get(&env()?, &binding.into()).ok()?;
+    (!value.is_undefined()).then(|| Self(AssertSend(value.unchecked_into())))
   }
 
   pub async fn get(
@@ -542,11 +604,9 @@ impl deadpool_postgres::Connect for WorkerConnect {
   > {
     let pg_config = pg_config.clone();
     Box::pin(AssertSend(async move {
-      let has_binding = ENV.with(|env| {
-        env.borrow().as_ref().is_some_and(|env| {
-          Reflect::get(env, &"HYPERDRIVE".into())
-            .is_ok_and(|binding| !binding.is_undefined())
-        })
+      let has_binding = env().is_some_and(|env| {
+        Reflect::get(&env, &"HYPERDRIVE".into())
+          .is_ok_and(|binding| !binding.is_undefined())
       });
       if has_binding {
         let (client, connection) = pg_config
@@ -667,6 +727,17 @@ fn call1(
     .call1(target, arg)
 }
 
+fn call2(
+  target: &JsValue,
+  method: &str,
+  a: &JsValue,
+  b: &JsValue,
+) -> Result<JsValue, JsValue> {
+  Reflect::get(target, &method.into())?
+    .dyn_into::<Function>()?
+    .call2(target, a, b)
+}
+
 fn io_error(err: impl Into<String>) -> io::Error {
   io::Error::other(err.into())
 }
@@ -677,23 +748,22 @@ fn promise(value: Result<JsValue, JsValue>) -> io::Result<JsFuture> {
 }
 
 impl HyperdriveSocket {
+  /// The socket of a new Hyperdrive connection, with its reader and writer.
+  fn connect() -> Result<[JsValue; 3], String> {
+    let env = env().ok_or("no worker env")?;
+    let binding = Reflect::get(&env, &"HYPERDRIVE".into()).map_err(js_error)?;
+    let socket = in_current(|| call(&binding, "connect")).map_err(js_error)?;
+    let readable =
+      Reflect::get(&socket, &"readable".into()).map_err(js_error)?;
+    let writable =
+      Reflect::get(&socket, &"writable".into()).map_err(js_error)?;
+    let reader = call(&readable, "getReader").map_err(js_error)?;
+    let writer = call(&writable, "getWriter").map_err(js_error)?;
+    Ok([socket, reader, writer])
+  }
+
   fn open() -> Self {
-    let socket = ENV.with(|env| -> Result<[JsValue; 3], String> {
-      let env = env.borrow();
-      let env = env.as_ref().ok_or("no worker env")?;
-      let binding =
-        Reflect::get(env, &"HYPERDRIVE".into()).map_err(js_error)?;
-      let socket =
-        in_current(|| call(&binding, "connect")).map_err(js_error)?;
-      let readable =
-        Reflect::get(&socket, &"readable".into()).map_err(js_error)?;
-      let writable =
-        Reflect::get(&socket, &"writable".into()).map_err(js_error)?;
-      let reader = call(&readable, "getReader").map_err(js_error)?;
-      let writer = call(&writable, "getWriter").map_err(js_error)?;
-      Ok([socket, reader, writer])
-    });
-    let (error, [socket, reader, writer]) = match socket {
+    let (error, [socket, reader, writer]) = match Self::connect() {
       Ok(socket) => (None, socket),
       Err(err) => (
         Some(format!("Hyperdrive connect: {err}")),

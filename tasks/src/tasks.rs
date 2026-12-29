@@ -19,6 +19,7 @@ use shared::router::RequestExt;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::str::FromStr;
+use std::sync::Arc;
 use tracing::Span;
 use tracing::error;
 use tracing::field;
@@ -37,6 +38,7 @@ use shared::PublishQueue;
 use shared::RegistryUrl;
 use shared::db::ABANDON_PUBLISHING_TASK_SECS;
 use shared::db::Database;
+use shared::db::MAX_PUBLISHING_TASK_CRASHES;
 use shared::db::STALE_PUBLISHING_TASK_SECS;
 use shared::emails;
 use shared::emails::EmailQueue;
@@ -72,9 +74,8 @@ pub struct AnalyticsEngineConfig(
   )>,
 );
 
-/// The tasks as routes, which is how they are run natively. The worker calls
-/// them directly instead, from its `queue` and `scheduled` handlers (see
-/// `main.rs`).
+/// The tasks as routes. The worker's `queue` and `scheduled` handlers run them
+/// through its own `fetch` handler (see `main.rs`).
 pub fn tasks_router() -> Router {
   Router::new()
     .route(
@@ -233,7 +234,7 @@ pub async fn recompute_version_meta_handler(
         );
         SharedError::InternalServerError
       })?;
-    files.insert(file.path, bytes.to_vec());
+    files.insert(file.path, Arc::<[u8]>::from(&bytes[..]));
   }
 
   // the config file path is only used in analysis error messages; the
@@ -298,11 +299,18 @@ pub async fn requeue_stuck_publishing_tasks(
     .claim_stale_publishing_tasks(
       STALE_PUBLISHING_TASK_SECS,
       ABANDON_PUBLISHING_TASK_SECS,
+      MAX_PUBLISHING_TASK_CRASHES,
     )
     .await?;
 
   for id in &stale.abandoned {
     error!("abandoned stuck publishing task {id}");
+  }
+
+  for id in &stale.crashed {
+    error!(
+      "failed publishing task {id} after it repeatedly crashed the worker"
+    );
   }
 
   for id in stale.claimed {
@@ -385,7 +393,7 @@ pub async fn npm_tarball_build(
       dependencies,
       exports: version.exports,
     };
-    let npm_tarball = tokio::task::spawn_blocking(|| {
+    let npm_tarball = shared::util::spawn_blocking(|| {
       rebuild_npm_tarball(span, registry_url, buckets.modules_bucket, data)
     })
     .await

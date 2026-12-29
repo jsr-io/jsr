@@ -118,6 +118,10 @@ async fn create_handler(mut req: Request<Body>) -> ApiResult<ApiScope> {
     return Err(ApiError::ScopeNameReserved);
   }
 
+  if db.is_similar_scope_taken(&scope).await? {
+    return Err(ApiError::ScopeAlreadyExists);
+  }
+
   let scope = db
     .create_scope(&user.id, false, &scope, user.id, &description)
     .await

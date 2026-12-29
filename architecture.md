@@ -73,10 +73,11 @@ crates:
 - **`tasks/`** — the background tasks, built and deployed the same way as the
   Tasks Worker. Its `queue` handler runs the tasks delivered by Cloudflare
   Queues (publishing, npm tarball builds, emails) and its `scheduled` handler
-  the periodic ones, on Cron Triggers. Both call the task's function directly.
-  Its `fetch` handler serves the `/tasks` routes to the API Worker, over the
-  `TASKS` service binding, for the work the API needs done right away
-  (`api/src/task_dispatch.rs`).
+  the periodic ones, on Cron Triggers. Both hand the task to the worker's own
+  `fetch` handler through a `SELF` service binding, because placement only
+  applies to `fetch` handlers. The `fetch` handler serves the `/tasks` routes,
+  to those and to the API Worker over the `TASKS` service binding, for the work
+  the API needs done right away (`api/src/task_dispatch.rs`).
 - **`shared/`** — what both use: the database, storage, external service
   clients, models and the Workers runtime bindings. The workers reach PostgreSQL
   through a Hyperdrive binding, R2 through bucket bindings, and other services
@@ -160,7 +161,6 @@ shared/
 - **rusty-s3** — Cloudflare R2 / S3 integration (native; the Worker uses R2
   bindings)
 - **workers-rs / wasm-bindgen** — the Worker's bindings to the Workers runtime
-- **tree-sitter** — syntax highlighting for source code
 - **opentelemetry** — distributed tracing (native only)
 - **jemalloc** — memory allocator (native only, with profiling support)
 
@@ -183,6 +183,10 @@ In production the frontend ships as its own Cloudflare Worker:
   forwarded to the Workers ASSETS binding.
 - Static files are served by the Workers Assets binding (asset-first routing).
   Dynamic routes fall through to the worker.
+- Syntax highlighting happens here, server-side, with Prism
+  (`utils/source_highlight.ts`): the file view highlights the raw source the API
+  returns, and docs code blocks, which the API emits unhighlighted with a
+  `data-lang` attribute, are highlighted as the docs payload is loaded.
 
 Environment variables (`API_ROOT`, `FRONTEND_ROOT`, the `ALGOLIA_*` keys, etc.)
 are configured as `plain_text` bindings on the worker by Terraform; no
@@ -273,8 +277,14 @@ database — they live in R2.
 
 Migrations are in `shared/migrations/` and applied by `registry_api setup`
 (`shared/src/db/migrate.rs`), which the deploy runs from CI before the new
-version serves. `cargo run` applies them at startup. Version columns use natural
-collation so `1.10.0` sorts after `1.9.0`.
+version serves. CI takes the binary from the API image; a local
+`terraform apply` runs `target/release/registry_api`, so build it first with
+`cargo build --release -p registry_api`. Its output can hold database values, so
+it goes to the private `<project>-setup-logs` R2 bucket, kept for 30 days. If
+the upload fails, a local apply keeps it in `terraform/api-setup.log`; in CI it
+is lost. The deploy log only shows a one-line result, the object's key and the
+upload's status. `cargo run` applies the migrations at startup. Version columns
+natural collation so `1.10.0` sorts after `1.9.0`.
 
 ## Support tickets
 
@@ -309,8 +319,9 @@ Email is never sent inline in a request. Sending is rendered at the point of the
 action and written to `email_deliveries`, then handed to a queue whose messages
 run `/tasks/send_email`; that handler sends through the worker's `EMAIL`
 binding to Cloudflare Email Sending. A transient failure therefore retries out
-of band instead of failing the request that caused the mail — an admin ticket reply is saved once and delivered
-independently, rather than returning 500 with the reply already committed.
+of band instead of failing the request that caused the mail — an admin ticket
+reply is saved once and delivered independently, rather than returning 500 with
+the reply already committed.
 
 The delivery row is committed before the queue is told about it, so a failed
 hand-off leaves a row nothing would pick up. `/tasks/sweep_pending_emails`, run

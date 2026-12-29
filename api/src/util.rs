@@ -12,7 +12,6 @@ use hyper::http::HeaderName;
 use std::future::Future;
 use std::sync::Arc;
 use tracing::Span;
-use tracing::error;
 use tracing::field;
 use tracing::instrument;
 use url::Url;
@@ -132,12 +131,6 @@ where
         Err(ApiError::MissingAuthentication)
       }
     }
-    .map(|res| {
-      if let Err(err) = &res {
-        error!({ code = err.code() }, "{}", err.message());
-      }
-      res
-    })
     .boxed()
   }
 }
@@ -458,7 +451,7 @@ where
   }
 }
 
-#[instrument(name = "auth", skip(req), err, fields(token.kind, user.id, repo.id))]
+#[instrument(name = "auth", skip(req), fields(token.kind, user.id, repo.id))]
 pub async fn auth_middleware(
   mut req: Request<Body>,
 ) -> ApiResult<Request<Body>> {
@@ -822,9 +815,8 @@ pub mod test {
     std::sync::OnceLock::new();
 
   impl TasksProcess {
-    /// The `registry_api_tasks` binary, built if it is not there yet.
-    /// `cargo test --workspace` (what CI runs) builds it as a matter of
-    /// course; `cargo test -p registry_api` on its own does not.
+    /// The `registry_api_tasks` binary, built once per test process so it
+    /// matches the current `tasks` code.
     fn binary() -> &'static std::path::Path {
       TASKS_BINARY.get_or_init(|| {
         let workspace_root =
@@ -841,16 +833,13 @@ pub mod test {
           "registry_api_tasks{}",
           std::env::consts::EXE_SUFFIX
         ));
-        if !binary.exists() {
-          println!("building registry_api_tasks for the test harness");
-          let mut cmd = std::process::Command::new(env!("CARGO"));
-          cmd.args(["build", "-p", "registry_api_tasks"]);
-          if profile == "release" {
-            cmd.arg("--release");
-          }
-          let status = cmd.current_dir(&workspace_root).status().unwrap();
-          assert!(status.success(), "failed to build registry_api_tasks");
+        let mut cmd = std::process::Command::new(env!("CARGO"));
+        cmd.args(["build", "-p", "registry_api_tasks"]);
+        if profile == "release" {
+          cmd.arg("--release");
         }
+        let status = cmd.current_dir(&workspace_root).status().unwrap();
+        assert!(status.success(), "failed to build registry_api_tasks");
         binary
       })
     }
@@ -1013,7 +1002,6 @@ pub mod test {
         gitlab_client: gitlab_oauth2_client.clone(),
         algolia_client: None,
         email_sender: None,
-        license_store: inner.license_store(),
         registry_url,
         npm_url: inner.npm_url(),
         fallback_registry_url,

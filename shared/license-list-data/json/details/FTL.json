@@ -10,19 +10,10 @@
   "crossRef": [
     {
       "match": "N/A",
-      "url": "http://freetype.fis.uniroma2.it/FTL.TXT",
-      "isValid": true,
-      "isLive": false,
-      "timestamp": "2026-08-27T17:02:26Z",
-      "isWayBackLink": false,
-      "order": 0
-    },
-    {
-      "match": "N/A",
       "url": "http://gitlab.freedesktop.org/freetype/freetype/-/raw/master/docs/FTL.TXT",
       "isValid": true,
       "isLive": false,
-      "timestamp": "2026-08-27T17:02:26Z",
+      "timestamp": "2026-11-25T23:34:56Z",
       "isWayBackLink": false,
       "order": 2
     },
@@ -31,9 +22,18 @@
       "url": "http://git.savannah.gnu.org/cgit/freetype/freetype2.git/tree/docs/FTL.TXT",
       "isValid": true,
       "isLive": true,
-      "timestamp": "2026-08-27T17:02:27Z",
+      "timestamp": "2026-11-25T23:34:56Z",
       "isWayBackLink": false,
       "order": 1
+    },
+    {
+      "match": "N/A",
+      "url": "http://freetype.fis.uniroma2.it/FTL.TXT",
+      "isValid": true,
+      "isLive": false,
+      "timestamp": "2026-11-25T23:35:13Z",
+      "isWayBackLink": false,
+      "order": 0
     }
   ],
   "seeAlso": [

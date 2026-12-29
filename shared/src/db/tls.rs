@@ -29,19 +29,7 @@ use super::DbTls;
 pub fn make_tls_connect(tls: &DbTls) -> anyhow::Result<MakeRustlsConnect> {
   let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
   let verifier: Arc<dyn ServerCertVerifier> = match &tls.server_ca {
-    Some(server_ca) => {
-      let mut roots = rustls::RootCertStore::empty();
-      for cert in CertificateDer::pem_slice_iter(server_ca.as_bytes()) {
-        roots.add(cert?)?;
-      }
-      Arc::new(VerifyCa(
-        WebPkiServerVerifier::builder_with_provider(
-          Arc::new(roots),
-          provider.clone(),
-        )
-        .build()?,
-      ))
-    }
+    Some(server_ca) => Arc::new(VerifyCa::new(server_ca, provider.clone())?),
     None => Arc::new(NoServerVerification(provider.clone())),
   };
   let client_cert = CertificateDer::pem_slice_iter(tls.client_cert.as_bytes())
@@ -59,6 +47,22 @@ pub fn make_tls_connect(tls: &DbTls) -> anyhow::Result<MakeRustlsConnect> {
 /// it is for the name connected to.
 #[derive(Debug)]
 struct VerifyCa(Arc<WebPkiServerVerifier>);
+
+impl VerifyCa {
+  fn new(
+    server_ca: &str,
+    provider: Arc<CryptoProvider>,
+  ) -> anyhow::Result<Self> {
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in CertificateDer::pem_slice_iter(server_ca.as_bytes()) {
+      roots.add(cert?)?;
+    }
+    Ok(Self(
+      WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider)
+        .build()?,
+    ))
+  }
+}
 
 impl ServerCertVerifier for VerifyCa {
   fn verify_server_cert(
@@ -153,5 +157,40 @@ impl ServerCertVerifier for NoServerVerification {
 
   fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
     self.0.signature_verification_algorithms.supported_schemes()
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  fn verify(leaf: &str) -> Result<ServerCertVerified, rustls::Error> {
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let verifier =
+      VerifyCa::new(include_str!("../../testdata/db_tls/ca_a.pem"), provider)
+        .unwrap();
+    let leaf = CertificateDer::from_pem_slice(leaf.as_bytes()).unwrap();
+    verifier.verify_server_cert(
+      &leaf,
+      &[],
+      &ServerName::try_from("10.0.0.1").unwrap(),
+      &[],
+      UnixTime::now(),
+    )
+  }
+
+  #[test]
+  fn verify_ca_ignores_name() {
+    verify(include_str!("../../testdata/db_tls/leaf_a.pem")).unwrap();
+  }
+
+  #[test]
+  fn verify_ca_rejects_other_ca() {
+    let err =
+      verify(include_str!("../../testdata/db_tls/leaf_b.pem")).unwrap_err();
+    assert!(matches!(
+      err,
+      rustls::Error::InvalidCertificate(CertificateError::UnknownIssuer)
+    ));
   }
 }

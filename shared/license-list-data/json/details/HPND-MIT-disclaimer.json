@@ -8,11 +8,11 @@
   "licenseId": "HPND-MIT-disclaimer",
   "crossRef": [
     {
-      "match": "N/A",
+      "match": "true",
       "url": "https://metacpan.org/release/NLNETLABS/Net-DNS-SEC-1.22/source/LICENSE",
       "isValid": true,
-      "isLive": false,
-      "timestamp": "2026-08-27T17:06:27Z",
+      "isLive": true,
+      "timestamp": "2026-11-25T23:31:52Z",
       "isWayBackLink": false,
       "order": 0
     }

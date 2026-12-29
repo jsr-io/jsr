@@ -70,8 +70,8 @@
 @font-face {
   font-family: "DM Mono";
   font-style: normal;
-  font-weight: bold;
-  src: url("/fonts/DMMono/DMMono-Bold.woff2") format("woff2");
+  font-weight: 500;
+  src: url("/fonts/DMMono/DMMono-Medium.woff2") format("woff2");
   font-display: swap;
 }
 
@@ -371,7 +371,7 @@ body .ddoc {
     }
 
     /* Styles the first H1 in a readme a little differently */
-    h1:first-of-type {
+    h1:first-child {
       @apply mt-0! border-none! mb-6!;
     }
 

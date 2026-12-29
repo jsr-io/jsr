@@ -8,22 +8,22 @@
   "licenseId": "libutil-David-Nugent",
   "crossRef": [
     {
-      "match": "false",
-      "url": "http://web.mit.edu/freebsd/head/lib/libutil/login_ok.3",
-      "isValid": true,
-      "isLive": true,
-      "timestamp": "2026-08-27T17:06:16Z",
-      "isWayBackLink": false,
-      "order": 0
-    },
-    {
       "match": "true",
       "url": "https://cgit.freedesktop.org/libbsd/tree/man/setproctitle.3bsd",
       "isValid": true,
       "isLive": true,
-      "timestamp": "2026-08-27T17:06:41Z",
+      "timestamp": "2026-11-25T23:41:18Z",
       "isWayBackLink": false,
       "order": 1
+    },
+    {
+      "match": "false",
+      "url": "http://web.mit.edu/freebsd/head/lib/libutil/login_ok.3",
+      "isValid": true,
+      "isLive": true,
+      "timestamp": "2026-11-25T23:41:18Z",
+      "isWayBackLink": false,
+      "order": 0
     }
   ],
   "seeAlso": [

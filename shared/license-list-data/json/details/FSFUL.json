@@ -6,11 +6,11 @@
   "licenseId": "FSFUL",
   "crossRef": [
     {
-      "match": "true",
+      "match": "N/A",
       "url": "https://fedoraproject.org/wiki/Licensing/FSF_Unlimited_License",
       "isValid": true,
-      "isLive": true,
-      "timestamp": "2026-08-27T16:57:41Z",
+      "isLive": false,
+      "timestamp": "2026-11-25T23:40:44Z",
       "isWayBackLink": false,
       "order": 0
     }

@@ -23,7 +23,6 @@ mod sitemap;
 mod source_links;
 mod task_dispatch;
 mod token;
-mod tree_sitter;
 mod util;
 
 use crate::api::api_router;
@@ -54,6 +53,8 @@ use shared::traced_router::TracedRouterService;
 use shared::tracing::TracingExportTarget;
 use shared::tracing::setup_tracing;
 
+use anyhow::Context;
+
 use crate::task_dispatch::TaskDispatch;
 
 use axum::Router;
@@ -75,7 +76,6 @@ pub struct MainRouterOptions {
   gitlab_client: auth::gitlab::Oauth2Client,
   algolia_client: Option<AlgoliaClient>,
   email_sender: Option<EmailSender>,
-  license_store: shared::util::LicenseStore,
   registry_url: Url,
   npm_url: Url,
   fallback_registry_url: Option<Url>,
@@ -96,7 +96,6 @@ pub(crate) fn main_router(
     github_client,
     gitlab_client,
     algolia_client,
-    license_store,
     email_sender,
     registry_url,
     npm_url,
@@ -118,7 +117,6 @@ pub(crate) fn main_router(
     .with(gitlab_client)
     .with(algolia_client)
     .with(email_sender)
-    .with(license_store)
     .with(RegistryUrl(registry_url))
     .with(NpmUrl(npm_url))
     .with(FallbackRegistryUrl(fallback_registry_url))
@@ -161,8 +159,11 @@ pub(crate) fn main_router(
 }
 
 /// Migrates the database and upserts the service account token.
-async fn setup(database: &Database, service_account_token: Option<&str>) {
-  database.migrate().await.expect("database schema error");
+async fn setup(
+  database: &Database,
+  service_account_token: Option<&str>,
+) -> anyhow::Result<()> {
+  database.migrate().await.context("database schema error")?;
   database
     .upsert_service_account_token(
       service_account_token
@@ -170,7 +171,8 @@ async fn setup(database: &Database, service_account_token: Option<&str>) {
         .map(token::hash),
     )
     .await
-    .expect("failed to upsert service account token");
+    .context("failed to upsert service account token")?;
+  Ok(())
 }
 
 /// `registry_api setup`: runs [`setup`] and exits. Deploys run this once
@@ -178,19 +180,59 @@ async fn setup(database: &Database, service_account_token: Option<&str>) {
 #[cfg(not(target_arch = "wasm32"))]
 async fn setup_command() {
   let config = config::SetupConfig::parse_from(std::env::args().skip(1));
-  let tls = match (config.db_client_cert, config.db_client_key) {
-    (Some(client_cert), Some(client_key)) => Some(shared::db::DbTls {
-      client_cert,
-      client_key,
-      server_ca: config.db_server_ca,
-    }),
+  let tls = match (
+    config.db_client_cert,
+    config.db_client_key,
+    config.db_server_ca,
+  ) {
+    (Some(client_cert), Some(client_key), server_ca) => {
+      Some(shared::db::DbTls {
+        client_cert,
+        client_key,
+        server_ca,
+      })
+    }
+    (_, _, Some(_)) => {
+      eprintln!("DB_SERVER_CA requires DB_CLIENT_CERT and DB_CLIENT_KEY");
+      std::process::exit(1);
+    }
     _ => None,
   };
-  let database =
-    Database::connect(&config.database_url, 1, Duration::from_secs(15), tls)
-      .await
-      .unwrap();
-  setup(&database, config.service_account_token.as_deref()).await;
+  let result = tokio::time::timeout(Duration::from_secs(600), async {
+    let database =
+      Database::connect(&config.database_url, 1, Duration::from_secs(15), tls)
+        .await?;
+    setup(&database, config.service_account_token.as_deref()).await
+  })
+  .await;
+  match result {
+    Ok(Ok(())) => println!("database setup succeeded"),
+    Ok(Err(err)) => {
+      use shared::db::MigrateError;
+      match err.downcast_ref::<MigrateError>() {
+        Some(MigrateError::Failed {
+          version,
+          description,
+          source,
+        }) => println!(
+          "database setup failed at migration {version} ({description}), SQLSTATE {}",
+          source.code().map_or("unknown", |code| code.code())
+        ),
+        Some(
+          err @ (MigrateError::Missing(_)
+          | MigrateError::Modified(_)
+          | MigrateError::Dirty(_)),
+        ) => println!("database setup failed: {err}"),
+        _ => println!("database setup failed"),
+      }
+      eprintln!("database setup failed: {err:?}");
+      std::process::exit(1);
+    }
+    Err(_) => {
+      println!("database setup timed out");
+      std::process::exit(1);
+    }
+  }
 }
 
 async fn build_router(config: Config) -> App {
@@ -235,7 +277,9 @@ async fn build_options(config: Config) -> MainRouterOptions {
   .unwrap();
 
   if config.setup {
-    setup(&database, config.service_account_token.as_deref()).await;
+    setup(&database, config.service_account_token.as_deref())
+      .await
+      .unwrap();
   }
 
   let s3_client = s3::S3Client::new(
@@ -324,8 +368,6 @@ async fn build_options(config: Config) -> MainRouterOptions {
     )
   });
 
-  let license_store = shared::util::license_store();
-
   let generate_ctx_cache = crate::docs::GenerateCtxCache::new();
   let object_cache = crate::object_cache::ObjectCache::new();
   let registry_metadata_cache = crate::api::RegistryMetadataCache::new();
@@ -342,7 +384,6 @@ async fn build_options(config: Config) -> MainRouterOptions {
     gitlab_client,
     algolia_client,
     email_sender,
-    license_store,
     registry_url: config.registry_url,
     npm_url: config.npm_url,
     fallback_registry_url: config.fallback_registry_url,
@@ -394,6 +435,9 @@ mod worker {
   use shared::worker_js;
   use tower::ServiceExt;
   use wasm_bindgen::prelude::*;
+  // Keeps the crate linked: its start function installs the panic hook that
+  // reports a panic to the runtime.
+  use ::worker as _;
 
   fn config(env: JsValue) -> Result<Config, JsValue> {
     // Each invocation runs on its own tokio runtime, so nothing (the DB
@@ -417,15 +461,13 @@ mod worker {
     let config = config(env)?;
     // Keeps the invocation's span active on every poll: the spans the request
     // starts are parented under whichever span is active.
-    ::worker::observability::in_current_span(worker_js::with_background(
-      async {
-        let app = build_router(config).await;
-        let hyper_req = worker_js::to_hyper_request(request).await?;
-        let Ok(hyper_resp) =
-          TracedRouterService::new(app, true).oneshot(hyper_req).await;
-        worker_js::to_web_response(hyper_resp).await
-      },
-    ))
+    shared::worker_spans::in_active_span(worker_js::with_background(async {
+      let app = build_router(config).await;
+      let hyper_req = worker_js::to_hyper_request(request).await?;
+      let Ok(hyper_resp) =
+        TracedRouterService::new(app, true).oneshot(hyper_req).await;
+      worker_js::to_web_response(hyper_resp).await
+    }))
     .await
   }
 
@@ -437,7 +479,7 @@ mod worker {
   ) -> Result<(), JsValue> {
     let config = config(env)?;
     let trusted_authserv_id = config.inbound_trusted_authserv_id.clone();
-    ::worker::observability::in_current_span(async {
+    shared::worker_spans::in_active_span(worker_js::with_background(async {
       let options = build_options(config).await;
       let raw = message
         .raw_bytes()
@@ -467,7 +509,7 @@ mod worker {
           Err(JsValue::from_str(&format!("ingesting message: {err:?}")))
         }
       }
-    })
+    }))
     .await
   }
 }

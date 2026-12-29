@@ -1,5 +1,5 @@
 [workspace]
-members = ["api", "shared", "tasks"]
+members = ["api", "npm_tarball", "shared", "tasks"]
 resolver = "2"
 
 [workspace.dependencies]
@@ -24,14 +24,14 @@ clap = { version = "4", default-features = false, features = [
     "suggestions",
 ] }
 crc32fast = "1.3.2"
-deno_ast = { version = "0.53.0", features = ["view"] }
+deno_ast = { version = "0.54.0", features = ["view", "visit"] }
 # sync with frontend/deno.json
-deno_doc = { version = "=0.210.0", features = ["comrak"] }
+deno_doc = { version = "=0.213.0", features = ["comrak"] }
 deno_error = "0.7.0"
-deno_graph = "=0.111.0"
+deno_graph = "=0.113.0"
 deno_semver = "0.10.1"
 dotenvy = "0.15.7"
-flate2 = "1"
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 futures = "0.3"
 hyper = "1"
 indexmap = { version = "2.13.0", features = ["serde"] }
@@ -42,19 +42,16 @@ pretty_assertions = "1.4.0"
 rand = "0.8"
 regex = "1.10.2"
 reqwest = { version = "0.13", default-features = false, features = [
-    "rustls",
-    "http2",
     "gzip",
     "brotli",
     "json",
     "form",
     "stream",
-    # For the OTLP exporters' client, see `shared/src/tracing.rs`.
-    "blocking",
 ] }
 rmp-serde = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha1 = "0.10.6"
 sha2 = "0.10.7"
 tar = "0.4"
 thiserror = "2"

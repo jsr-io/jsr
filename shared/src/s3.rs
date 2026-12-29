@@ -73,6 +73,8 @@ pub enum S3Error {
   InvalidListResponse(String),
   #[error("stream failed: {0}")]
   Stream(anyhow::Error),
+  #[error(transparent)]
+  TaskQueue(#[from] crate::task_queue::TaskQueueError),
 }
 
 impl S3Error {
