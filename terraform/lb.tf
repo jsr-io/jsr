@@ -77,7 +77,7 @@ resource "cloudflare_workers_script" "jsr_lb" {
 }
 
 resource "cloudflare_workers_route" "jsr_root" {
-  zone_id = var.cloudflare_zone_id
+  zone_id = cloudflare_zone.default.id
   pattern = "${var.domain_name}/*"
   script  = cloudflare_workers_script.jsr_lb.script_name
 
@@ -85,7 +85,7 @@ resource "cloudflare_workers_route" "jsr_root" {
 }
 
 resource "cloudflare_workers_route" "jsr_api" {
-  zone_id = var.cloudflare_zone_id
+  zone_id = cloudflare_zone.default.id
   pattern = "${local.api_domain}/*"
   script  = cloudflare_workers_script.jsr_lb.script_name
 
@@ -93,7 +93,7 @@ resource "cloudflare_workers_route" "jsr_api" {
 }
 
 resource "cloudflare_workers_route" "jsr_npm" {
-  zone_id = var.cloudflare_zone_id
+  zone_id = cloudflare_zone.default.id
   pattern = "${local.npm_domain}/*"
   script  = cloudflare_workers_script.jsr_lb.script_name
 

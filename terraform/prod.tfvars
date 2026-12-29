@@ -4,7 +4,6 @@ email_from_name                       = "JSR"
 github_client_id                      = "Iv1.c0627603fa450ec3"
 gitlab_client_id                      = "ffcfde310e3fc7cc2e9061c28f08268664a80b7d8b56011d239c46d7debf6fd8"
 cloudflare_account_id                 = "c3f1be9953433bc0c6fcf7df942a5fea"
-cloudflare_zone_id                    = "d0b4d9a871f50fe85f83f8cd9293d9c5"
 cloudflare_custom_firewall_ruleset_id = "08cb96d616564ba8aef74f696884d92c"
 production                            = true
 
