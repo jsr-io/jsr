@@ -45,7 +45,18 @@ export function PackageNav({
   latestVersion,
 }: PackageNavProps) {
   const base = `/@${params.scope}/${params.package}`;
-  const versionedBase = `${base}${params.version ? `@${params.version}` : ""}`;
+  // The files view requires a concrete version in its URL, so reaching it
+  // from the unversioned package page pins the latest version (for example
+  // `/@std/internal/0.225.1`). When that pinned version is the latest one,
+  // link back out without the version so the canonical unversioned URLs are
+  // preserved instead of turning into version-specific ones. Older versions
+  // keep their pin, as do explicitly versioned views on other tabs.
+  const isLatestFilesView = currentTab === "Files" &&
+    params.version !== undefined &&
+    (params.version === latestVersion || params.version === "latest");
+  const versionedBase = `${base}${
+    params.version && !isLatestFilesView ? `@${params.version}` : ""
+  }`;
 
   return (
     <Nav noTopMargin>
