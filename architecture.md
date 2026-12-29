@@ -278,8 +278,8 @@ database — they live in R2.
 
 Migrations are in `shared/migrations/` and applied by `registry_api setup`
 (`shared/src/db/migrate.rs`), which the deploy runs from CI before the new
-version serves. CI takes the binary from the API image; a local
-`terraform apply` runs `target/release/registry_api`, so build it first with
+version serves. CI builds `target/release/registry_api` in the `api-setup` job;
+a local `terraform apply` runs the same path, so build it first with
 `cargo build --release -p registry_api`. Its output can hold database values, so
 it goes to the private `<project>-setup-logs` R2 bucket, kept for 30 days. If
 the upload fails, a local apply keeps it in `terraform/api-setup.log`; in CI it
@@ -386,14 +386,14 @@ with a search-only API key directly from the browser for instant results.
 The indices, their settings (searchable attributes, faceting, ranking), and the
 scoped API keys (one write key for the API, search-only keys for the frontend)
 are provisioned declaratively via the Algolia Terraform provider
-(`terraform/
-algolia.tf`). The reindex tools only push documents and inherit
+(`terraform/algolia.tf`). The reindex tools only push documents and inherit
 those settings through the atomic index swap.
 
 ## Infrastructure
 
 Infrastructure is managed with Terraform in `terraform/` (the Workers,
-Hyperdrive, Queues, Cloud SQL, R2 buckets, and GitHub Actions OIDC).
+Hyperdrive, Queues, Cloud SQL, R2 buckets, Cloudflare DNS, Algolia, Turnstile,
+and GitHub Actions OIDC).
 
 ### Production Deployment
 
