@@ -65,10 +65,6 @@ variable "cloudflare_account_id" {
   type = string
 }
 
-variable "cloudflare_zone_id" {
-  type = string
-}
-
 variable "cloudflare_custom_firewall_ruleset_id" {
   description = "ID of the zone's existing http_request_firewall_custom entrypoint ruleset, imported into cloudflare_ruleset.custom_firewall. Only used in production."
   type        = string

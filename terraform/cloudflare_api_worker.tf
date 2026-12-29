@@ -51,7 +51,7 @@ locals {
     "EMAIL_FROM_NAME"             = var.email_from_name
 
     "CLOUDFLARE_ACCOUNT_ID"        = var.cloudflare_account_id
-    "CLOUDFLARE_ZONE_ID"           = var.cloudflare_zone_id
+    "CLOUDFLARE_ZONE_ID"           = cloudflare_zone.default.id
     "CLOUDFLARE_ANALYTICS_DATASET" = local.worker_download_analytics_dataset
   }
 
