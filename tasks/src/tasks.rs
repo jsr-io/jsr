@@ -215,6 +215,10 @@ pub async fn recompute_version_meta_handler(
     .get_package_version(&job.scope, &job.name, &job.version)
     .await?
     .ok_or(SharedError::PackageVersionNotFound)?;
+  let is_private = db
+    .get_package_is_private(&job.scope, &job.name)
+    .await?
+    .ok_or(SharedError::PackageVersionNotFound)?;
 
   let mut files = HashMap::new();
   for file in db
@@ -224,7 +228,7 @@ pub async fn recompute_version_meta_handler(
     let s3_path =
       s3_paths::file_path(&job.scope, &job.name, &job.version, &file.path);
     let bytes = buckets
-      .modules_bucket
+      .modules(is_private)
       .download(s3_path.into())
       .await?
       .ok_or_else(|| {
@@ -341,6 +345,11 @@ pub async fn npm_tarball_build(
   npm_url: Url,
   cache_purge: CachePurge,
 ) -> TaskResult<()> {
+  let is_private = db
+    .get_package_is_private(&job.scope, &job.name)
+    .await?
+    .ok_or(SharedError::PackageVersionNotFound)?;
+
   let is_already_built = db
     .get_npm_tarball(
       &job.scope,
@@ -393,8 +402,9 @@ pub async fn npm_tarball_build(
       dependencies,
       exports: version.exports,
     };
-    let npm_tarball = shared::util::spawn_blocking(|| {
-      rebuild_npm_tarball(span, registry_url, buckets.modules_bucket, data)
+    let modules_bucket = buckets.modules(is_private).clone();
+    let npm_tarball = shared::util::spawn_blocking(move || {
+      rebuild_npm_tarball(span, registry_url, modules_bucket, data)
     })
     .await
     .unwrap()?;
@@ -416,7 +426,7 @@ pub async fn npm_tarball_build(
       NPM_TARBALL_REVISION,
     );
     buckets
-      .npm_bucket
+      .npm(is_private)
       .upload(
         npm_tarball_path.into(),
         UploadTaskBody::Bytes(Bytes::from(npm_tarball.tarball)),
@@ -437,7 +447,7 @@ pub async fn npm_tarball_build(
     generate_npm_version_manifest(db, &npm_url, &job.scope, &job.name).await?;
   let content = serde_json::to_vec_pretty(&npm_version_manifest)?;
   buckets
-    .npm_bucket
+    .npm(is_private)
     .upload(
       npm_version_manifest_path.into(),
       UploadTaskBody::Bytes(content.into()),

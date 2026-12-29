@@ -30,6 +30,7 @@ use shared::models::PublishingTask;
 use shared::models::PublishingTaskError;
 use shared::models::PublishingTaskStatus;
 use shared::npm::NPM_TARBALL_REVISION;
+use shared::s3::BucketWithQueue;
 use shared::s3::Buckets;
 use shared::s3::CACHE_CONTROL_IMMUTABLE;
 use shared::s3::CACHE_CONTROL_MANIFEST;
@@ -195,12 +196,26 @@ pub async fn publish_task(
         return Ok(());
       }
       PublishingTaskStatus::Processed => {
+        let is_private = db
+          .get_package_is_private(
+            &publishing_task.package_scope,
+            &publishing_task.package_name,
+          )
+          .await?
+          .ok_or_else(|| {
+            error!(
+              "package not found during manifest upload: {}/{}",
+              &publishing_task.package_scope, &publishing_task.package_name
+            );
+            SharedError::InternalServerError
+          })?;
         upload_package_manifest(
           &db,
           &buckets,
           &registry_url,
           &cache_purge,
           &publishing_task,
+          is_private,
         )
         .await?;
         upload_npm_version_manifest(
@@ -209,6 +224,7 @@ pub async fn publish_task(
           &npm_url,
           &cache_purge,
           &publishing_task,
+          is_private,
         )
         .await?;
         publishing_task = db
@@ -354,10 +370,11 @@ async fn process_publishing_task(
     readme_path,
     meta,
     license,
+    is_private,
   } = output;
 
   upload_version_manifest(
-    buckets,
+    buckets.modules(is_private),
     publishing_task,
     &file_infos,
     exports.clone().into_inner(),
@@ -390,7 +407,7 @@ async fn process_publishing_task(
 }
 
 async fn upload_version_manifest(
-  buckets: &Buckets,
+  modules_bucket: &BucketWithQueue,
   publishing_task: &PublishingTask,
   file_infos: &[crate::tarball::FileInfo],
   exports: IndexMap<String, String>,
@@ -419,8 +436,7 @@ async fn upload_version_manifest(
     module_graph_2,
   };
   let content = serde_json::to_vec(&version_metadata)?;
-  buckets
-    .modules_bucket
+  modules_bucket
     .upload(
       version_metadata_s3_path.into(),
       UploadTaskBody::Bytes(content.into()),
@@ -518,6 +534,7 @@ async fn upload_package_manifest(
   registry_url: &Url,
   cache_purge: &CachePurge,
   publishing_task: &PublishingTask,
+  is_private: bool,
 ) -> Result<(), anyhow::Error> {
   let package_metadata_s3_path = shared::s3_paths::package_metadata(
     &publishing_task.package_scope,
@@ -531,7 +548,7 @@ async fn upload_package_manifest(
   .await?;
   let content = serde_json::to_vec(&package_metadata)?;
   buckets
-    .modules_bucket
+    .modules(is_private)
     .upload(
       package_metadata_s3_path.into(),
       UploadTaskBody::Bytes(content.into()),
@@ -564,6 +581,7 @@ async fn upload_npm_version_manifest(
   npm_url: &Url,
   cache_purge: &CachePurge,
   publishing_task: &PublishingTask,
+  is_private: bool,
 ) -> Result<(), anyhow::Error> {
   let npm_version_manifest_path_s3_path =
     shared::s3_paths::npm_version_manifest_path(
@@ -579,7 +597,7 @@ async fn upload_npm_version_manifest(
   .await?;
   let content = serde_json::to_vec_pretty(&npm_version_manifest)?;
   buckets
-    .npm_bucket
+    .npm(is_private)
     .upload(
       npm_version_manifest_path_s3_path.into(),
       shared::s3::UploadTaskBody::Bytes(content.into()),

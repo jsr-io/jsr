@@ -367,6 +367,7 @@ pub struct ApiPackage {
   pub latest_version: Option<String>,
   pub when_featured: Option<DateTime<Utc>>,
   pub is_archived: bool,
+  pub is_private: bool,
   pub readme_source: ApiReadmeSource,
   /// Symbols documented by the latest version, or `None` for packages whose
   /// latest version predates the count being recorded.
@@ -403,6 +404,7 @@ impl From<PackageWithGitHubRepoAndMeta> for ApiPackage {
       latest_version: package.latest_version,
       when_featured: package.when_featured,
       is_archived: package.is_archived,
+      is_private: package.is_private,
       readme_source: package.readme_source.into(),
     }
   }
@@ -423,6 +425,7 @@ pub enum ApiUpdatePackageRequest {
   ReadmeSource(ApiReadmeSource),
   IsFeatured(bool),
   IsArchived(bool),
+  IsPrivate(bool),
 }
 
 #[derive(Debug, Deserialize, Serialize, Eq, PartialEq)]

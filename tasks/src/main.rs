@@ -170,14 +170,22 @@ async fn build_options(config: Config) -> MainRouterOptions {
   let npm_bucket = s3::BucketWithQueue::new(
     s3::Bucket::new(&s3_client, config.npm_bucket).unwrap(),
   );
+  let modules_private_bucket = s3::BucketWithQueue::new(
+    s3::Bucket::new(&s3_client, config.modules_private_bucket).unwrap(),
+  );
+  let npm_private_bucket = s3::BucketWithQueue::new(
+    s3::Bucket::new(&s3_client, config.npm_private_bucket).unwrap(),
+  );
   let ticket_attachments_bucket = s3::BucketWithQueue::new(
     s3::Bucket::new(&s3_client, config.ticket_attachments_bucket).unwrap(),
   );
   let buckets = Buckets {
     publishing_bucket,
     modules_bucket,
+    modules_private_bucket,
     docs_bucket,
     npm_bucket,
+    npm_private_bucket,
     ticket_attachments_bucket,
   };
 

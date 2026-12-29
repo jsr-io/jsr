@@ -89,6 +89,7 @@ pub struct ProcessTarballOutput {
   pub readme_path: Option<PackagePath>,
   pub meta: PackageVersionMeta,
   pub license: String,
+  pub is_private: bool,
 }
 
 pub struct NpmTarballInfo {
@@ -249,6 +250,16 @@ pub async fn process_tarball(
   fallback_registry_url: Option<Url>,
   publishing_task: &PublishingTask,
 ) -> Result<ProcessTarballOutput, PublishError> {
+  let is_private = db
+    .get_package_is_private(
+      &publishing_task.package_scope,
+      &publishing_task.package_name,
+    )
+    .await?
+    .ok_or(PublishError::PackageNotFound)?;
+  let modules_bucket = buckets.modules(is_private);
+  let npm_bucket = buckets.npm(is_private);
+
   let tarball_path = shared::s3_paths::bucket_tarball_path(publishing_task.id);
   let compressed = buckets
     .publishing_bucket
@@ -506,6 +517,16 @@ pub async fn process_tarball(
         })?;
 
       if !local_versions.contains_key(&package_scope) {
+        let dependency_is_private = db
+          .get_package_is_private(&package_scope.scope, &package_scope.package)
+          .await?
+          .unwrap_or(false);
+        if dependency_is_private
+          && (!is_private
+            || package_scope.scope != publishing_task.package_scope)
+        {
+          return Err(PublishError::PrivateJsrDependency(req.req.clone()));
+        }
         let mut versions = db
           .list_package_versions_for_resolution(
             &package_scope.scope,
@@ -670,8 +691,7 @@ pub async fn process_tarball(
     &publishing_task.package_version,
     NPM_TARBALL_REVISION,
   );
-  buckets
-    .npm_bucket
+  npm_bucket
     .upload(
       npm_tarball_path.into(),
       shared::s3::UploadTaskBody::Bytes(Bytes::from(npm_tarball.tarball)),
@@ -716,8 +736,7 @@ pub async fn process_tarball(
       );
 
       async move {
-        buckets
-          .modules_bucket
+        modules_bucket
           .upload(
             s3_path.into(),
             UploadTaskBody::Bytes(bytes),
@@ -748,6 +767,7 @@ pub async fn process_tarball(
     readme_path,
     meta,
     license,
+    is_private,
   })
 }
 
@@ -776,6 +796,9 @@ pub enum PublishError {
     "The package tarball was never fully uploaded. Please publish this version again."
   )]
   MissingTarball,
+
+  #[error("package not found")]
+  PackageNotFound,
 
   #[error("s3 upload error: {0}")]
   S3UploadError(S3Error),
@@ -934,6 +957,11 @@ pub enum PublishError {
   UnresolvableJsrDependency(PackageReq),
 
   #[error(
+    "private 'jsr:' dependency: '{0}', only private packages in the same scope can depend on a private package"
+  )]
+  PrivateJsrDependency(PackageReq),
+
+  #[error(
     "invalid 'jsr:' dependency subpath: '{req}', resolved to {resolved_version}, has no export '{exports_key}'"
   )]
   InvalidJsrDependencySubPath {
@@ -1013,6 +1041,8 @@ impl PublishError {
       PublishError::InvalidJsrDependencySubPath { .. } => {
         Some("invalidJsrDependencySubPath")
       }
+      PublishError::PrivateJsrDependency(_) => Some("privateJsrDependency"),
+      PublishError::PackageNotFound => Some("packageNotFound"),
       PublishError::MissingLicense => Some("missingLicense"),
       PublishError::InvalidLicense => Some("invalidLicense"),
       // Not the publisher's fault: the fallback registry is a piece of this

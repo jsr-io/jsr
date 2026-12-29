@@ -63,6 +63,14 @@ resource "cloudflare_workers_script" "jsr_lb" {
       type    = "service"
       name    = "FRONTEND"
       service = "${var.gcp_project}-jsr-frontend"
+      }, {
+      type        = "r2_bucket"
+      name        = "MODULES_PRIVATE_BUCKET"
+      bucket_name = cloudflare_r2_bucket.modules_private.name
+      }, {
+      type        = "r2_bucket"
+      name        = "NPM_PRIVATE_BUCKET"
+      bucket_name = cloudflare_r2_bucket.npm_private.name
     }
   ]
 

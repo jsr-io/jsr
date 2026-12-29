@@ -181,18 +181,24 @@ impl TestSetup {
     let modules_name = format!("modules-{test_id}");
     let docs_name = format!("docs-{test_id}");
     let npm_name = format!("npm-{test_id}");
+    let modules_private_name = format!("modules-private-{test_id}");
+    let npm_private_name = format!("npm-private-{test_id}");
     let ticket_attachments_name = format!("ticket-attachments-{test_id}");
     let (
       publishing_bucket,
       modules_bucket,
       docs_bucket,
       npm_bucket,
+      modules_private_bucket,
+      npm_private_bucket,
       ticket_attachments_bucket,
     ) = tokio::join!(
       s3.create_bucket(&publishing_name),
       s3.create_bucket(&modules_name),
       s3.create_bucket(&docs_name),
       s3.create_bucket(&npm_name),
+      s3.create_bucket(&modules_private_name),
+      s3.create_bucket(&npm_private_name),
       s3.create_bucket(&ticket_attachments_name),
     );
     let buckets = Buckets {
@@ -200,6 +206,8 @@ impl TestSetup {
       modules_bucket: BucketWithQueue::new(modules_bucket),
       docs_bucket: BucketWithQueue::new(docs_bucket),
       npm_bucket: BucketWithQueue::new(npm_bucket),
+      modules_private_bucket: BucketWithQueue::new(modules_private_bucket),
+      npm_private_bucket: BucketWithQueue::new(npm_private_bucket),
       ticket_attachments_bucket: BucketWithQueue::new(
         ticket_attachments_bucket,
       ),

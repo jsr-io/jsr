@@ -222,8 +222,8 @@ pub fn package_router() -> Router {
       // enough that a new publish appears promptly.
       "/{package}/versions/{version}/docs",
       get(
-        // `_shared`: the docs response is identity-independent (no permission/
-        // member/sudo branch), so the lb may serve it from its shared cache to
+        // `_shared`: the docs response is identity-independent (private
+        // packages opt out), so the lb may serve it from its shared cache to
         // authenticated callers too, rather than bypassing cache on auth.
         util::cache_versioned_shared(
           CacheDuration::FIVE_MINUTES,
@@ -234,7 +234,7 @@ pub fn package_router() -> Router {
     )
     .route(
       // `_shared`: like `docs` above, both search payloads are derived purely
-      // from the published version, with no permission/member/sudo branch, so
+      // from the published version (private packages opt out), so
       // the lb may serve them from its shared cache to authenticated callers
       // instead of bypassing on auth.
       "/{package}/versions/{version}/docs/search",
@@ -285,8 +285,8 @@ pub fn package_router() -> Router {
       // answer. "latest" moves on publish on top of that, so it stays short;
       // it used to be pinned for a day along with everything else.
       //
-      // `_shared`: the handler reads nothing but the buckets, keyed by scope,
-      // package and version — no db, no iam, no permission branch — so the
+      // `_shared`: for public packages the handler reads nothing but the
+      // buckets, keyed by scope, package and version, so the
       // response is identity-independent and the lb may serve it from its
       // shared cache to authenticated callers. Without this every signed-in
       // view of a dependency graph bypassed the cache and paid the full cold
@@ -308,6 +308,10 @@ pub fn package_router() -> Router {
         CacheDuration::FIVE_MINUTES,
         util::json(get_score_handler),
       )),
+    )
+    .route(
+      "/{package}/check-access",
+      get(util::auth(check_access_handler)),
     )
 }
 
@@ -386,8 +390,15 @@ pub async fn list_handler(
 
   let iam = req.iam();
   let can_see_archived = iam.check_scope_admin_access(&scope).await.is_ok();
+  let can_see_private = iam.is_scope_member(&scope).await;
   let (total, packages) = db
-    .list_packages_by_scope(&scope, can_see_archived, start, limit)
+    .list_packages_by_scope(
+      &scope,
+      can_see_archived,
+      can_see_private,
+      start,
+      limit,
+    )
     .await?;
 
   Ok(ApiList {
@@ -466,6 +477,9 @@ pub async fn get_handler(req: Request<Body>) -> ApiResult<ApiPackage> {
     .await?
     .ok_or(ApiError::PackageNotFound)?;
 
+  check_private_read_access(&req, &scope, &package, res_package.0.is_private)
+    .await?;
+
   let mut api_package = ApiPackage::from(res_package);
 
   if let Some(latest_v) = &api_package.latest_version {
@@ -504,6 +518,7 @@ pub async fn update_handler(mut req: Request<Body>) -> ApiResult<ApiPackage> {
     .get_package(&scope, &package_name)
     .await?
     .ok_or(ApiError::PackageNotFound)?;
+  let is_private = package.is_private;
 
   let iam = req.iam();
   // Updating if a package is featured is allowed for admins, update package
@@ -571,6 +586,7 @@ pub async fn update_handler(mut req: Request<Body>) -> ApiResult<ApiPackage> {
         cache_purge,
         &scope,
         &package_name,
+        is_private,
       )
       .await?;
       Ok(ApiPackage::from((package, None, meta)))
@@ -602,6 +618,7 @@ pub async fn update_handler(mut req: Request<Body>) -> ApiResult<ApiPackage> {
         cache_purge,
         &scope,
         &package_name,
+        is_private,
       )
       .await?;
       Ok(package)
@@ -664,6 +681,35 @@ pub async fn update_handler(mut req: Request<Body>) -> ApiResult<ApiPackage> {
           source.into(),
         )
         .await?;
+
+      Ok(ApiPackage::from((package, repo, meta)))
+    }
+    ApiUpdatePackageRequest::IsPrivate(is_private) => {
+      // Artifacts (module files, npm tarballs, manifests) are uploaded to
+      // either the public or the private bucket at publish time and are not
+      // migrated on a visibility change. Allowing a toggle on a package with
+      // published versions would leave private files publicly served (or
+      // public packages broken), so only empty packages may be toggled.
+      if package.is_private != is_private && package.version_count > 0 {
+        return Err(ApiError::PackageVisibilityChangeNotAllowed);
+      }
+      let package = db
+        .update_package_is_private(
+          &user.id,
+          sudo,
+          &scope,
+          &package_name,
+          is_private,
+        )
+        .await?;
+
+      if let Some(algolia_client) = algolia_client {
+        if package.is_private {
+          algolia_client.delete_package(&scope, &package.name);
+        } else {
+          algolia_client.upsert_package(&package, &meta);
+        }
+      }
 
       Ok(ApiPackage::from((package, repo, meta)))
     }
@@ -744,7 +790,7 @@ async fn update_description(
     generate_npm_version_manifest(db, npm_url, scope, &package.name).await?;
   let content = serde_json::to_vec_pretty(&npm_version_manifest)?;
   buckets
-    .npm_bucket
+    .npm(package.is_private)
     .upload(
       npm_version_manifest_path.into(),
       shared::s3::UploadTaskBody::Bytes(content.into()),
@@ -829,6 +875,7 @@ async fn update_github_repository(
 /// Regenerates the package-level `meta.json` and the npm compatibility
 /// version manifest from the current database state, uploads them to their
 /// buckets, and purges their CDN cache entries.
+#[allow(clippy::too_many_arguments)]
 async fn upload_package_manifests(
   db: &Database,
   buckets: &Buckets,
@@ -837,13 +884,14 @@ async fn upload_package_manifests(
   cache_purge: &CachePurge,
   scope: &ScopeName,
   package: &PackageName,
+  is_private: bool,
 ) -> Result<(), ApiError> {
   let package_metadata_path =
     shared::s3_paths::package_metadata(scope, package);
   let package_metadata = PackageMetadata::create(db, scope, package).await?;
   let content = serde_json::to_vec(&package_metadata)?;
   buckets
-    .modules_bucket
+    .modules(is_private)
     .upload(
       package_metadata_path.into(),
       UploadTaskBody::Bytes(content.into()),
@@ -861,7 +909,7 @@ async fn upload_package_manifests(
     generate_npm_version_manifest(db, npm_url, scope, package).await?;
   let content = serde_json::to_vec_pretty(&npm_version_manifest)?;
   buckets
-    .npm_bucket
+    .npm(is_private)
     .upload(
       npm_version_manifest_path.into(),
       UploadTaskBody::Bytes(content.into()),
@@ -901,9 +949,7 @@ pub async fn list_versions_handler(
 
   let db = req.data::<Database>().unwrap();
 
-  db.get_package(&scope, &package)
-    .await?
-    .ok_or(ApiError::PackageNotFound)?;
+  check_read_access(&req, db, &scope, &package).await?;
 
   let (total, versions) = db
     .list_package_versions_paginated(&scope, &package, start, limit)
@@ -980,10 +1026,7 @@ pub async fn get_version_handler(
   Span::current().record("version", field::display(&version));
 
   let db = req.data::<Database>().unwrap();
-  let _ = db
-    .get_package(&scope, &package)
-    .await?
-    .ok_or(ApiError::PackageNotFound)?;
+  check_read_access(&req, db, &scope, &package).await?;
 
   let maybe_version = match version {
     VersionOrLatest::Version(version) => {
@@ -1253,13 +1296,18 @@ pub async fn version_provenance_statements_handler(
   // `<version>_meta.json`, which the publishing client fetches back from the
   // registry after the version is created. Hash the stored manifest here and
   // require the attestation to match it. Fail closed if there is no manifest.
-  let manifest_digest =
-    version_manifest_digest(buckets, &scope, &package, &version)
-      .await?
-      .ok_or_else(|| {
-        error!("no published manifest for version when verifying provenance");
-        SharedError::InternalServerError
-      })?;
+  let manifest_digest = version_manifest_digest(
+    buckets,
+    &scope,
+    &package,
+    &version,
+    db_package.is_private,
+  )
+  .await?
+  .ok_or_else(|| {
+    error!("no published manifest for version when verifying provenance");
+    SharedError::InternalServerError
+  })?;
 
   let name = format!("pkg:jsr/@{}/{}@{}", scope, package, version);
   let rekor_log_id =
@@ -1294,9 +1342,11 @@ async fn version_manifest_digest(
   scope: &ScopeName,
   package: &PackageName,
   version: &Version,
+  is_private: bool,
 ) -> Result<Option<String>, ApiError> {
   let path = shared::s3_paths::version_metadata(scope, package, version);
-  let Some(manifest) = buckets.modules_bucket.download(path.into()).await?
+  let Some(manifest) =
+    buckets.modules(is_private).download(path.into()).await?
   else {
     return Ok(None);
   };
@@ -1333,6 +1383,11 @@ pub async fn version_update_handler(
   let iam = req.iam();
   let (user, sudo) = iam.check_scope_admin_access(&scope).await?;
 
+  let is_private = db
+    .get_package_is_private(&scope, &package)
+    .await?
+    .ok_or(ApiError::PackageNotFound)?;
+
   db.yank_package_version(
     &user.id,
     sudo,
@@ -1351,6 +1406,7 @@ pub async fn version_update_handler(
     cache_purge,
     &scope,
     &package,
+    is_private,
   )
   .await?;
 
@@ -1451,6 +1507,11 @@ pub async fn version_delete_handler(
     }
   }
 
+  let is_private = db
+    .get_package_is_private(&scope, &package)
+    .await?
+    .ok_or(ApiError::PackageNotFound)?;
+
   // Collect the npm tarball rows before the delete cascades them away.
   let npm_tarballs = db
     .list_npm_tarballs_for_version(&scope, &package, &version)
@@ -1469,11 +1530,14 @@ pub async fn version_delete_handler(
   buckets.docs_bucket.delete_file(v2_path.into()).await?;
 
   let path = shared::s3_paths::version_metadata(&scope, &package, &version);
-  buckets.modules_bucket.delete_file(path.into()).await?;
+  buckets.modules(is_private).delete_file(path.into()).await?;
 
   let path =
     shared::s3_paths::file_path_root_directory(&scope, &package, &version);
-  buckets.modules_bucket.delete_directory(path.into()).await?;
+  buckets
+    .modules(is_private)
+    .delete_directory(path.into())
+    .await?;
 
   for npm_tarball in npm_tarballs {
     let path = shared::s3_paths::npm_tarball_path(
@@ -1482,7 +1546,7 @@ pub async fn version_delete_handler(
       &version,
       npm_tarball.revision as u32,
     );
-    buckets.npm_bucket.delete_file(path.into()).await?;
+    buckets.npm(is_private).delete_file(path.into()).await?;
   }
 
   upload_package_manifests(
@@ -1493,6 +1557,7 @@ pub async fn version_delete_handler(
     cache_purge,
     &scope,
     &package,
+    is_private,
   )
   .await?;
 
@@ -1537,6 +1602,8 @@ pub async fn version_tarball_handler(
 
   let db = req.data::<Database>().unwrap();
   let buckets = req.data::<Buckets>().unwrap().clone();
+
+  check_read_access(&req, db, &scope, &package).await?;
 
   let (task, _) = db
     .get_publishing_task_for_version(&scope, &package, &version)
@@ -1590,6 +1657,9 @@ pub async fn get_docs_handler(
     .await?
     .ok_or(ApiError::PackageNotFound)?;
 
+  check_private_read_access(&req, &scope, &package_name, package.is_private)
+    .await?;
+
   // Docs are only served for the latest version of a package. A specific
   // version is accepted only if it is the current latest unyanked version; any
   // other version is rejected so callers fall back to the latest version.
@@ -1627,7 +1697,7 @@ pub async fn get_docs_handler(
       .data::<crate::object_cache::ObjectCache>()
       .unwrap()
       .clone();
-    let modules_bucket = buckets.modules_bucket.clone();
+    let modules_bucket = buckets.modules(package.is_private).clone();
     Either::Left(async move {
       object_cache.download(&modules_bucket, s3_path).await
     })
@@ -1737,6 +1807,9 @@ pub async fn get_docs_search_handler(
     .await?
     .ok_or(ApiError::PackageNotFound)?;
 
+  check_private_read_access(&req, &scope, &package_name, package.is_private)
+    .await?;
+
   // Docs are only served for the latest version of a package. A specific
   // version is accepted only if it is the current latest unyanked version; any
   // other version is rejected so callers fall back to the latest version.
@@ -1814,6 +1887,9 @@ pub async fn get_docs_search_structured_handler(
     .get_package(&scope, &package_name)
     .await?
     .ok_or(ApiError::PackageNotFound)?;
+
+  check_private_read_access(&req, &scope, &package_name, package.is_private)
+    .await?;
 
   // Docs are only served for the latest version of a package. A specific
   // version is accepted only if it is the current latest unyanked version; any
@@ -1925,10 +2001,12 @@ pub async fn get_source_handler(
 
   let db = req.data::<Database>().unwrap();
   let buckets = req.data::<Buckets>().unwrap();
-  let (_, repo, _) = db
+  let (pkg, repo, _) = db
     .get_package(&scope, &package)
     .await?
     .ok_or(ApiError::PackageNotFound)?;
+
+  check_private_read_access(&req, &scope, &package, pkg.is_private).await?;
 
   let maybe_version = match &version_or_latest {
     VersionOrLatest::Version(version) => {
@@ -1944,7 +2022,7 @@ pub async fn get_source_handler(
   let file = if path == "meta.json" {
     let source_file_path = shared::s3_paths::package_metadata(&scope, &package);
     buckets
-      .modules_bucket
+      .modules(pkg.is_private)
       .download(source_file_path.into())
       .await?
   } else if path == format!("{}_meta.json", version.version) {
@@ -1953,7 +2031,7 @@ pub async fn get_source_handler(
     req
       .data::<crate::object_cache::ObjectCache>()
       .unwrap()
-      .download(&buckets.modules_bucket, source_file_path.into())
+      .download(buckets.modules(pkg.is_private), source_file_path.into())
       .await?
   } else if path != "/" {
     let package_path = PackagePath::try_from(path.as_str()).map_err(|err| {
@@ -1968,7 +2046,7 @@ pub async fn get_source_handler(
       &package_path,
     );
     buckets
-      .modules_bucket
+      .modules(pkg.is_private)
       .download(source_file_path.into())
       .await?
   } else {
@@ -1991,7 +2069,7 @@ pub async fn get_source_handler(
           &version.version,
           &path,
           text,
-          buckets,
+          buckets.modules(pkg.is_private),
           req.data::<crate::object_cache::ObjectCache>().unwrap(),
           req.data::<RegistryUrl>().unwrap().0.as_str(),
         )
@@ -2107,7 +2185,7 @@ async fn source_specifier_links(
   version: &Version,
   path: &str,
   source: &str,
-  buckets: &Buckets,
+  modules_bucket: &shared::s3::BucketWithQueue,
   object_cache: &crate::object_cache::ObjectCache,
   registry_url: &str,
 ) -> Vec<crate::source_links::SourceLink> {
@@ -2121,7 +2199,7 @@ async fn source_specifier_links(
   let metadata_path =
     shared::s3_paths::version_metadata(scope, package, version);
   let metadata = match object_cache
-    .download(&buckets.modules_bucket, metadata_path.into())
+    .download(modules_bucket, metadata_path.into())
     .await
   {
     Ok(Some(bytes)) => {
@@ -2224,6 +2302,9 @@ pub async fn get_diff_handler(
     .get_package(&scope, &package_name)
     .await?
     .ok_or(ApiError::PackageNotFound)?;
+
+  check_private_read_access(&req, &scope, &package_name, package.is_private)
+    .await?;
 
   let old_version = db
     .get_package_version(&scope, &package_name, &old_version)
@@ -2356,9 +2437,7 @@ pub async fn list_dependents_handler(
     .clamp(1, 10);
 
   let db = req.data::<Database>().unwrap();
-  db.get_package(&scope, &package)
-    .await?
-    .ok_or(ApiError::PackageNotFound)?;
+  check_read_access(&req, db, &scope, &package).await?;
 
   let (total, deps) = db
     .list_package_dependents(
@@ -2391,9 +2470,7 @@ pub async fn get_downloads_handler(
   Span::current().record("package", field::display(&package));
 
   let db = req.data::<Database>().unwrap();
-  db.get_package(&scope, &package)
-    .await?
-    .ok_or(ApiError::PackageNotFound)?;
+  check_read_access(&req, db, &scope, &package).await?;
 
   let current = Utc::now();
   let start = current - chrono::Duration::days(90);
@@ -2466,6 +2543,8 @@ pub async fn list_dependencies_handler(
   Span::current().record("version", field::display(&version));
 
   let db = req.data::<Database>().unwrap();
+
+  check_read_access(&req, db, &scope, &package).await?;
 
   db.get_package_version(&scope, &package, &version)
     .await?
@@ -2659,7 +2738,13 @@ struct DepTreeLoader {
   scope: ScopeName,
   package: PackageName,
   version: shared::ids::Version,
+  /// The bucket holding the root package's own files (the private modules
+  /// bucket for a private package).
   bucket: shared::s3::BucketWithQueue,
+  /// The public modules bucket, used to resolve dependency files — deps of a
+  /// private package still live in the public bucket.
+  deps_bucket: shared::s3::BucketWithQueue,
+  private_deps: Option<PrivateDeps>,
   exports: Arc<tokio::sync::Mutex<IndexMap<String, IndexMap<String, String>>>>,
   registry_url: Url,
   fallback_registry_url: Option<Url>,
@@ -2719,7 +2804,8 @@ impl DepTreeLoader {
         .boxed()
       }
       "http" | "https" => {
-        let bucket = self.bucket.clone();
+        let bucket = self.deps_bucket.clone();
+        let private_deps = self.private_deps.clone();
         let exports = self.exports.clone();
         let registry_url = self.registry_url.clone();
         let fallback_registry_url = self.fallback_registry_url.clone();
@@ -2803,6 +2889,22 @@ impl DepTreeLoader {
             LoadError::Other(Arc::new(JsErrorBox::from_err(e)))
           })?;
 
+          let package_id = format!("@{}/{}", scope.as_str(), package.as_str());
+          if bytes.is_none()
+            && let Some(private_deps) = &private_deps
+            && private_deps.packages.contains(&package_id)
+          {
+            bytes = private_deps
+              .bucket
+              .download(full_path.clone())
+              .await
+              .map_err(|e| {
+                transient_failure.store(true, Ordering::Relaxed);
+                LoadError::Other(Arc::new(JsErrorBox::from_err(e)))
+              })?
+              .map(|bytes| Arc::<[u8]>::from(&*bytes));
+          }
+
           let mut from_fallback = false;
 
           if bytes.is_none()
@@ -2862,8 +2964,6 @@ impl DepTreeLoader {
             // of one package can therefore come from both registries within a
             // graph — the link tells the reader where the package lives, not
             // which bytes came from where.
-            let package_id =
-              format!("@{}/{}", scope.as_str(), package.as_str());
             fallback_packages.lock().await.insert(package_id);
           }
 
@@ -3095,7 +3195,15 @@ struct DepTreeRegistry {
   url: Url,
   fallback_url: Option<Url>,
   bucket: shared::s3::BucketWithQueue,
+  deps_bucket: shared::s3::BucketWithQueue,
+  private_deps: Option<PrivateDeps>,
   metadata_cache: RegistryMetadataCache,
+}
+
+#[derive(Clone)]
+struct PrivateDeps {
+  bucket: shared::s3::BucketWithQueue,
+  packages: Arc<HashSet<String>>,
 }
 
 #[allow(clippy::result_large_err)]
@@ -3114,6 +3222,8 @@ async fn analyze_deps_tree(
     url: registry_url,
     fallback_url: fallback_registry_url,
     bucket,
+    deps_bucket,
+    private_deps,
     metadata_cache,
   } = registry;
   let VersionMetadata {
@@ -3158,6 +3268,8 @@ async fn analyze_deps_tree(
     package,
     version,
     bucket,
+    deps_bucket,
+    private_deps,
     exports: Default::default(),
     registry_url: registry_url.clone(),
     fallback_registry_url: fallback_registry_url.clone(),
@@ -3530,12 +3642,46 @@ pub async fn get_dependencies_graph_handler(
   // like any other, and it is the document the whole build hangs off, so a
   // request for a package that is being looked at at all reaches the bucket
   // zero times.
-  let s3_path =
+  let s3_path: Arc<str> =
     shared::s3_paths::version_metadata(&scope, &package, &version).into();
-  let version_meta = metadata_cache
-    .get_or_download(MetadataKind::Version, s3_path, &buckets.modules_bucket)
+  let (version_meta, root_bucket, private_deps) = match metadata_cache
+    .get_or_download(
+      MetadataKind::Version,
+      s3_path.clone(),
+      &buckets.modules_bucket,
+    )
     .await?
-    .ok_or(SharedError::PackageVersionNotFound)?;
+  {
+    Some(version_meta) => (version_meta, buckets.modules_bucket.clone(), None),
+    None => {
+      let db = req.data::<Database>().unwrap();
+      let is_private = check_read_access(&req, db, &scope, &package).await?;
+      if !is_private {
+        return Err(SharedError::PackageVersionNotFound.into());
+      }
+      let version_meta = buckets
+        .modules_private_bucket
+        .download(s3_path)
+        .await?
+        .ok_or(SharedError::PackageVersionNotFound)?;
+      let private_packages = db.list_private_package_names(&scope).await?;
+      let packages = req
+        .iam()
+        .readable_private_packages(&scope, &private_packages)
+        .await
+        .into_iter()
+        .map(|name| format!("@{scope}/{name}"))
+        .collect();
+      (
+        Arc::<[u8]>::from(&*version_meta),
+        buckets.modules_private_bucket.clone(),
+        Some(PrivateDeps {
+          bucket: buckets.modules_private_bucket.clone(),
+          packages: Arc::new(packages),
+        }),
+      )
+    }
+  };
   let version_meta = serde_json::from_slice::<VersionMetadata>(&version_meta)?;
 
   let registry_url = req.data::<RegistryUrl>().unwrap().0.clone();
@@ -3548,7 +3694,9 @@ pub async fn get_dependencies_graph_handler(
       DepTreeRegistry {
         url: registry_url,
         fallback_url: fallback_registry_url,
-        bucket: buckets.modules_bucket,
+        bucket: root_bucket,
+        deps_bucket: buckets.modules_bucket,
+        private_deps,
         metadata_cache,
       },
       scope,
@@ -3624,7 +3772,76 @@ pub async fn get_score_handler(
     .await?
     .ok_or(ApiError::PackageNotFound)?;
 
+  check_private_read_access(&req, &scope, &package, pkg.is_private).await?;
+
   Ok(ApiPackageScore::from((&meta, &pkg)))
+}
+
+#[instrument(
+  name = "GET /api/scopes/:scope/packages/:package/check-access",
+  skip(req),
+  err,
+  fields(scope, package)
+)]
+pub async fn check_access_handler(
+  req: Request<Body>,
+) -> ApiResult<Response<Body>> {
+  let scope = req.param_scope()?;
+  let package = req.param_package()?;
+
+  Span::current().record("scope", field::display(&scope));
+  Span::current().record("package", field::display(&package));
+
+  let db = req.data::<Database>().unwrap();
+  check_read_access(&req, db, &scope, &package).await?;
+
+  Ok(
+    Response::builder()
+      .status(StatusCode::NO_CONTENT)
+      .body(Body::empty())
+      .unwrap(),
+  )
+}
+
+fn check_read_access<'a>(
+  req: &'a Request<Body>,
+  db: &'a Database,
+  scope: &'a ScopeName,
+  package: &'a PackageName,
+) -> impl std::future::Future<Output = Result<bool, ApiError>> + Send + 'a {
+  let iam = req.iam();
+  let opt_out = util::shared_cache_opt_out(req);
+  async move {
+    let is_private = db
+      .get_package_is_private(scope, package)
+      .await?
+      .ok_or(ApiError::PackageNotFound)?;
+    if is_private {
+      opt_out();
+      if !iam.can_read_private_package(scope, package).await {
+        return Err(ApiError::PackageNotFound);
+      }
+    }
+    Ok(is_private)
+  }
+}
+
+fn check_private_read_access<'a>(
+  req: &'a Request<Body>,
+  scope: &'a ScopeName,
+  package: &'a PackageName,
+  is_private: bool,
+) -> impl std::future::Future<Output = Result<(), ApiError>> + Send + 'a {
+  let iam = req.iam();
+  if is_private {
+    util::shared_cache_opt_out(req)();
+  }
+  async move {
+    if is_private && !iam.can_read_private_package(scope, package).await {
+      return Err(ApiError::PackageNotFound);
+    }
+    Ok(())
+  }
 }
 
 #[cfg(test)]
@@ -5259,7 +5476,7 @@ ggHohNAjhbzDaY2iBW/m3NC5dehGUP4T2GBo/cwGhg==
       .await
       .unwrap();
     resp
-      .expect_err_code(StatusCode::NOT_FOUND, "packageVersionNotFound")
+      .expect_err_code(StatusCode::NOT_FOUND, "packageNotFound")
       .await;
     let mut resp = t
       .http()
@@ -5548,7 +5765,7 @@ ggHohNAjhbzDaY2iBW/m3NC5dehGUP4T2GBo/cwGhg==
       .await
       .unwrap();
     resp
-      .expect_err_code(StatusCode::NOT_FOUND, "packageVersionNotFound")
+      .expect_err_code(StatusCode::NOT_FOUND, "packageNotFound")
       .await;
 
     let task = process_tarball_setup(&t, create_mock_tarball("ok")).await;
@@ -6028,6 +6245,232 @@ ggHohNAjhbzDaY2iBW/m3NC5dehGUP4T2GBo/cwGhg==
       .unwrap();
     let package: ApiPackage = resp.expect_ok().await;
     assert!(!package.is_archived);
+  }
+
+  #[tokio::test]
+  async fn private_package_access() {
+    let mut t = TestSetup::new().await;
+
+    let scope = t.scope.scope.clone();
+    let name = PackageName::try_from("foo").unwrap();
+    let res = t
+      .ephemeral_database
+      .create_package(&scope, &name)
+      .await
+      .unwrap();
+    assert!(matches!(res, CreatePackageResult::Ok(_)));
+
+    // Only scope admins may toggle visibility, and only before publishing.
+    let mut resp = t
+      .http()
+      .patch("/api/scopes/scope/packages/foo")
+      .body_json(json!({ "isPrivate": true }))
+      .call()
+      .await
+      .unwrap();
+    let package: ApiPackage = resp.expect_ok().await;
+    assert!(package.is_private);
+
+    let task = process_tarball_setup2(
+      &t,
+      create_mock_tarball("ok"),
+      &name,
+      &Version::try_from("1.2.3").unwrap(),
+      false,
+    )
+    .await;
+    assert_eq!(task.status, PublishingTaskStatus::Success, "{:?}", task);
+
+    // The scope member sees the package.
+    let mut resp = t
+      .http()
+      .get("/api/scopes/scope/packages/foo")
+      .call()
+      .await
+      .unwrap();
+    let package: ApiPackage = resp.expect_ok().await;
+    assert!(package.is_private);
+
+    // Anonymous callers see a 404, indistinguishable from a missing package.
+    let mut resp = t
+      .http()
+      .get("/api/scopes/scope/packages/foo")
+      .token(None)
+      .call()
+      .await
+      .unwrap();
+    resp
+      .expect_err_code(StatusCode::NOT_FOUND, "packageNotFound")
+      .await;
+
+    // So do authenticated non-members.
+    let user2_token = t.user2.token.clone();
+    let mut resp = t
+      .http()
+      .get("/api/scopes/scope/packages/foo")
+      .token(Some(&user2_token))
+      .call()
+      .await
+      .unwrap();
+    resp
+      .expect_err_code(StatusCode::NOT_FOUND, "packageNotFound")
+      .await;
+
+    // The same masking applies to versions, docs, and the source browser.
+    for path in [
+      "/api/scopes/scope/packages/foo/versions",
+      "/api/scopes/scope/packages/foo/versions/1.2.3",
+      "/api/scopes/scope/packages/foo/versions/1.2.3/source?path=/",
+      "/api/scopes/scope/packages/foo/check-access",
+    ] {
+      let mut resp = t.http().get(path).token(None).call().await.unwrap();
+      resp
+        .expect_err_code(StatusCode::NOT_FOUND, "packageNotFound")
+        .await;
+    }
+
+    // check-access succeeds for the scope member.
+    let resp = t
+      .http()
+      .get("/api/scopes/scope/packages/foo/check-access")
+      .call()
+      .await
+      .unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+
+    for path in [
+      "/api/scopes/scope/packages/foo/versions/1.2.3/docs",
+      "/api/scopes/scope/packages/foo/versions/1.2.3/docs/search",
+      "/api/scopes/scope/packages/foo/versions/1.2.3/dependencies/graph",
+    ] {
+      let resp = t.http().get(path).call().await.unwrap();
+      assert_eq!(resp.status(), StatusCode::OK, "{path}");
+      assert!(resp.headers().get("x-jsr-cache-shared").is_none(), "{path}");
+      let cache_control = resp
+        .headers()
+        .get("cache-control")
+        .unwrap()
+        .to_str()
+        .unwrap();
+      assert!(cache_control.starts_with("private"), "{path}");
+
+      let resp = t.http().get(path).token(None).call().await.unwrap();
+      assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{path}");
+      assert!(resp.headers().get("x-jsr-cache-shared").is_none(), "{path}");
+    }
+
+    let meta_path = shared::s3_paths::package_metadata(&scope, &name);
+    assert!(
+      t.buckets
+        .modules_bucket
+        .download(meta_path.clone().into())
+        .await
+        .unwrap()
+        .is_none()
+    );
+    assert!(
+      t.buckets
+        .modules_private_bucket
+        .download(meta_path.into())
+        .await
+        .unwrap()
+        .is_some()
+    );
+    let version_meta_path = shared::s3_paths::version_metadata(
+      &scope,
+      &name,
+      &Version::try_from("1.2.3").unwrap(),
+    );
+    assert!(
+      t.buckets
+        .modules_bucket
+        .download(version_meta_path.clone().into())
+        .await
+        .unwrap()
+        .is_none()
+    );
+    assert!(
+      t.buckets
+        .modules_private_bucket
+        .download(version_meta_path.into())
+        .await
+        .unwrap()
+        .is_some()
+    );
+
+    let bar_name = PackageName::try_from("bar").unwrap();
+    let version = Version::try_from("1.2.3").unwrap();
+    let task = process_tarball_setup2(
+      &t,
+      create_mock_tarball("depends_on_ok"),
+      &bar_name,
+      &version,
+      false,
+    )
+    .await;
+    assert_eq!(task.status, PublishingTaskStatus::Failure, "{:?}", task);
+    assert_eq!(task.error.unwrap().code, "privateJsrDependency");
+
+    let mut resp = t
+      .http()
+      .patch("/api/scopes/scope/packages/bar")
+      .body_json(json!({ "isPrivate": true }))
+      .call()
+      .await
+      .unwrap();
+    let package: ApiPackage = resp.expect_ok().await;
+    assert!(package.is_private);
+
+    let task = process_tarball_setup2(
+      &t,
+      create_mock_tarball("depends_on_ok"),
+      &bar_name,
+      &version,
+      false,
+    )
+    .await;
+    assert_eq!(task.status, PublishingTaskStatus::Success, "{:?}", task);
+
+    let mut resp = t
+      .http()
+      .get("/api/scopes/scope/packages/bar/versions/1.2.3/dependencies/graph")
+      .call()
+      .await
+      .unwrap();
+    let graph: Vec<ApiDependencyGraphItem> = resp.expect_ok().await;
+    assert!(
+      !graph.iter().any(|item| matches!(
+        item.dependency,
+        super::DependencyKind::Error { .. }
+      )),
+      "{graph:?}"
+    );
+    let foo = graph
+      .iter()
+      .find(|item| {
+        matches!(
+          &item.dependency,
+          super::DependencyKind::Jsr { scope, package, version, .. }
+            if scope == "scope" && package == "foo" && version == "1.2.3"
+        )
+      })
+      .expect("foo is in the graph");
+    assert!(foo.size.is_some(), "{graph:?}");
+
+    // Visibility can no longer be toggled now that a version is published.
+    let mut resp = t
+      .http()
+      .patch("/api/scopes/scope/packages/foo")
+      .body_json(json!({ "isPrivate": false }))
+      .call()
+      .await
+      .unwrap();
+    resp
+      .expect_err_code(
+        StatusCode::CONFLICT,
+        "packageVisibilityChangeNotAllowed",
+      )
+      .await;
   }
 
   #[tokio::test]

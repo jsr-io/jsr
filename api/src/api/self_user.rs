@@ -29,6 +29,7 @@ use crate::util::decode_json;
 use shared::db::Database;
 use shared::db::UserDeleteResult;
 use shared::models::PackagePublishPermission;
+use shared::models::PackageReadPermission;
 use shared::models::Permission;
 use shared::models::TokenType;
 use shared::models::UserPublic;
@@ -271,6 +272,9 @@ async fn create_token(
     if let Some(email_sender) = email_sender {
       let permissions = if let Some(permissions) = &token.permissions {
         match &permissions.0[0] {
+          Permission::PackagePublish(PackagePublishPermission::Full {}) => {
+            Cow::Borrowed("Publish new versions to any package in any scope")
+          }
           Permission::PackagePublish(PackagePublishPermission::Scope {
             scope,
           }) => Cow::Owned(format!(
@@ -293,6 +297,22 @@ async fn create_token(
             "Publish the {} version of the @{}/{} package",
             version, scope, package
           )),
+          Permission::PackageRead(PackageReadPermission::Package {
+            scope,
+            package,
+          }) => Cow::Owned(format!(
+            "Read the private @{}/{} package",
+            scope, package
+          )),
+          Permission::PackageRead(PackageReadPermission::Scope { scope }) => {
+            Cow::Owned(format!(
+              "Read any private package of the @{} scope",
+              scope
+            ))
+          }
+          Permission::PackageRead(PackageReadPermission::Full {}) => {
+            Cow::Borrowed("Read any private package in any scope")
+          }
         }
       } else {
         Cow::Borrowed("Full account access")

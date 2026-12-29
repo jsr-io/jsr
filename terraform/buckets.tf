@@ -23,6 +23,18 @@ resource "cloudflare_r2_bucket" "npm" {
   location   = "enam"
 }
 
+resource "cloudflare_r2_bucket" "modules_private" {
+  account_id = var.cloudflare_account_id
+  name       = "${var.gcp_project}-modules-private"
+  location   = "enam"
+}
+
+resource "cloudflare_r2_bucket" "npm_private" {
+  account_id = var.cloudflare_account_id
+  name       = "${var.gcp_project}-npm-private"
+  location   = "enam"
+}
+
 // Files people attach to support emails. Kept apart from the registry buckets:
 // nothing here is public, and the contents come from strangers.
 resource "cloudflare_r2_bucket" "ticket_attachments" {
@@ -51,9 +63,11 @@ resource "cloudflare_account_token" "buckets_rw" {
     ]
     resources = jsonencode({
       "com.cloudflare.edge.r2.bucket.${var.cloudflare_account_id}_default_${cloudflare_r2_bucket.modules.name}"            = "*",
+      "com.cloudflare.edge.r2.bucket.${var.cloudflare_account_id}_default_${cloudflare_r2_bucket.modules_private.name}"    = "*",
       "com.cloudflare.edge.r2.bucket.${var.cloudflare_account_id}_default_${cloudflare_r2_bucket.publishing.name}"         = "*",
       "com.cloudflare.edge.r2.bucket.${var.cloudflare_account_id}_default_${cloudflare_r2_bucket.docs.name}"               = "*",
       "com.cloudflare.edge.r2.bucket.${var.cloudflare_account_id}_default_${cloudflare_r2_bucket.npm.name}"                = "*",
+      "com.cloudflare.edge.r2.bucket.${var.cloudflare_account_id}_default_${cloudflare_r2_bucket.npm_private.name}"        = "*",
       "com.cloudflare.edge.r2.bucket.${var.cloudflare_account_id}_default_${cloudflare_r2_bucket.ticket_attachments.name}" = "*"
     })
   }]

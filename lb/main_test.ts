@@ -1,7 +1,8 @@
 // Copyright 2024 the JSR authors. All rights reserved. MIT license.
 
 import { assertEquals } from "@std/assert";
-import { isModuleFilePath, route } from "./main.ts";
+import { handleNPMRequest, isModuleFilePath, route } from "./main.ts";
+import { createFakeBucket } from "./testing.ts";
 import type { PartialBucket, WorkerEnv } from "./types.ts";
 
 // The lb keys its bucket cache entries under a reserved path prefix on the
@@ -24,6 +25,8 @@ Deno.test("route rejects the reserved bucket-cache namespace", async () => {
     NPM_DOMAIN: "npm.jsr.io",
     NPM_BUCKET: bucket,
     MODULES_BUCKET: bucket,
+    NPM_PRIVATE_BUCKET: bucket,
+    MODULES_PRIVATE_BUCKET: bucket,
   };
 
   for (
@@ -74,4 +77,76 @@ Deno.test("the WAF website rules exempt the same module paths as the lb", async 
   ) {
     assertEquals(waf.test(path), isModuleFilePath(path), path);
   }
+});
+
+Deno.test("private npm artifacts are served only after an access check", async () => {
+  Object.defineProperty(globalThis, "caches", {
+    value: { default: undefined },
+    writable: true,
+    configurable: true,
+  });
+
+  const checks: { url: string; authorization: string | null }[] = [];
+  const env: WorkerEnv = {
+    API: {
+      fetch(req: Request) {
+        checks.push({
+          url: req.url,
+          authorization: req.headers.get("Authorization"),
+        });
+        const ok = req.headers.get("Authorization") === "Bearer member";
+        return Promise.resolve(new Response(null, { status: ok ? 204 : 404 }));
+      },
+    } as unknown as Fetcher,
+    FRONTEND: {} as Fetcher,
+    ROOT_DOMAIN: "jsr.io",
+    API_DOMAIN: "api.jsr.io",
+    NPM_DOMAIN: "npm.jsr.io",
+    NPM_BUCKET: createFakeBucket({}),
+    MODULES_BUCKET: createFakeBucket({}),
+    NPM_PRIVATE_BUCKET: createFakeBucket({
+      "@jsr/secret__pkg": { body: "{}", contentType: "application/json" },
+      "~/11/@jsr/secret__pkg/1.0.0.tgz": { body: "tgz" },
+    }),
+    MODULES_PRIVATE_BUCKET: createFakeBucket({}),
+  };
+
+  const anonymous = await handleNPMRequest(
+    new Request("https://npm.jsr.io/@jsr/secret__pkg"),
+    env,
+  );
+  assertEquals(anonymous.status, 404);
+  assertEquals(checks.length, 0);
+
+  const outsider = await handleNPMRequest(
+    new Request("https://npm.jsr.io/@jsr/secret__pkg", {
+      headers: { Authorization: "Bearer outsider" },
+    }),
+    env,
+  );
+  assertEquals(outsider.status, 404);
+  assertEquals(checks.length, 1);
+
+  for (
+    const path of [
+      "/@jsr/secret__pkg",
+      "/@jsr%2fsecret__pkg",
+      "/~/11/@jsr/secret__pkg/1.0.0.tgz",
+    ]
+  ) {
+    const res = await handleNPMRequest(
+      new Request(`https://npm.jsr.io${path}`, {
+        headers: { Authorization: "Bearer member" },
+      }),
+      env,
+    );
+    assertEquals(res.status, 200, path);
+    assertEquals(res.headers.get("Cache-Control"), "private, max-age=300");
+    await res.body?.cancel();
+  }
+  assertEquals(checks.length, 2);
+  assertEquals(
+    checks[1].url,
+    "https://npm.jsr.io/api/scopes/secret/packages/pkg/check-access",
+  );
 });

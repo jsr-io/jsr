@@ -21,10 +21,12 @@ locals {
 
     "DEPLOYMENT_ENVIRONMENT" = var.production ? "production" : "staging"
 
-    "PUBLISHING_BUCKET" = cloudflare_r2_bucket.publishing.name
-    "MODULES_BUCKET"    = cloudflare_r2_bucket.modules.name
-    "DOCS_BUCKET"       = cloudflare_r2_bucket.docs.name
-    "NPM_BUCKET"        = cloudflare_r2_bucket.npm.name
+    "PUBLISHING_BUCKET"      = cloudflare_r2_bucket.publishing.name
+    "MODULES_BUCKET"         = cloudflare_r2_bucket.modules.name
+    "MODULES_PRIVATE_BUCKET" = cloudflare_r2_bucket.modules_private.name
+    "DOCS_BUCKET"            = cloudflare_r2_bucket.docs.name
+    "NPM_BUCKET"             = cloudflare_r2_bucket.npm.name
+    "NPM_PRIVATE_BUCKET"     = cloudflare_r2_bucket.npm_private.name
 
     "TICKET_ATTACHMENTS_BUCKET" = cloudflare_r2_bucket.ticket_attachments.name
 
@@ -98,8 +100,10 @@ locals {
       [for bucket in [
         cloudflare_r2_bucket.publishing,
         cloudflare_r2_bucket.modules,
+        cloudflare_r2_bucket.modules_private,
         cloudflare_r2_bucket.docs,
         cloudflare_r2_bucket.npm,
+        cloudflare_r2_bucket.npm_private,
         cloudflare_r2_bucket.ticket_attachments,
         ] : {
         type        = "r2_bucket"

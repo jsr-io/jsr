@@ -166,6 +166,35 @@ const NOT_FOUND_CACHE_SECS: usize = 60;
 static X_JSR_CACHE_SHARED: HeaderName =
   HeaderName::from_static("x-jsr-cache-shared");
 
+#[derive(Clone, Default)]
+struct SharedCacheOptOut(Arc<std::sync::atomic::AtomicBool>);
+
+pub fn shared_cache_opt_out(req: &Request<Body>) -> impl Fn() + Send + Sync {
+  let opt_out = req.extensions().get::<SharedCacheOptOut>().cloned();
+  move || {
+    if let Some(opt_out) = &opt_out {
+      opt_out.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+  }
+}
+
+fn enable_shared_cache_opt_out(
+  req: &mut Request<Body>,
+  shared: bool,
+) -> Option<SharedCacheOptOut> {
+  shared.then(|| {
+    let opt_out = SharedCacheOptOut::default();
+    req.extensions_mut().insert(opt_out.clone());
+    opt_out
+  })
+}
+
+fn is_still_shared(opt_out: Option<SharedCacheOptOut>) -> bool {
+  opt_out.is_some_and(|opt_out| {
+    !opt_out.0.load(std::sync::atomic::Ordering::Relaxed)
+  })
+}
+
 fn mark_shared(res: &mut Response<Body>, shared: bool) {
   if shared {
     res
@@ -293,19 +322,23 @@ where
     })
     .unwrap();
   let handler = Arc::new(handler);
-  move |req: Request<Body>| {
+  move |mut req: Request<Body>| {
     let handler = handler.clone();
     let value = value.clone();
     let private_value = private_value.clone();
     async move {
-      // A shared route is identity-independent, so it stays `public` for every
-      // caller; otherwise authenticated callers get the `private` value.
-      let public = shared || req.iam().is_anonymous();
+      let anonymous = req.iam().is_anonymous();
       // No `:version` param (e.g. the diff route's old/new versions are both
       // pinned) ⇒ never "latest" ⇒ a missing entrypoint/symbol is immutable.
       let is_latest =
         req.param("version").map(|v| v == "latest").unwrap_or(false);
-      let mut res = match handler(req).await {
+      let opt_out = enable_shared_cache_opt_out(&mut req, shared);
+      let result = handler(req).await;
+      // A shared route is identity-independent, so it stays `public` for every
+      // caller; otherwise authenticated callers get the `private` value.
+      let shared = is_still_shared(opt_out);
+      let public = shared || anonymous;
+      let mut res = match result {
         Ok(res) => res,
         Err(err) if is_cacheable_error_status(err.status_code()) => {
           let long_lived = || if public { value } else { private_value };
@@ -407,18 +440,22 @@ where
     })
     .unwrap();
   let handler = Arc::new(handler);
-  move |req: Request<Body>| {
+  move |mut req: Request<Body>| {
     let handler = handler.clone();
     let latest_value = latest_value.clone();
     let versioned_value = versioned_value.clone();
     let private_latest_value = private_latest_value.clone();
     let private_versioned_value = private_versioned_value.clone();
     async move {
-      // Shared routes are identity-independent ⇒ `public` for every caller.
-      let public = shared || req.iam().is_anonymous();
+      let anonymous = req.iam().is_anonymous();
       let is_latest =
         req.param("version").map(|v| v == "latest").unwrap_or(true);
-      let mut res = match handler(req).await {
+      let opt_out = enable_shared_cache_opt_out(&mut req, shared);
+      let result = handler(req).await;
+      // Shared routes are identity-independent ⇒ `public` for every caller.
+      let shared = is_still_shared(opt_out);
+      let public = shared || anonymous;
+      let mut res = match result {
         Ok(res) => res,
         Err(err) if is_cacheable_error_status(err.status_code()) => {
           let long_lived = || {
@@ -871,6 +908,14 @@ pub mod test {
         .env("MODULES_BUCKET", inner.buckets.modules_bucket.bucket.name())
         .env("DOCS_BUCKET", inner.buckets.docs_bucket.bucket.name())
         .env("NPM_BUCKET", inner.buckets.npm_bucket.bucket.name())
+        .env(
+          "MODULES_PRIVATE_BUCKET",
+          inner.buckets.modules_private_bucket.bucket.name(),
+        )
+        .env(
+          "NPM_PRIVATE_BUCKET",
+          inner.buckets.npm_private_bucket.bucket.name(),
+        )
         .env(
           "TICKET_ATTACHMENTS_BUCKET",
           inner.buckets.ticket_attachments_bucket.bucket.name(),

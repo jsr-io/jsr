@@ -746,6 +746,33 @@ impl Database {
       .await
   }
 
+  #[instrument(name = "Database::get_package_is_private", skip(self), err)]
+  pub async fn get_package_is_private(
+    &self,
+    scope: &ScopeName,
+    name: &PackageName,
+  ) -> Result<Option<bool>> {
+    query_scalar::<bool>(
+      "SELECT is_private FROM packages WHERE scope = $1 AND name = $2",
+      &[&scope, &name],
+    )
+    .fetch_optional(&self.pool)
+    .await
+  }
+
+  #[instrument(name = "Database::list_private_package_names", skip(self), err)]
+  pub async fn list_private_package_names(
+    &self,
+    scope: &ScopeName,
+  ) -> Result<Vec<PackageName>> {
+    query_scalar::<PackageName>(
+      "SELECT name FROM packages WHERE scope = $1 AND is_private",
+      &[&scope],
+    )
+    .fetch_all(&self.pool)
+    .await
+  }
+
   #[instrument(name = "Database::create_package", skip(self), err)]
   pub async fn create_package(
     &self,
@@ -1069,6 +1096,45 @@ impl Database {
       RETURNING ", PACKAGE_SELECT, r#",
         (SELECT COUNT(created_at) FROM package_versions WHERE scope = packages.scope AND name = packages.name) as "version_count",
         (SELECT version FROM package_versions WHERE scope = packages.scope AND name = packages.name ORDER BY version DESC LIMIT 1) as "latest_version""#), &[&scope, &name, &when_featured])
+      .fetch_one(&tx)
+      .await?;
+
+    tx.commit().await?;
+
+    Ok(package)
+  }
+
+  #[instrument(name = "Database::update_package_is_private", skip(self), err)]
+  pub async fn update_package_is_private(
+    &self,
+    actor_id: &Uuid,
+    is_sudo: bool,
+    scope: &ScopeName,
+    name: &PackageName,
+    is_private: bool,
+  ) -> Result<Package> {
+    let mut conn = self.pool.get().await?;
+    let tx = conn.transaction().await?;
+
+    audit_log(
+      &tx,
+      actor_id,
+      is_sudo,
+      "package_set_private",
+      json!({
+          "scope": scope,
+          "name": name,
+          "is_private": is_private,
+      }),
+    )
+    .await?;
+
+    let package = query_as::<Package>(concatcp!("UPDATE packages
+      SET is_private = $3
+      WHERE scope = $1 AND name = $2
+      RETURNING ", PACKAGE_SELECT, r#",
+        (SELECT COUNT(created_at) FROM package_versions WHERE scope = packages.scope AND name = packages.name) as "version_count",
+        (SELECT version FROM package_versions WHERE scope = packages.scope AND name = packages.name ORDER BY version DESC LIMIT 1) as "latest_version""#), &[&scope, &name, &is_private])
       .fetch_one(&tx)
       .await?;
 
@@ -1545,6 +1611,7 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
     &self,
     scope: &ScopeName,
     show_archived: bool,
+    show_private: bool,
     start: i64,
     limit: i64,
   ) -> Result<(usize, Vec<PackageWithGitHubRepoAndMeta>)> {
@@ -1557,14 +1624,14 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
       FROM packages
       LEFT JOIN github_repositories ON packages.github_repository_id = github_repositories.id
       ", PACKAGE_VERSION_LATERAL_JOINS, "
-      WHERE packages.scope = $1 AND ($2 = true OR packages.is_archived = false)
+      WHERE packages.scope = $1 AND ($2 = true OR packages.is_archived = false) AND ($5 = true OR packages.is_private = false)
       ORDER BY packages.is_archived ASC, packages.name
-      OFFSET $3 LIMIT $4"), &[&scope, &show_archived, &start, &limit])
+      OFFSET $3 LIMIT $4"), &[&scope, &show_archived, &start, &limit, &show_private])
       .map(package_with_github_repository_and_meta)
       .fetch_all(&tx)
       .await?;
 
-    let total_packages = query_scalar::<i64>(r#"SELECT COUNT(created_at) FROM packages WHERE scope = $1 AND ($2 = true OR packages.is_archived = false);"#, &[&scope, &show_archived])
+    let total_packages = query_scalar::<i64>(r#"SELECT COUNT(created_at) FROM packages WHERE scope = $1 AND ($2 = true OR packages.is_archived = false) AND ($3 = true OR packages.is_private = false);"#, &[&scope, &show_archived, &show_private])
       .fetch_one(&tx)
       .await?;
 
@@ -1632,7 +1699,7 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
        FROM packages
        LEFT JOIN github_repositories ON packages.github_repository_id = github_repositories.id
        ", PACKAGE_VERSION_LATERAL_JOINS, "
-       WHERE (packages.scope ILIKE $1 OR packages.name ILIKE $2) AND (packages.github_repository_id = $5 OR $5 IS NULL) AND NOT packages.is_archived
+       WHERE (packages.scope ILIKE $1 OR packages.name ILIKE $2) AND (packages.github_repository_id = $5 OR $5 IS NULL) AND NOT packages.is_archived AND NOT packages.is_private
        ORDER BY
          CASE
            WHEN packages.name ILIKE $3 THEN 1 -- Exact match for package name
@@ -1669,7 +1736,7 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
     .fetch_all(&tx)
     .await?;
 
-    let total_packages = query_scalar::<i64>(r#"SELECT COUNT(created_at) FROM packages WHERE (packages.scope ILIKE $1 OR packages.name ILIKE $2) AND (packages.github_repository_id = $3 OR $3 IS NULL) AND NOT packages.is_archived;"#, &[&scope_ilike_query, &package_ilike_query, &maybe_github_repo_id])
+    let total_packages = query_scalar::<i64>(r#"SELECT COUNT(created_at) FROM packages WHERE (packages.scope ILIKE $1 OR packages.name ILIKE $2) AND (packages.github_repository_id = $3 OR $3 IS NULL) AND NOT packages.is_archived AND NOT packages.is_private;"#, &[&scope_ilike_query, &package_ilike_query, &maybe_github_repo_id])
       .fetch_one(&tx)
       .await?;
 
@@ -1691,7 +1758,7 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
       WHERE EXISTS (
         SELECT 1 FROM package_versions
         WHERE scope = packages.scope AND name = packages.name AND is_yanked = false
-      ) AND NOT packages.is_archived
+      ) AND NOT packages.is_archived AND NOT packages.is_private
       ORDER BY packages.created_at DESC
       LIMIT 10"#, &[])
       .fetch_all(&self.pool);
@@ -1699,7 +1766,7 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
     let updated_fut = query_as::<StatsPackageVersion>(r#"SELECT package_versions.scope, package_versions.name, package_versions.version, packages.description
       FROM package_versions
       JOIN packages ON packages.scope = package_versions.scope AND packages.name = package_versions.name
-      WHERE NOT packages.is_archived
+      WHERE NOT packages.is_archived AND NOT packages.is_private
       ORDER BY package_versions.created_at DESC
       LIMIT 10"#, &[])
       .fetch_all(&self.pool);
@@ -1707,7 +1774,7 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
     let featured_fut = query_as::<StatsPackage>(
       r#"SELECT packages.scope, packages.name, packages.description
       FROM packages
-      WHERE packages.when_featured IS NOT NULL AND NOT packages.is_archived
+      WHERE packages.when_featured IS NOT NULL AND NOT packages.is_archived AND NOT packages.is_private
       ORDER BY packages.when_featured DESC
       LIMIT 10"#,
       &[],
@@ -3716,6 +3783,10 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
         (dependency_kind = 'jsr' AND dependency_name = $1)
         OR (dependency_kind = 'npm' AND dependency_name = $2)
       GROUP BY package_scope, package_name
+      HAVING NOT EXISTS (
+        SELECT 1 FROM packages
+        WHERE packages.scope = package_scope AND packages.name = package_name AND packages.is_private
+      )
       ORDER BY package_scope ASC, package_name ASC OFFSET $3 LIMIT $4;
       "#,
       &[
@@ -3735,7 +3806,11 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
         FROM package_version_dependencies
         WHERE (dependency_kind = 'jsr' AND dependency_name = $1)
           OR (dependency_kind = 'npm' AND dependency_name = $2)
-      ) t;"#,
+      ) t
+      WHERE NOT EXISTS (
+        SELECT 1 FROM packages
+        WHERE packages.scope = t.package_scope AND packages.name = t.package_name AND packages.is_private
+      );"#,
       &[&jsr_name, &npm_name],
     )
     .fetch_one(&tx)
@@ -3764,7 +3839,11 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
         FROM package_version_dependencies
         WHERE (dependency_kind = 'jsr' AND dependency_name = $1)
           OR (dependency_kind = 'npm' AND dependency_name = $2)
-      ) t;"#,
+      ) t
+      WHERE NOT EXISTS (
+        SELECT 1 FROM packages
+        WHERE packages.scope = t.package_scope AND packages.name = t.package_name AND packages.is_private
+      );"#,
       &[&jsr_name, &npm_name],
     )
     .fetch_one(&self.pool)
@@ -3931,7 +4010,7 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
         scope, name, updated_at,
         (SELECT created_at FROM package_versions WHERE scope = packages.scope AND name = packages.name ORDER BY version DESC LIMIT 1) as "latest_version_updated_at"
       FROM packages
-      WHERE (SELECT version FROM package_versions WHERE scope = packages.scope AND name = packages.name ORDER BY version DESC LIMIT 1) IS NOT NULL
+      WHERE (SELECT version FROM package_versions WHERE scope = packages.scope AND name = packages.name ORDER BY version DESC LIMIT 1) IS NOT NULL AND NOT is_private
       ORDER BY scope ASC, name ASC
       LIMIT 50000"#, &[])
       .map(|r| {
@@ -4937,10 +5016,13 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
       ", PACKAGE_VERSION_AGG_SELECT, ",
       ", GITHUB_REPOSITORY_SELECT_JOINED, "
       FROM (
-        SELECT package_scope, package_name, MAX(created_at) as last_published_at
+        SELECT publishing_tasks.package_scope, publishing_tasks.package_name, MAX(publishing_tasks.created_at) as last_published_at
         FROM publishing_tasks
-        WHERE user_id = $1 AND status = 'success'
-        GROUP BY package_scope, package_name
+        JOIN packages
+          ON packages.scope = publishing_tasks.package_scope
+          AND packages.name = publishing_tasks.package_name
+        WHERE publishing_tasks.user_id = $1 AND publishing_tasks.status = 'success' AND NOT packages.is_private
+        GROUP BY publishing_tasks.package_scope, publishing_tasks.package_name
         ORDER BY last_published_at DESC
         LIMIT 10
       ) recently_published
