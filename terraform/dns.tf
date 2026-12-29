@@ -3,14 +3,6 @@ locals {
   api_domain = "api.${var.domain_name}"
   npm_domain = "npm.${var.domain_name}"
 
-  google_mx_records = var.production ? {
-    aspmx = { content = "aspmx.l.google.com", priority = 1 }
-    alt1  = { content = "alt1.aspmx.l.google.com", priority = 5 }
-    alt2  = { content = "alt2.aspmx.l.google.com", priority = 5 }
-    alt3  = { content = "alt3.aspmx.l.google.com", priority = 10 }
-    alt4  = { content = "alt4.aspmx.l.google.com", priority = 10 }
-  } : {}
-
   google_site_verifications = var.production ? {
     "1" = "\"google-site-verification=svEANNWD2_UcAIXUk5O4W0PsiZw7DTaXeIQJ-Q_X7Ms\""
     "2" = "\"google-site-verification=xZzY-onIFrY14T8D-pgekmwDHLAXkQREJY1PSDAAxXA\""
@@ -63,18 +55,8 @@ resource "cloudflare_dns_record" "npm_aaaa" {
   ttl     = 1
 }
 
-// Postmark custom Return-Path record (must stay DNS-only).
-resource "cloudflare_dns_record" "pm_bounces" {
-  zone_id = cloudflare_zone.default.id
-  name    = "pm-bounces"
-  type    = "CNAME"
-  content = "pm.mtasv.net"
-  proxied = false
-  ttl     = 1
-}
-
 resource "cloudflare_dns_record" "google_mx" {
-  for_each = local.google_mx_records
+  for_each = {}
 
   zone_id  = cloudflare_zone.default.id
   name     = "@"
@@ -90,7 +72,7 @@ resource "cloudflare_dns_record" "spf" {
   zone_id = cloudflare_zone.default.id
   name    = "@"
   type    = "TXT"
-  content = "\"v=spf1 include:_spf.google.com include:amazonses.com ~all\""
+  content = "\"v=spf1 include:_spf.mx.cloudflare.net include:_spf.google.com include:amazonses.com ~all\""
   ttl     = 1
 }
 
@@ -101,16 +83,6 @@ resource "cloudflare_dns_record" "dmarc" {
   name    = "_dmarc"
   type    = "TXT"
   content = "\"v=DMARC1;p=reject;rua=mailto:e0da73da202942d5bafc68c62767e66e@dmarc-reports.cloudflare.net\""
-  ttl     = 1
-}
-
-resource "cloudflare_dns_record" "dkim_postmark" {
-  count = var.production ? 1 : 0
-
-  zone_id = cloudflare_zone.default.id
-  name    = "20240108104339pm._domainkey"
-  type    = "TXT"
-  content = "\"k=rsa; p=MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQDOtBCBywHYsTBvwjj7g89PcI0YOmJ7YKBhLqMTWvMpsSfBxfuDtZfZpz+5tRTWulmKroUBJQH6pmJAeYtOv1N9NSgEFZIIn/N5Qtojit23b01Bap6dosW/qxXuXLJ1Un7xn7cm1MRAGQJFPRRo+G0xF3bFqtie2JrLxblEq7QKIQIDAQAB\""
   ttl     = 1
 }
 
