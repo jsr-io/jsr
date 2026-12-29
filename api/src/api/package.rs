@@ -1,4 +1,5 @@
 // Copyright 2024 the JSR authors. All rights reserved. MIT license.
+use crate::api::webhooks::webhook_router;
 use crate::router::RequestExt;
 use crate::util::Fetch;
 use anyhow::Context;
@@ -38,6 +39,7 @@ use regex::Regex;
 use serde::Deserialize;
 use serde::Serialize;
 use sha2::Digest;
+use shared::webhooks::Webhooks;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -148,6 +150,7 @@ pub fn package_router() -> Router {
       )),
     )
     .route("/", post(util::json(create_handler)))
+    .nest("/{package}/webhooks", webhook_router())
     .route(
       // Cached aggressively; cache-busted on publish/yank/update/delete via
       // `package_api_cache_urls` (this endpoint has no query params, so the
@@ -421,7 +424,17 @@ pub async fn create_handler(mut req: Request<Body>) -> ApiResult<ApiPackage> {
 
   let res = db.create_package(&scope, &package_name).await?;
   let package = match res {
-    CreatePackageResult::Ok(package) => package,
+    CreatePackageResult::Ok {
+      package,
+      webhook_deliveries,
+    } => {
+      req
+        .data::<Webhooks>()
+        .unwrap()
+        .enqueue(db, webhook_deliveries)
+        .await;
+      package
+    }
     CreatePackageResult::AlreadyExists => {
       return Err(ApiError::PackageAlreadyExists);
     }
@@ -634,7 +647,7 @@ pub async fn update_handler(mut req: Request<Body>) -> ApiResult<ApiPackage> {
       Ok(ApiPackage::from((package, repo, meta)))
     }
     ApiUpdatePackageRequest::IsArchived(is_archived) => {
-      let package = db
+      let (package, webhook_deliveries) = db
         .update_package_is_archived(
           &user.id,
           sudo,
@@ -643,6 +656,11 @@ pub async fn update_handler(mut req: Request<Body>) -> ApiResult<ApiPackage> {
           is_archived,
         )
         .await?;
+      req
+        .data::<Webhooks>()
+        .unwrap()
+        .enqueue(db, webhook_deliveries)
+        .await;
 
       if let Some(algolia_client) = algolia_client {
         if package.is_archived {
@@ -937,10 +955,16 @@ pub async fn delete_handler(req: Request<Body>) -> ApiResult<Response<Body>> {
   let iam = req.iam();
   let (user, sudo) = iam.check_scope_admin_access(&scope).await?;
 
-  let deleted = db.delete_package(&user.id, sudo, &scope, &package).await?;
+  let (deleted, webhook_deliveries) =
+    db.delete_package(&user.id, sudo, &scope, &package).await?;
   if !deleted {
     return Err(ApiError::PackageNotEmpty);
   }
+  req
+    .data::<Webhooks>()
+    .unwrap()
+    .enqueue(db, webhook_deliveries)
+    .await;
 
   let algolia_client = req.data::<Option<AlgoliaClient>>().unwrap();
   if let Some(algolia_client) = algolia_client {
@@ -1333,15 +1357,21 @@ pub async fn version_update_handler(
   let iam = req.iam();
   let (user, sudo) = iam.check_scope_admin_access(&scope).await?;
 
-  db.yank_package_version(
-    &user.id,
-    sudo,
-    &scope,
-    &package,
-    &version,
-    body.yanked,
-  )
-  .await?;
+  let (_, webhook_deliveries) = db
+    .yank_package_version(
+      &user.id,
+      sudo,
+      &scope,
+      &package,
+      &version,
+      body.yanked,
+    )
+    .await?;
+  req
+    .data::<Webhooks>()
+    .unwrap()
+    .enqueue(db, webhook_deliveries)
+    .await;
 
   upload_package_manifests(
     db,
@@ -1456,12 +1486,17 @@ pub async fn version_delete_handler(
     .list_npm_tarballs_for_version(&scope, &package, &version)
     .await?;
 
-  let deleted = db
+  let (deleted, webhook_deliveries) = db
     .delete_package_version(&user_id, sudo, &scope, &package, &version)
     .await?;
   if !deleted {
     return Err(SharedError::PackageVersionNotFound.into());
   }
+  req
+    .data::<Webhooks>()
+    .unwrap()
+    .enqueue(db, webhook_deliveries)
+    .await;
 
   let v1_path = shared::s3_paths::docs_v1_path(&scope, &package, &version);
   let v2_path = shared::s3_paths::docs_v2_path(&scope, &package, &version);
@@ -3706,7 +3741,7 @@ mod test {
         )
         .await
         .unwrap();
-      assert!(matches!(res, CreatePackageResult::Ok(_)));
+      assert!(matches!(res, CreatePackageResult::Ok { .. }));
     }
 
     let mut resp = t.http().get("/api/packages").call().await.unwrap();
@@ -3903,7 +3938,7 @@ mod test {
       .create_package(&scope, &name)
       .await
       .unwrap();
-    assert!(matches!(res, CreatePackageResult::Ok(_)));
+    assert!(matches!(res, CreatePackageResult::Ok { .. }));
 
     let mut resp = t
       .http()
@@ -3957,7 +3992,7 @@ mod test {
       .create_package(&scope, &name)
       .await
       .unwrap();
-    assert!(matches!(res, CreatePackageResult::Ok(_)));
+    assert!(matches!(res, CreatePackageResult::Ok { .. }));
 
     let mut resp = t
       .http()
@@ -4017,7 +4052,7 @@ mod test {
       .create_package(&scope, &name)
       .await
       .unwrap();
-    assert!(matches!(res, CreatePackageResult::Ok(_)));
+    assert!(matches!(res, CreatePackageResult::Ok { .. }));
 
     let mut resp = t
       .http()
@@ -4073,7 +4108,7 @@ mod test {
       .create_package(&scope, &name)
       .await
       .unwrap();
-    assert!(matches!(res, CreatePackageResult::Ok(_)));
+    assert!(matches!(res, CreatePackageResult::Ok { .. }));
 
     t.ephemeral_database
       .create_package_version_for_test(NewPackageVersion {
@@ -4287,7 +4322,7 @@ ggHohNAjhbzDaY2iBW/m3NC5dehGUP4T2GBo/cwGhg==
       .create_package(&scope, &name)
       .await
       .unwrap();
-    assert!(matches!(res, CreatePackageResult::Ok(_)));
+    assert!(matches!(res, CreatePackageResult::Ok { .. }));
 
     t.ephemeral_database
       .create_package_version_for_test(NewPackageVersion {
@@ -4356,7 +4391,7 @@ ggHohNAjhbzDaY2iBW/m3NC5dehGUP4T2GBo/cwGhg==
       .create_package(&scope, &name)
       .await
       .unwrap();
-    assert!(matches!(res, CreatePackageResult::Ok(_)));
+    assert!(matches!(res, CreatePackageResult::Ok { .. }));
 
     let mut resp = t
       .http()
@@ -4556,7 +4591,7 @@ ggHohNAjhbzDaY2iBW/m3NC5dehGUP4T2GBo/cwGhg==
       .create_package(&scope, &name)
       .await
       .unwrap();
-    assert!(matches!(res, CreatePackageResult::Ok(_)));
+    assert!(matches!(res, CreatePackageResult::Ok { .. }));
 
     let mut resp = t
       .http()
@@ -4648,7 +4683,7 @@ ggHohNAjhbzDaY2iBW/m3NC5dehGUP4T2GBo/cwGhg==
       .create_package(&scope, &name)
       .await
       .unwrap();
-    assert!(matches!(res, CreatePackageResult::Ok(_)));
+    assert!(matches!(res, CreatePackageResult::Ok { .. }));
 
     let mut resp = t
       .http()
@@ -4714,7 +4749,7 @@ ggHohNAjhbzDaY2iBW/m3NC5dehGUP4T2GBo/cwGhg==
       .create_package(&scope, &name)
       .await
       .unwrap();
-    assert!(matches!(res, CreatePackageResult::Ok(_)));
+    assert!(matches!(res, CreatePackageResult::Ok { .. }));
 
     let mut resp = t
       .http()
@@ -4784,7 +4819,7 @@ ggHohNAjhbzDaY2iBW/m3NC5dehGUP4T2GBo/cwGhg==
       let res = t.ephemeral_database.create_package(&scope, &name).await;
 
       if i < 11 {
-        assert!(matches!(res.unwrap(), CreatePackageResult::Ok(_)));
+        assert!(matches!(res.unwrap(), CreatePackageResult::Ok { .. }));
       } else {
         assert!(matches!(
           res.unwrap(),
@@ -4815,7 +4850,7 @@ ggHohNAjhbzDaY2iBW/m3NC5dehGUP4T2GBo/cwGhg==
       let res = t.ephemeral_database.create_package(&scope, &name).await;
 
       if i < 11 {
-        assert!(matches!(res.unwrap(), CreatePackageResult::Ok(_)));
+        assert!(matches!(res.unwrap(), CreatePackageResult::Ok { .. }));
       } else {
         assert!(matches!(
           res.unwrap(),
@@ -4844,7 +4879,7 @@ ggHohNAjhbzDaY2iBW/m3NC5dehGUP4T2GBo/cwGhg==
     let name = PackageName::new("foo".to_owned()).unwrap();
     let config_file = PackagePath::try_from("/jsr.json").unwrap();
 
-    let CreatePackageResult::Ok(package) =
+    let CreatePackageResult::Ok { package, .. } =
       t.db().create_package(&scope, &name).await.unwrap()
     else {
       unreachable!();
@@ -4909,7 +4944,7 @@ ggHohNAjhbzDaY2iBW/m3NC5dehGUP4T2GBo/cwGhg==
 
     let name = PackageName::new("foo".to_owned()).unwrap();
 
-    let CreatePackageResult::Ok(_) =
+    let CreatePackageResult::Ok { .. } =
       t.db().create_package(&scope, &name).await.unwrap()
     else {
       unreachable!();
@@ -5817,7 +5852,7 @@ ggHohNAjhbzDaY2iBW/m3NC5dehGUP4T2GBo/cwGhg==
       .create_package(&scope, &name)
       .await
       .unwrap();
-    assert!(matches!(res, CreatePackageResult::Ok(_)));
+    assert!(matches!(res, CreatePackageResult::Ok { .. }));
 
     let url = format!("/api/scopes/{}/packages/{}", scope, name);
     let mut resp = t.http().delete(url).call().await.unwrap();
@@ -5853,7 +5888,7 @@ ggHohNAjhbzDaY2iBW/m3NC5dehGUP4T2GBo/cwGhg==
       .create_package(&scope, &name)
       .await
       .unwrap();
-    assert!(matches!(res, CreatePackageResult::Ok(_)));
+    assert!(matches!(res, CreatePackageResult::Ok { .. }));
 
     let url = format!("/api/scopes/{}/packages/{}", scope, name);
     let token = t.user2.token.clone();
@@ -5881,7 +5916,7 @@ ggHohNAjhbzDaY2iBW/m3NC5dehGUP4T2GBo/cwGhg==
       .create_package(&scope, &name)
       .await
       .unwrap();
-    assert!(matches!(res, CreatePackageResult::Ok(_)));
+    assert!(matches!(res, CreatePackageResult::Ok { .. }));
 
     let url = format!("/api/scopes/{}/packages/{}", scope, name);
     let token = t.user3.token.clone();
@@ -5934,7 +5969,7 @@ ggHohNAjhbzDaY2iBW/m3NC5dehGUP4T2GBo/cwGhg==
       .create_package(&scope, &name)
       .await
       .unwrap();
-    assert!(matches!(res, CreatePackageResult::Ok(_)));
+    assert!(matches!(res, CreatePackageResult::Ok { .. }));
 
     let version = Version::try_from("1.2.3").unwrap();
     let config_file = PackagePath::try_from("/jsr.json").unwrap();
@@ -5968,7 +6003,7 @@ ggHohNAjhbzDaY2iBW/m3NC5dehGUP4T2GBo/cwGhg==
       .create_package(&scope, &name)
       .await
       .unwrap();
-    assert!(matches!(res, CreatePackageResult::Ok(_)));
+    assert!(matches!(res, CreatePackageResult::Ok { .. }));
 
     let mut resp = t
       .http()

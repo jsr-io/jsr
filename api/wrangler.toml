@@ -20,6 +20,10 @@ queue = "local-publish"
 binding = "EMAIL_QUEUE"
 queue = "local-email"
 
+[[queues.producers]]
+binding = "WEBHOOK_QUEUE"
+queue = "local-webhook"
+
 [build]
 command = "../tools/build-worker.sh"
 
@@ -35,6 +39,7 @@ S3_ACCESS_KEY = "minioadmin"
 S3_SECRET_KEY = "minioadmin"
 REGISTRY_URL = "http://jsr.test"
 NPM_URL = "http://npm.jsr.test"
+WEBHOOK_SECRET_ENCRYPTION_KEY = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
 
 [[env.smoke.queues.producers]]
 binding = "PUBLISH_QUEUE"
@@ -43,6 +48,10 @@ queue = "smoke-publish"
 [[env.smoke.queues.producers]]
 binding = "EMAIL_QUEUE"
 queue = "smoke-email"
+
+[[env.smoke.queues.producers]]
+binding = "WEBHOOK_QUEUE"
+queue = "smoke-webhook"
 
 [[env.smoke.hyperdrive]]
 binding = "HYPERDRIVE"

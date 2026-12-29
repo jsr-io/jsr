@@ -877,6 +877,10 @@ pub mod test {
         )
         .env("REGISTRY_URL", registry_url.as_str())
         .env("NPM_URL", inner.npm_url().as_str())
+        .env(
+          "WEBHOOK_SECRET_ENCRYPTION_KEY",
+          shared::test::TEST_WEBHOOK_SECRET_KEY,
+        )
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
@@ -1021,6 +1025,7 @@ pub mod test {
           Some(TEST_TRUSTED_AUTHSERV_ID.to_owned()),
         ),
         task_dispatch: task_dispatch.clone(),
+        webhooks: inner.webhooks(),
       });
 
       Self {
@@ -1104,7 +1109,7 @@ pub mod test {
       .await
       .unwrap();
     assert!(
-      matches!(res, CreatePackageResult::Ok(_))
+      matches!(res, CreatePackageResult::Ok { .. })
         || matches!(res, CreatePackageResult::AlreadyExists)
     );
 

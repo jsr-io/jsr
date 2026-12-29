@@ -31,6 +31,10 @@ use crate::models::TicketKind;
 use crate::models::TicketMessageDirection;
 use crate::models::TicketStatus;
 use crate::models::TokenType;
+use crate::models::WebhookDeliveryStatus;
+use crate::models::WebhookEventKind;
+use crate::models::WebhookPayload;
+use crate::models::WebhookPayloadFormat;
 
 type BoxError = Box<dyn Error + Sync + Send>;
 
@@ -115,6 +119,7 @@ macro_rules! json_type {
 json_type!(PublishingTaskError);
 json_type!(Permissions);
 json_type!(RuntimeCompat);
+json_type!(WebhookPayload);
 
 impl<'a> FromSql<'a> for PackageVersionMeta {
   fn from_sql(ty: &Type, raw: &'a [u8]) -> Result<Self, BoxError> {
@@ -249,4 +254,26 @@ pg_enum!(TicketStatus, "ticket_status", {
 pg_enum!(TicketMessageDirection, "ticket_message_direction", {
   Inbound => "inbound",
   Outbound => "outbound",
+});
+pg_enum!(WebhookEventKind, "webhook_event_kind", {
+  PackageVersionNpmTarballReady => "package_version_npm_tarball_ready",
+  PackageVersionPublished => "package_version_published",
+  PackageVersionYanked => "package_version_yanked",
+  PackageVersionDeleted => "package_version_deleted",
+  ScopePackageCreated => "scope_package_created",
+  ScopePackageDeleted => "scope_package_deleted",
+  ScopePackageArchived => "scope_package_archived",
+  ScopeMemberAdded => "scope_member_added",
+  ScopeMemberRemoved => "scope_member_removed",
+});
+pg_enum!(WebhookPayloadFormat, "webhook_payload_format", {
+  Json => "json",
+  Discord => "discord",
+  Slack => "slack",
+});
+pg_enum!(WebhookDeliveryStatus, "webhook_delivery_status", {
+  Pending => "pending",
+  Success => "success",
+  Failure => "failure",
+  Retrying => "retrying",
 });

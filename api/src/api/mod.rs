@@ -10,6 +10,7 @@ mod self_user;
 mod tickets;
 mod types;
 mod users;
+mod webhooks;
 
 pub use self::errors::*;
 pub use self::hooks::InboundTrustedAuthservId;

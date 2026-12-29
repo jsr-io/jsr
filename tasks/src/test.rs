@@ -55,7 +55,7 @@ pub async fn try_process_tarball_setup2(
     .await
     .unwrap();
   assert!(
-    matches!(res, CreatePackageResult::Ok(_))
+    matches!(res, CreatePackageResult::Ok { .. })
       || matches!(res, CreatePackageResult::AlreadyExists)
   );
 
@@ -104,6 +104,7 @@ pub async fn try_process_tarball_setup2(
     t.db(),
     None,
     CachePurge(None),
+    t.webhooks(),
   )
   .await?;
   Ok(

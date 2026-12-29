@@ -65,6 +65,9 @@ use shared::s3::UploadTaskBody;
 use shared::s3_paths;
 use shared::util;
 use shared::util::decode_json;
+use shared::webhooks::MAX_WEBHOOK_ATTEMPTS;
+use shared::webhooks::WebhookDispatchTask;
+use shared::webhooks::Webhooks;
 
 pub struct NpmTarballBuildQueue(pub Option<Queue>);
 pub struct AnalyticsEngineConfig(
@@ -93,6 +96,7 @@ pub fn tasks_router() -> Router {
           req.data::<RegistryUrl>().unwrap().0.clone(),
           req.data::<NpmUrl>().unwrap().0.clone(),
           req.data::<CachePurge>().unwrap().clone(),
+          req.data::<Webhooks>().unwrap(),
         )
         .await
       })),
@@ -154,6 +158,34 @@ pub fn tasks_router() -> Router {
           req.data::<EmailQueue>().unwrap().0.as_ref(),
         )
         .await
+      })),
+    )
+    .route(
+      "/webhook_dispatch",
+      post(util::json(async |mut req: Request<Body>| {
+        let task = decode_json(&mut req).await?;
+        webhook_dispatch(
+          task,
+          req.data::<Database>().unwrap(),
+          req.data::<Webhooks>().unwrap(),
+        )
+        .await
+      })),
+    )
+    .route(
+      "/sweep_pending_webhook_deliveries",
+      post(util::json(async |req: Request<Body>| {
+        sweep_pending_webhook_deliveries(
+          req.data::<Database>().unwrap(),
+          req.data::<Webhooks>().unwrap(),
+        )
+        .await
+      })),
+    )
+    .route(
+      "/clean_webhook_data",
+      post(util::json(async |req: Request<Body>| {
+        clean_webhook_data(req.data::<Database>().unwrap()).await
       })),
     )
     .route(
@@ -330,7 +362,7 @@ pub struct NpmTarballBuildJob {
 
 #[instrument(
   name = "tasks::npm_tarball_build",
-  skip(db, buckets, registry_url, npm_url, cache_purge),
+  skip(db, buckets, registry_url, npm_url, cache_purge, webhooks),
   err
 )]
 pub async fn npm_tarball_build(
@@ -340,6 +372,7 @@ pub async fn npm_tarball_build(
   registry_url: Url,
   npm_url: Url,
   cache_purge: CachePurge,
+  webhooks: &Webhooks,
 ) -> TaskResult<()> {
   let is_already_built = db
     .get_npm_tarball(
@@ -429,6 +462,16 @@ pub async fn npm_tarball_build(
       .await?;
 
     db.create_npm_tarball(new_npm_tarball).await?;
+
+    let webhook_deliveries = db
+      .insert_npm_tarball_ready_webhook_event(
+        &job.scope,
+        &job.name,
+        &job.version,
+        NPM_TARBALL_REVISION as i32,
+      )
+      .await?;
+    webhooks.enqueue(db, webhook_deliveries).await;
   }
 
   let npm_version_manifest_path =
@@ -573,6 +616,58 @@ ORDER BY
 }
 
 #[instrument(name = "tasks::clean_oauth_states", skip_all, err)]
+#[instrument(name = "tasks::clean_webhook_data", skip_all, err)]
+pub async fn clean_webhook_data(db: &Database) -> TaskResult<()> {
+  let cutoff = Utc::now() - Duration::days(WEBHOOK_DATA_RETENTION_DAYS);
+  let (deliveries, events) = db.cleanup_old_webhook_data(cutoff).await?;
+  tracing::info!(deliveries, events, "cleaned up old webhook data");
+  Ok(())
+}
+
+const WEBHOOK_DATA_RETENTION_DAYS: i64 = 7;
+
+const STALE_WEBHOOK_DELIVERY_SECS: i64 = 300;
+
+const STALE_WEBHOOK_SWEEP_LIMIT: i64 = 500;
+
+#[instrument(name = "tasks::webhook_dispatch", skip(db, webhooks), err)]
+pub async fn webhook_dispatch(
+  task: WebhookDispatchTask,
+  db: &Database,
+  webhooks: &Webhooks,
+) -> TaskResult<()> {
+  let done = webhooks
+    .deliver(db, task.id, MAX_WEBHOOK_ATTEMPTS)
+    .await
+    .map_err(|err| {
+      error!("failed to process webhook delivery: {:?}", err);
+      SharedError::InternalServerError
+    })?;
+  if done {
+    Ok(())
+  } else {
+    Err(SharedError::InternalServerError.into())
+  }
+}
+
+#[instrument(name = "tasks::sweep_pending_webhook_deliveries", skip_all, err)]
+pub async fn sweep_pending_webhook_deliveries(
+  db: &Database,
+  webhooks: &Webhooks,
+) -> TaskResult<()> {
+  let stale = db
+    .list_unattempted_webhook_deliveries(
+      STALE_WEBHOOK_DELIVERY_SECS,
+      STALE_WEBHOOK_SWEEP_LIMIT,
+    )
+    .await?;
+  if !stale.is_empty() {
+    tracing::info!("re-driving {} stale webhook deliveries", stale.len());
+    webhooks.enqueue(db, stale).await;
+  }
+  Ok(())
+}
+
 pub async fn clean_oauth_states(db: &Database) -> TaskResult<()> {
   let cutoff = Utc::now() - Duration::hours(1);
   let deleted = db.delete_expired_oauth_states(cutoff).await?;

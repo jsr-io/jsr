@@ -29,6 +29,10 @@ queue = "local-npm-tarball-build"
 binding = "EMAIL_QUEUE"
 queue = "local-email"
 
+[[queues.producers]]
+binding = "WEBHOOK_QUEUE"
+queue = "local-webhook"
+
 [[queues.consumers]]
 queue = "local-publish"
 max_batch_size = 1
@@ -44,6 +48,11 @@ queue = "local-email"
 max_batch_size = 1
 max_retries = 10
 
+[[queues.consumers]]
+queue = "local-webhook"
+max_batch_size = 1
+max_retries = 5
+
 [build]
 command = "../tools/build-worker.sh"
 cwd = "../tasks"
@@ -56,6 +65,7 @@ S3_ACCESS_KEY = "minioadmin"
 S3_SECRET_KEY = "minioadmin"
 REGISTRY_URL = "http://jsr.test"
 NPM_URL = "http://npm.jsr.test"
+WEBHOOK_SECRET_ENCRYPTION_KEY = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
 
 [[env.smoke.services]]
 binding = "SELF"
@@ -73,6 +83,10 @@ queue = "smoke-npm-tarball-build"
 binding = "EMAIL_QUEUE"
 queue = "smoke-email"
 
+[[env.smoke.queues.producers]]
+binding = "WEBHOOK_QUEUE"
+queue = "smoke-webhook"
+
 [[env.smoke.queues.consumers]]
 queue = "smoke-publish"
 max_batch_size = 1
@@ -85,6 +99,11 @@ max_batch_timeout = 1
 
 [[env.smoke.queues.consumers]]
 queue = "smoke-email"
+max_batch_size = 1
+max_batch_timeout = 1
+
+[[env.smoke.queues.consumers]]
+queue = "smoke-webhook"
 max_batch_size = 1
 max_batch_timeout = 1
 

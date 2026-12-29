@@ -32,6 +32,7 @@ use crate::emails::EmailSender;
 use crate::sitemap::packages_sitemap_handler;
 use crate::sitemap::scopes_sitemap_handler;
 use crate::sitemap::sitemap_index_handler;
+use shared::webhooks::Webhooks;
 
 use shared::FallbackRegistryUrl;
 use shared::NpmUrl;
@@ -86,6 +87,7 @@ pub struct MainRouterOptions {
   postmark_webhook_password: PostmarkWebhookPassword,
   inbound_trusted_authserv_id: InboundTrustedAuthservId,
   task_dispatch: TaskDispatch,
+  webhooks: Webhooks,
 }
 
 pub(crate) fn main_router(
@@ -109,6 +111,7 @@ pub(crate) fn main_router(
     postmark_webhook_password,
     inbound_trusted_authserv_id,
     task_dispatch,
+    webhooks,
   }: MainRouterOptions,
 ) -> App {
   let data = Data::default()
@@ -131,6 +134,7 @@ pub(crate) fn main_router(
     .with(postmark_webhook_password)
     .with(inbound_trusted_authserv_id)
     .with(task_dispatch)
+    .with(webhooks)
     .with(shared::db::DependentCountCache::new());
 
   let router = Router::new()
@@ -321,6 +325,11 @@ async fn build_options(config: Config) -> MainRouterOptions {
 
   let publish_queue = queue::binding("PUBLISH_QUEUE");
   let email_queue = queue::binding("EMAIL_QUEUE");
+  let webhooks = Webhooks::new(
+    queue::binding("WEBHOOK_QUEUE"),
+    config.webhook_secret_encryption_key.clone(),
+    config.registry_url.clone(),
+  );
 
   let cache_purge_client = match (
     config.cloudflare_zone_id.clone(),
@@ -406,6 +415,7 @@ async fn build_options(config: Config) -> MainRouterOptions {
       config.inbound_trusted_authserv_id,
     ),
     task_dispatch,
+    webhooks,
   }
 }
 

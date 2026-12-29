@@ -8,6 +8,7 @@ use axum::routing::post;
 use hyper::Request;
 use hyper::Response;
 use hyper::StatusCode;
+use shared::webhooks::Webhooks;
 use tracing::Span;
 use tracing::field;
 use tracing::instrument;
@@ -166,10 +167,15 @@ pub async fn accept_invite_handler(
 
   let db = req.data::<Database>().unwrap();
 
-  let member = db
+  let (member, webhook_deliveries) = db
     .accept_scope_invite(&current_user.id, &scope)
     .await?
     .ok_or(ApiError::ScopeInviteNotFound)?;
+  req
+    .data::<Webhooks>()
+    .unwrap()
+    .enqueue(db, webhook_deliveries)
+    .await;
 
   Ok((member, UserPublic::from(current_user)).into())
 }

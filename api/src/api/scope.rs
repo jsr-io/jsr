@@ -4,6 +4,7 @@ use std::sync::OnceLock;
 
 use crate::RegistryUrl;
 use crate::api::package::package_router;
+use crate::api::webhooks::webhook_router;
 use crate::emails;
 use crate::emails::EmailArgs;
 use crate::emails::EmailQueue;
@@ -19,6 +20,7 @@ use axum::routing::post;
 use hyper::Request;
 use hyper::Response;
 use hyper::StatusCode;
+use shared::webhooks::Webhooks;
 use tracing::Span;
 use tracing::error;
 use tracing::field;
@@ -40,6 +42,7 @@ use shared::models::*;
 pub fn scope_router() -> Router {
   Router::new()
     .nest("/{scope}/packages", package_router())
+    .nest("/{scope}/webhooks", webhook_router())
     .route("/", post(util::auth(util::json(create_handler))))
     .route(
       // Cache-busted on package publish/create/delete via the scope aggregates
@@ -385,7 +388,7 @@ async fn update_member_handler(
     .await?;
 
   let scope_member = match res {
-    ScopeMemberUpdateResult::Ok(scope_member) => scope_member,
+    ScopeMemberUpdateResult::Ok { scope_member, .. } => scope_member,
     ScopeMemberUpdateResult::TargetIsLastTransferableAdmin => {
       return Err(ApiError::NoScopeOwnerAvailable);
     }
@@ -432,7 +435,15 @@ pub async fn delete_member_handler(
 
   let res = db.delete_scope_member(&scope, member_id).await?;
   match res {
-    ScopeMemberUpdateResult::Ok(_) => {}
+    ScopeMemberUpdateResult::Ok {
+      webhook_deliveries, ..
+    } => {
+      req
+        .data::<Webhooks>()
+        .unwrap()
+        .enqueue(db, webhook_deliveries)
+        .await;
+    }
     ScopeMemberUpdateResult::TargetIsLastTransferableAdmin => {
       return Err(ApiError::NoScopeOwnerAvailable);
     }

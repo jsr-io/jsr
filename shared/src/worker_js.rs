@@ -215,8 +215,14 @@ pub async fn fetch(
   follow_redirects: bool,
   decode_body: bool,
 ) -> reqwest::Response {
-  match AssertSend(fetch_inner(request, follow_redirects, decode_body, None))
-    .await
+  match AssertSend(fetch_inner(
+    request,
+    follow_redirects,
+    decode_body,
+    None,
+    None,
+  ))
+  .await
   {
     Ok(response) => response,
     Err(err) => {
@@ -236,7 +242,52 @@ pub async fn fetch_service(
   binding: &str,
   request: reqwest::Request,
 ) -> Result<reqwest::Response, String> {
-  AssertSend(fetch_inner(request, true, true, Some(binding))).await
+  AssertSend(fetch_inner(request, true, true, Some(binding), None)).await
+}
+
+/// Sends `request` with the runtime's `fetch`, keeping at most `max_body`
+/// bytes of the response body.
+pub async fn fetch_limited(
+  request: reqwest::Request,
+  follow_redirects: bool,
+  max_body: usize,
+) -> Result<reqwest::Response, String> {
+  AssertSend(fetch_inner(
+    request,
+    follow_redirects,
+    true,
+    None,
+    Some(max_body),
+  ))
+  .await
+}
+
+async fn read_limited(
+  stream: web_sys::ReadableStream,
+  max: usize,
+) -> Result<Bytes, String> {
+  use futures::StreamExt;
+
+  let mut body = Vec::new();
+  let truncated = {
+    let mut chunks = std::pin::pin!(body_stream(stream.clone()));
+    loop {
+      let Some(chunk) = chunks.next().await else {
+        break false;
+      };
+      let chunk = chunk.map_err(|err| err.to_string())?;
+      let remaining = max - body.len();
+      if chunk.len() >= remaining {
+        body.extend_from_slice(&chunk[..remaining]);
+        break true;
+      }
+      body.extend_from_slice(&chunk);
+    }
+  };
+  if truncated {
+    let _ = stream.cancel();
+  }
+  Ok(Bytes::from(body))
 }
 
 async fn fetch_inner(
@@ -244,6 +295,7 @@ async fn fetch_inner(
   follow_redirects: bool,
   decode_body: bool,
   service: Option<&str>,
+  max_body: Option<usize>,
 ) -> Result<reqwest::Response, String> {
   let headers = web_sys::Headers::new().map_err(js_error)?;
   for (name, value) in request.headers() {
@@ -301,7 +353,13 @@ async fn fetch_inner(
     }
   };
   let response: web_sys::Response = resolve(promise).await?.unchecked_into();
-  let body = resolve(response.array_buffer()).await?;
+  let body = match (max_body, response.body()) {
+    (Some(max), Some(stream)) => read_limited(stream, max).await?,
+    _ => {
+      let body = resolve(response.array_buffer()).await?;
+      Bytes::from(Uint8Array::new(&body).to_vec())
+    }
+  };
 
   let mut builder = hyper::http::Response::builder().status(response.status());
   let entries = js_sys::try_iter(&response.headers())
@@ -321,7 +379,6 @@ async fn fetch_inner(
       }
     }
   }
-  let body = Bytes::from(Uint8Array::new(&body).to_vec());
   Ok(builder.body(body).map_err(|err| err.to_string())?.into())
 }
 

@@ -33,6 +33,7 @@ pub mod test;
 pub mod traced_router;
 pub mod tracing;
 pub mod util;
+pub mod webhooks;
 #[cfg(target_arch = "wasm32")]
 pub mod worker_js;
 #[cfg(target_arch = "wasm32")]

@@ -191,6 +191,7 @@ pg_type!(
   Permissions => JSONB / JSONB_ARRAY,
   ExportsMap => JSONB / JSONB_ARRAY,
   RuntimeCompat => JSONB / JSONB_ARRAY,
+  WebhookPayload => JSONB / JSONB_ARRAY,
 );
 
 macro_rules! pg_enum_type {
@@ -216,6 +217,9 @@ pg_enum_type!(
   TicketKind,
   TicketStatus,
   TicketMessageDirection,
+  WebhookEventKind,
+  WebhookPayloadFormat,
+  WebhookDeliveryStatus,
 );
 
 impl PgType for Vec<u8> {

@@ -14,6 +14,8 @@ locals {
     "POSTMARK_WEBHOOK_PASSWORD" = var.postmark_webhook_password
     "ALGOLIA_WRITE_API_KEY"     = algolia_api_key.write.key
     "CLOUDFLARE_API_TOKEN"      = var.cloudflare_api_token
+
+    "WEBHOOK_SECRET_ENCRYPTION_KEY" = random_bytes.webhook_secret_encryption_key.base64
   }
 
   api_worker_envs = {
@@ -112,6 +114,14 @@ locals {
         queue_name = cloudflare_queue.api[name].queue_name
       } if !contains(local.api_worker_only[other], queue.binding)],
     )
+  }
+}
+
+resource "random_bytes" "webhook_secret_encryption_key" {
+  length = 32
+
+  lifecycle {
+    prevent_destroy = true
   }
 }
 

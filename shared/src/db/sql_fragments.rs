@@ -76,6 +76,10 @@ pub const SCOPE_INVITE_SELECT: &str =
 
 pub const TOKEN_SELECT: &str = r#"id, hash, user_id, type::text AS type, description, expires_at, permissions, updated_at, created_at"#;
 
+pub const WEBHOOK_ENDPOINT_SELECT: &str = r#"id, scope, package, url, description, secret, events::text[] AS events, payload_format::text AS payload_format, is_active, updated_at, created_at"#;
+
+pub const WEBHOOK_DELIVERY_SELECT: &str = r#"webhook_deliveries.id, webhook_deliveries.endpoint_id, webhook_deliveries.event_id, webhook_deliveries.status::text AS status, webhook_deliveries.attempts, webhook_deliveries.request_headers, webhook_deliveries.request_body, webhook_deliveries.response_http_code, webhook_deliveries.response_headers, webhook_deliveries.response_body, webhook_deliveries.error, webhook_deliveries.updated_at, webhook_deliveries.created_at, webhook_events.event::text AS event"#;
+
 pub const PUBLISHING_TASK_SELECT: &str = r#"id, status::text AS status, error, user_id, package_scope, package_name, package_version, config_file, created_at, updated_at"#;
 
 pub const OAUTH_STATE_SELECT: &str = "csrf_token, pkce_code_verifier, redirect_url, user_id, updated_at, created_at";
@@ -474,6 +478,46 @@ from_row!(EmailDelivery {
   sent_at,
   abandoned_at,
   last_error,
+  updated_at,
+  created_at,
+});
+
+from_row!(WebhookEndpoint {
+  id,
+  scope,
+  package,
+  url,
+  description,
+  secret,
+  events,
+  payload_format,
+  is_active,
+  updated_at,
+  created_at,
+});
+
+from_row!(WebhookDelivery {
+  id,
+  endpoint_id,
+  event_id,
+  status,
+  attempts,
+  request_headers,
+  request_body,
+  response_http_code,
+  response_headers,
+  response_body,
+  error,
+  updated_at,
+  created_at,
+});
+
+from_row!(WebhookDeliverySummary {
+  id,
+  status,
+  attempts,
+  event,
+  response_http_code,
   updated_at,
   created_at,
 });

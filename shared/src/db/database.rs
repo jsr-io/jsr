@@ -16,6 +16,7 @@ use std::str::FromStr;
 use tracing::instrument;
 use uuid::Uuid;
 
+use super::query::Executor;
 use super::query::FromRow;
 use super::query::Result;
 use super::query::query;
@@ -772,11 +773,7 @@ impl Database {
       }
     };
 
-    if let Some(res) = finalize_package_creation(tx, scope).await? {
-      return Ok(res);
-    };
-
-    Ok(CreatePackageResult::Ok(package))
+    finalize_package_creation(tx, scope, package).await
   }
 
   #[instrument(
@@ -1085,7 +1082,7 @@ impl Database {
     scope: &ScopeName,
     name: &PackageName,
     is_archived: bool,
-  ) -> Result<Package> {
+  ) -> Result<(Package, Vec<Uuid>)> {
     let mut conn = self.pool.get().await?;
     let tx = conn.transaction().await?;
 
@@ -1111,9 +1108,19 @@ impl Database {
       .fetch_one(&tx)
       .await?;
 
+    let webhook_deliveries = insert_webhook_event(
+      &tx,
+      &WebhookPayload::ScopePackageArchived {
+        scope: scope.clone(),
+        package: name.clone(),
+        archived: is_archived,
+      },
+    )
+    .await?;
+
     tx.commit().await?;
 
-    Ok(package)
+    Ok((package, webhook_deliveries))
   }
 
   #[instrument(name = "Database::update_package_source", skip(self), err)]
@@ -2183,7 +2190,7 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
     name: &PackageName,
     version: &Version,
     yank: bool,
-  ) -> Result<PackageVersion> {
+  ) -> Result<(PackageVersion, Vec<Uuid>)> {
     let mut conn = self.pool.get().await?;
     let tx = conn.transaction().await?;
 
@@ -2214,9 +2221,20 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
     .fetch_one(&tx)
     .await?;
 
+    let webhook_deliveries = insert_webhook_event(
+      &tx,
+      &WebhookPayload::PackageVersionYanked {
+        scope: scope.clone(),
+        package: name.clone(),
+        version: version.clone(),
+        yanked: yank,
+      },
+    )
+    .await?;
+
     tx.commit().await?;
 
-    Ok(package_version)
+    Ok((package_version, webhook_deliveries))
   }
 
   #[instrument(name = "Database::delete_package_version", skip(self), err)]
@@ -2227,7 +2245,7 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
     scope: &ScopeName,
     name: &PackageName,
     version: &Version,
-  ) -> Result<bool> {
+  ) -> Result<(bool, Vec<Uuid>)> {
     let mut conn = self.pool.get().await?;
     let tx = conn.transaction().await?;
 
@@ -2247,10 +2265,24 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
     let res = query(r#"DELETE FROM package_versions WHERE scope = $1 AND name = $2 AND version = $3"#, &[&scope, &name, &version])
     .execute(&tx)
     .await?;
+    if res == 0 {
+      tx.commit().await?;
+      return Ok((false, vec![]));
+    }
+
+    let webhook_deliveries = insert_webhook_event(
+      &tx,
+      &WebhookPayload::PackageVersionDeleted {
+        scope: scope.clone(),
+        package: name.clone(),
+        version: version.clone(),
+      },
+    )
+    .await?;
 
     tx.commit().await?;
 
-    Ok(res > 0)
+    Ok((true, webhook_deliveries))
   }
 
   #[instrument(
@@ -2537,7 +2569,7 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
     &self,
     target_user_id: &Uuid,
     scope: &ScopeName,
-  ) -> Result<Option<ScopeMember>> {
+  ) -> Result<Option<(ScopeMember, Vec<Uuid>)>> {
     let mut conn = self.pool.get().await?;
     let tx = conn.transaction().await?;
 
@@ -2562,9 +2594,18 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
     .fetch_one(&tx)
     .await?;
 
+    let webhook_deliveries = insert_webhook_event(
+      &tx,
+      &WebhookPayload::ScopeMemberAdded {
+        scope: scope.clone(),
+        user_id: *target_user_id,
+      },
+    )
+    .await?;
+
     tx.commit().await?;
 
-    Ok(Some(member))
+    Ok(Some((member, webhook_deliveries)))
   }
 
   #[instrument(name = "Database::delete_scope_invite", skip(self), err)]
@@ -2609,7 +2650,7 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
     is_sudo: bool,
     scope: &ScopeName,
     name: &PackageName,
-  ) -> Result<bool> {
+  ) -> Result<(bool, Vec<Uuid>)> {
     let mut conn = self.pool.get().await?;
     let tx = conn.transaction().await?;
 
@@ -2628,7 +2669,7 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
       .fetch_one(&tx)
       .await?;
     if status > 0 {
-      return Ok(false);
+      return Ok((false, vec![]));
     }
 
     let res = query(
@@ -2639,16 +2680,22 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
     .await;
 
     match res {
-      Ok(res) => {
-        let success = res > 0;
-        if success {
-          tx.commit().await?;
-        }
-        Ok(success)
+      Ok(0) => Ok((false, vec![])),
+      Ok(_) => {
+        let webhook_deliveries = insert_webhook_event(
+          &tx,
+          &WebhookPayload::ScopePackageDeleted {
+            scope: scope.clone(),
+            package: name.clone(),
+          },
+        )
+        .await?;
+        tx.commit().await?;
+        Ok((true, webhook_deliveries))
       }
       Err(err) => {
         if err.is_foreign_key_violation() {
-          return Ok(false);
+          return Ok((false, vec![]));
         }
         Err(err)
       }
@@ -2801,7 +2848,10 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
 
     tx.commit().await?;
 
-    Ok(ScopeMemberUpdateResult::Ok(scope_member))
+    Ok(ScopeMemberUpdateResult::Ok {
+      scope_member,
+      webhook_deliveries: vec![],
+    })
   }
 
   #[instrument(name = "Database::delete_scope_member", skip(self), err)]
@@ -2836,9 +2886,21 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
       return Ok(result);
     }
 
+    let webhook_deliveries = insert_webhook_event(
+      &tx,
+      &WebhookPayload::ScopeMemberRemoved {
+        scope: scope.clone(),
+        user_id,
+      },
+    )
+    .await?;
+
     tx.commit().await?;
 
-    Ok(ScopeMemberUpdateResult::Ok(scope_member))
+    Ok(ScopeMemberUpdateResult::Ok {
+      scope_member,
+      webhook_deliveries,
+    })
   }
 
   #[instrument(
@@ -3221,6 +3283,54 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
     Ok(task)
   }
 
+  #[instrument(name = "Database::complete_publishing_task", skip(self), err)]
+  pub async fn complete_publishing_task(
+    &self,
+    id: Uuid,
+  ) -> Result<(PublishingTask, Vec<Uuid>)> {
+    let mut conn = self.pool.get().await?;
+    let tx = conn.transaction().await?;
+
+    let task = query_as::<PublishingTask>(
+      concatcp!(
+        "UPDATE publishing_tasks
+      SET status = 'success', error = NULL
+      WHERE id = $1 AND status = 'processed'
+      RETURNING ",
+        PUBLISHING_TASK_SELECT
+      ),
+      &[&id],
+    )
+    .fetch_one(&tx)
+    .await?;
+
+    let mut webhook_deliveries = insert_webhook_event(
+      &tx,
+      &WebhookPayload::PackageVersionPublished {
+        scope: task.package_scope.clone(),
+        package: task.package_name.clone(),
+        version: task.package_version.clone(),
+        user_id: task.user_id,
+      },
+    )
+    .await?;
+    webhook_deliveries.extend(
+      insert_webhook_event(
+        &tx,
+        &WebhookPayload::PackageVersionNpmTarballReady {
+          scope: task.package_scope.clone(),
+          package: task.package_name.clone(),
+          version: task.package_version.clone(),
+        },
+      )
+      .await?,
+    );
+
+    tx.commit().await?;
+
+    Ok((task, webhook_deliveries))
+  }
+
   /// Claim publishing tasks that have been stuck in a non-terminal state
   /// (`pending`, `processing` or `processed`) for longer than
   /// `stale_after_seconds`.
@@ -3356,6 +3466,27 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
     .execute(&self.pool)
     .await?;
     Ok(result)
+  }
+
+  #[instrument(name = "Database::cleanup_old_webhook_data", skip(self), err)]
+  pub async fn cleanup_old_webhook_data(
+    &self,
+    older_than: DateTime<Utc>,
+  ) -> Result<(u64, u64)> {
+    let deliveries = query(
+      "DELETE FROM webhook_deliveries WHERE created_at < $1",
+      &[&older_than],
+    )
+    .execute(&self.pool)
+    .await?;
+    let events = query(
+      r#"DELETE FROM webhook_events WHERE created_at < $1
+        AND NOT EXISTS (SELECT 1 FROM webhook_deliveries WHERE webhook_deliveries.event_id = webhook_events.id)"#,
+      &[&older_than],
+    )
+    .execute(&self.pool)
+    .await?;
+    Ok((deliveries, events))
   }
 
   #[instrument(name = "Database::cleanup_download_counts_4h", skip(self), err)]
@@ -4287,6 +4418,419 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
     .await
   }
 
+  #[instrument(
+    name = "Database::create_webhook_endpoint",
+    skip(self, new_webhook),
+    err
+  )]
+  pub async fn create_webhook_endpoint(
+    &self,
+    actor_id: &Uuid,
+    is_sudo: bool,
+    new_webhook: NewWebhookEndpoint<'_>,
+  ) -> Result<WebhookEndpoint> {
+    let mut conn = self.pool.get().await?;
+    let tx = conn.transaction().await?;
+
+    audit_log(
+      &tx,
+      actor_id,
+      is_sudo,
+      "create_webhook_endpoint",
+      json!({
+        "scope": new_webhook.scope,
+        "package": new_webhook.package,
+        "url": new_webhook.url,
+      }),
+    )
+    .await?;
+
+    let webhook = query_as::<WebhookEndpoint>(
+      concatcp!(
+        "INSERT INTO webhook_endpoints (scope, package, url, description, secret, events, payload_format, is_active)
+        VALUES ($1, $2, $3, $4, $5, $6::webhook_event_kind[], $7, $8)
+        RETURNING ",
+        WEBHOOK_ENDPOINT_SELECT
+      ),
+      &[
+        &new_webhook.scope,
+        &new_webhook.package,
+        &new_webhook.url,
+        &new_webhook.description,
+        &new_webhook.secret,
+        &new_webhook.events,
+        &new_webhook.payload_format,
+        &new_webhook.is_active,
+      ],
+    )
+    .fetch_one(&tx)
+    .await?;
+
+    tx.commit().await?;
+
+    Ok(webhook)
+  }
+
+  #[allow(clippy::too_many_arguments)]
+  #[instrument(
+    name = "Database::update_webhook_endpoint",
+    skip(self, update),
+    err
+  )]
+  pub async fn update_webhook_endpoint(
+    &self,
+    actor_id: &Uuid,
+    is_sudo: bool,
+    scope: &ScopeName,
+    package: Option<&PackageName>,
+    id: Uuid,
+    update: UpdateWebhookEndpoint,
+  ) -> Result<Option<WebhookEndpoint>> {
+    let mut conn = self.pool.get().await?;
+    let tx = conn.transaction().await?;
+
+    audit_log(
+      &tx,
+      actor_id,
+      is_sudo,
+      "update_webhook_endpoint",
+      json!({
+        "scope": scope,
+        "package": package,
+        "id": id,
+        "url": update.url,
+        "description": update.description,
+        "secret_changed": update.secret.is_some(),
+        "secret_cleared": update.clear_secret,
+        "events": update.events,
+        "payload_format": update.payload_format,
+        "is_active": update.is_active,
+      }),
+    )
+    .await?;
+
+    let webhook = query_as::<WebhookEndpoint>(
+      concatcp!(
+        "UPDATE webhook_endpoints SET
+          url = COALESCE($4, url),
+          description = COALESCE($5, description),
+          secret = CASE WHEN $6 THEN NULL ELSE COALESCE($7, secret) END,
+          events = COALESCE($8::webhook_event_kind[], events),
+          payload_format = COALESCE($9, payload_format),
+          is_active = COALESCE($10, is_active)
+        WHERE scope = $1 AND package IS NOT DISTINCT FROM $2 AND id = $3
+        RETURNING ",
+        WEBHOOK_ENDPOINT_SELECT
+      ),
+      &[
+        &scope,
+        &package,
+        &id,
+        &update.url,
+        &update.description,
+        &update.clear_secret,
+        &update.secret,
+        &update.events,
+        &update.payload_format,
+        &update.is_active,
+      ],
+    )
+    .fetch_optional(&tx)
+    .await?;
+
+    if webhook.is_some() {
+      tx.commit().await?;
+    }
+
+    Ok(webhook)
+  }
+
+  #[instrument(name = "Database::get_webhook_endpoint", skip(self), err)]
+  pub async fn get_webhook_endpoint(
+    &self,
+    scope: &ScopeName,
+    package: Option<&PackageName>,
+    id: Uuid,
+  ) -> Result<Option<WebhookEndpoint>> {
+    query_as::<WebhookEndpoint>(
+      concatcp!(
+        "SELECT ",
+        WEBHOOK_ENDPOINT_SELECT,
+        " FROM webhook_endpoints WHERE scope = $1 AND package IS NOT DISTINCT FROM $2 AND id = $3"
+      ),
+      &[&scope, &package, &id],
+    )
+    .fetch_optional(&self.pool)
+    .await
+  }
+
+  #[instrument(name = "Database::list_webhook_endpoints", skip(self), err)]
+  pub async fn list_webhook_endpoints(
+    &self,
+    scope: &ScopeName,
+    package: Option<&PackageName>,
+  ) -> Result<Vec<WebhookEndpoint>> {
+    query_as::<WebhookEndpoint>(
+      concatcp!(
+        "SELECT ",
+        WEBHOOK_ENDPOINT_SELECT,
+        " FROM webhook_endpoints WHERE scope = $1 AND package IS NOT DISTINCT FROM $2 ORDER BY created_at DESC"
+      ),
+      &[&scope, &package],
+    )
+    .fetch_all(&self.pool)
+    .await
+  }
+
+  #[instrument(name = "Database::delete_webhook_endpoint", skip(self), err)]
+  pub async fn delete_webhook_endpoint(
+    &self,
+    actor_id: &Uuid,
+    is_sudo: bool,
+    scope: &ScopeName,
+    package: Option<&PackageName>,
+    id: Uuid,
+  ) -> Result<bool> {
+    let mut conn = self.pool.get().await?;
+    let tx = conn.transaction().await?;
+
+    audit_log(
+      &tx,
+      actor_id,
+      is_sudo,
+      "delete_webhook_endpoint",
+      json!({
+        "scope": scope,
+        "package": package,
+        "id": id,
+      }),
+    )
+    .await?;
+
+    let deleted = query(
+      "DELETE FROM webhook_endpoints WHERE scope = $1 AND package IS NOT DISTINCT FROM $2 AND id = $3",
+      &[&scope, &package, &id],
+    )
+    .execute(&tx)
+    .await?;
+
+    if deleted > 0 {
+      tx.commit().await?;
+    }
+
+    Ok(deleted > 0)
+  }
+
+  #[instrument(name = "Database::list_webhook_deliveries", skip(self), err)]
+  pub async fn list_webhook_deliveries(
+    &self,
+    endpoint_id: Uuid,
+  ) -> Result<Vec<WebhookDeliverySummary>> {
+    query_as::<WebhookDeliverySummary>(
+      r#"SELECT webhook_deliveries.id, webhook_deliveries.status::text AS status, webhook_deliveries.attempts, webhook_events.event::text AS event, webhook_deliveries.response_http_code, webhook_deliveries.updated_at, webhook_deliveries.created_at
+        FROM webhook_deliveries
+        INNER JOIN webhook_events ON webhook_events.id = webhook_deliveries.event_id
+        WHERE webhook_deliveries.endpoint_id = $1
+        ORDER BY webhook_deliveries.created_at DESC
+        LIMIT 100"#,
+      &[&endpoint_id],
+    )
+    .fetch_all(&self.pool)
+    .await
+  }
+
+  #[instrument(name = "Database::get_webhook_delivery", skip(self), err)]
+  pub async fn get_webhook_delivery(
+    &self,
+    endpoint_id: Uuid,
+    id: Uuid,
+  ) -> Result<Option<(WebhookDelivery, WebhookEventKind)>> {
+    query(
+      concatcp!(
+        "SELECT ",
+        WEBHOOK_DELIVERY_SELECT,
+        " FROM webhook_deliveries
+        INNER JOIN webhook_events ON webhook_events.id = webhook_deliveries.event_id
+        WHERE webhook_deliveries.endpoint_id = $1 AND webhook_deliveries.id = $2"
+      ),
+      &[&endpoint_id, &id],
+    )
+    .map(|r| Ok((WebhookDelivery::from_row(r)?, r.try_get("event")?)))
+    .fetch_optional(&self.pool)
+    .await
+  }
+
+  #[instrument(
+    name = "Database::create_webhook_test_delivery",
+    skip(self, endpoint),
+    err
+  )]
+  pub async fn create_webhook_test_delivery(
+    &self,
+    endpoint: &WebhookEndpoint,
+    payload: &WebhookPayload,
+  ) -> Result<Uuid> {
+    query_scalar(
+      r#"WITH event AS (
+          INSERT INTO webhook_events (scope, package, event, payload)
+          VALUES ($2, $3, $4, $5)
+          RETURNING id
+        )
+        INSERT INTO webhook_deliveries (endpoint_id, event_id)
+        SELECT $1, event.id FROM event
+        RETURNING id"#,
+      &[
+        &endpoint.id,
+        &endpoint.scope,
+        &endpoint.package,
+        &payload.kind(),
+        payload,
+      ],
+    )
+    .fetch_one(&self.pool)
+    .await
+  }
+
+  #[instrument(name = "Database::redeliver_webhook", skip(self), err)]
+  pub async fn redeliver_webhook(
+    &self,
+    endpoint_id: Uuid,
+    delivery_id: Uuid,
+  ) -> Result<Option<Uuid>> {
+    query_scalar(
+      r#"INSERT INTO webhook_deliveries (endpoint_id, event_id)
+        SELECT endpoint_id, event_id FROM webhook_deliveries WHERE endpoint_id = $1 AND id = $2
+        RETURNING id"#,
+      &[&endpoint_id, &delivery_id],
+    )
+    .fetch_optional(&self.pool)
+    .await
+  }
+
+  #[instrument(name = "Database::get_webhook_for_dispatch", skip(self), err)]
+  pub async fn get_webhook_for_dispatch(
+    &self,
+    id: Uuid,
+  ) -> Result<Option<WebhookForDispatch>> {
+    query(
+      r#"SELECT webhook_endpoints.url, webhook_endpoints.secret, webhook_endpoints.payload_format::text AS payload_format,
+          webhook_deliveries.status::text AS status, webhook_events.id AS event_id, webhook_events.event::text AS event, webhook_events.payload
+        FROM webhook_deliveries
+        INNER JOIN webhook_endpoints ON webhook_endpoints.id = webhook_deliveries.endpoint_id
+        INNER JOIN webhook_events ON webhook_events.id = webhook_deliveries.event_id
+        WHERE webhook_deliveries.id = $1"#,
+      &[&id],
+    )
+    .map(|r| {
+      Ok(WebhookForDispatch {
+        url: r.try_get("url")?,
+        status: r.try_get("status")?,
+        event: r.try_get("event")?,
+        event_id: r.try_get("event_id")?,
+        payload_format: r.try_get("payload_format")?,
+        secret: r.try_get("secret")?,
+        payload: r.try_get("payload")?,
+      })
+    })
+    .fetch_optional(&self.pool)
+    .await
+  }
+
+  #[instrument(
+    name = "Database::record_webhook_delivery",
+    skip(self, result),
+    err
+  )]
+  pub async fn record_webhook_delivery(
+    &self,
+    id: Uuid,
+    result: WebhookDeliveryResult,
+    max_attempts: i32,
+  ) -> Result<WebhookDeliveryStatus> {
+    let succeeded = result.status == WebhookDeliveryStatus::Success;
+    let status = query_scalar(
+      r#"UPDATE webhook_deliveries
+        SET attempts = attempts + 1,
+            status = CASE WHEN $2 THEN 'success' WHEN attempts + 1 >= $3 THEN 'failure' ELSE 'retrying' END::webhook_delivery_status,
+            request_headers = $4,
+            request_body = $5,
+            response_http_code = $6,
+            response_headers = $7,
+            response_body = $8,
+            error = $9
+        WHERE id = $1
+        RETURNING status::text"#,
+      &[
+        &id,
+        &succeeded,
+        &max_attempts,
+        &result.request_headers,
+        &result.request_body,
+        &result.response_http_code,
+        &result.response_headers,
+        &result.response_body,
+        &result.error,
+      ],
+    )
+    .fetch_optional(&self.pool)
+    .await?;
+    Ok(status.unwrap_or(WebhookDeliveryStatus::Failure))
+  }
+
+  #[instrument(
+    name = "Database::list_unattempted_webhook_deliveries",
+    skip(self),
+    err
+  )]
+  pub async fn list_unattempted_webhook_deliveries(
+    &self,
+    older_than_secs: i64,
+    limit: i64,
+  ) -> Result<Vec<Uuid>> {
+    query_scalar(
+      r#"SELECT id FROM webhook_deliveries
+        WHERE status = 'pending' AND attempts = 0
+          AND created_at < now() - make_interval(secs => $1::double precision)
+        ORDER BY created_at
+        LIMIT $2"#,
+      &[&(older_than_secs as f64), &limit],
+    )
+    .fetch_all(&self.pool)
+    .await
+  }
+
+  #[instrument(
+    name = "Database::insert_npm_tarball_ready_webhook_event",
+    skip(self),
+    err
+  )]
+  pub async fn insert_npm_tarball_ready_webhook_event(
+    &self,
+    scope: &ScopeName,
+    name: &PackageName,
+    version: &Version,
+    revision: i32,
+  ) -> Result<Vec<Uuid>> {
+    let rebuilt = query_scalar::<bool>(
+      r#"SELECT EXISTS (SELECT 1 FROM npm_tarballs WHERE scope = $1 AND name = $2 AND version = $3 AND revision < $4)"#,
+      &[&scope, &name, &version, &revision],
+    )
+    .fetch_one(&self.pool)
+    .await?;
+    if rebuilt {
+      return Ok(vec![]);
+    }
+    insert_webhook_event(
+      &self.pool,
+      &WebhookPayload::PackageVersionNpmTarballReady {
+        scope: scope.clone(),
+        package: name.clone(),
+        version: version.clone(),
+      },
+    )
+    .await
+  }
+
   #[instrument(name = "Database::create_ticket", skip(self), err)]
   pub async fn create_ticket(
     &self,
@@ -4969,7 +5513,8 @@ fn package_with_github_repository_and_meta(
 async fn finalize_package_creation(
   tx: Transaction<'_>,
   scope: &ScopeName,
-) -> Result<Option<CreatePackageResult>> {
+  package: Package,
+) -> Result<CreatePackageResult> {
   let (package_limit, new_package_per_week_limit) = query(r#"
     SELECT package_limit, new_package_per_week_limit FROM scopes WHERE scope = $1;
     "#, &[&scope])
@@ -4990,9 +5535,9 @@ async fn finalize_package_creation(
 
   if packages_from_last_week > new_package_per_week_limit as i64 {
     tx.rollback().await?;
-    return Ok(Some(CreatePackageResult::WeeklyPackageLimitExceeded(
+    return Ok(CreatePackageResult::WeeklyPackageLimitExceeded(
       new_package_per_week_limit,
-    )));
+    ));
   }
 
   let total_packages = query_scalar::<i64>(
@@ -5006,13 +5551,23 @@ async fn finalize_package_creation(
 
   if total_packages > package_limit as i64 {
     tx.rollback().await?;
-    return Ok(Some(CreatePackageResult::PackageLimitExceeded(
-      package_limit,
-    )));
+    return Ok(CreatePackageResult::PackageLimitExceeded(package_limit));
   }
 
+  let webhook_deliveries = insert_webhook_event(
+    &tx,
+    &WebhookPayload::ScopePackageCreated {
+      scope: scope.clone(),
+      package: package.name.clone(),
+    },
+  )
+  .await?;
+
   tx.commit().await?;
-  Ok(None)
+  Ok(CreatePackageResult::Ok {
+    package,
+    webhook_deliveries,
+  })
 }
 
 /// Writes an inbound email and its attachments onto a ticket.
@@ -5048,6 +5603,28 @@ async fn insert_inbound_email_message(
 
   Ok(true)
 }
+async fn insert_webhook_event(
+  executor: &impl Executor,
+  payload: &WebhookPayload,
+) -> Result<Vec<Uuid>> {
+  query_scalar(
+    r#"WITH endpoints AS (
+        SELECT id FROM webhook_endpoints
+        WHERE scope = $1 AND (package IS NULL OR package = $2) AND $3::webhook_event_kind = ANY(events) AND is_active
+      ), event AS (
+        INSERT INTO webhook_events (scope, package, event, payload)
+        SELECT $1, $2, $3, $4 WHERE EXISTS (SELECT 1 FROM endpoints)
+        RETURNING id
+      )
+      INSERT INTO webhook_deliveries (endpoint_id, event_id)
+      SELECT endpoints.id, event.id FROM endpoints, event
+      RETURNING id"#,
+    &[&payload.scope(), &payload.package(), &payload.kind(), payload],
+  )
+  .fetch_all(executor)
+  .await
+}
+
 async fn audit_log(
   tx: &Transaction<'_>,
   actor_id: &Uuid,
@@ -5064,7 +5641,10 @@ async fn audit_log(
 
 #[derive(Debug)]
 pub enum ScopeMemberUpdateResult {
-  Ok(ScopeMember),
+  Ok {
+    scope_member: ScopeMember,
+    webhook_deliveries: Vec<Uuid>,
+  },
   TargetIsLastAdmin,
   TargetIsLastTransferableAdmin,
   TargetNotMember,
@@ -5079,7 +5659,10 @@ pub enum UserDeleteResult {
 
 #[derive(Debug)]
 pub enum CreatePackageResult {
-  Ok(Package),
+  Ok {
+    package: Package,
+    webhook_deliveries: Vec<Uuid>,
+  },
   AlreadyExists,
   WeeklyPackageLimitExceeded(i32),
   PackageLimitExceeded(i32),

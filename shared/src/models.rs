@@ -916,3 +916,243 @@ pub struct AuditLog {
   pub meta: serde_json::Value,
   pub created_at: DateTime<Utc>,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WebhookEventKind {
+  PackageVersionNpmTarballReady,
+  PackageVersionPublished,
+  PackageVersionYanked,
+  PackageVersionDeleted,
+  ScopePackageCreated,
+  ScopePackageDeleted,
+  ScopePackageArchived,
+  ScopeMemberAdded,
+  ScopeMemberRemoved,
+}
+
+impl WebhookEventKind {
+  pub fn is_package_event(&self) -> bool {
+    matches!(
+      self,
+      Self::PackageVersionNpmTarballReady
+        | Self::PackageVersionPublished
+        | Self::PackageVersionYanked
+        | Self::PackageVersionDeleted
+    )
+  }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WebhookPayloadFormat {
+  Json,
+  Discord,
+  Slack,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WebhookDeliveryStatus {
+  Pending,
+  Success,
+  Failure,
+  Retrying,
+}
+
+#[derive(Debug, Clone)]
+pub struct WebhookEndpoint {
+  pub id: Uuid,
+  pub scope: ScopeName,
+  pub package: Option<PackageName>,
+  pub url: String,
+  pub description: String,
+  pub secret: Option<String>,
+  pub events: Vec<WebhookEventKind>,
+  pub payload_format: WebhookPayloadFormat,
+  pub is_active: bool,
+  pub updated_at: DateTime<Utc>,
+  pub created_at: DateTime<Utc>,
+}
+
+pub struct NewWebhookEndpoint<'s> {
+  pub scope: &'s ScopeName,
+  pub package: Option<&'s PackageName>,
+  pub url: &'s str,
+  pub description: &'s str,
+  pub secret: Option<&'s str>,
+  pub events: Vec<WebhookEventKind>,
+  pub payload_format: WebhookPayloadFormat,
+  pub is_active: bool,
+}
+
+pub struct UpdateWebhookEndpoint {
+  pub url: Option<String>,
+  pub description: Option<String>,
+  pub secret: Option<String>,
+  pub clear_secret: bool,
+  pub events: Option<Vec<WebhookEventKind>>,
+  pub payload_format: Option<WebhookPayloadFormat>,
+  pub is_active: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum WebhookPayload {
+  PackageVersionNpmTarballReady {
+    scope: ScopeName,
+    package: PackageName,
+    version: Version,
+  },
+  PackageVersionPublished {
+    scope: ScopeName,
+    package: PackageName,
+    version: Version,
+    user_id: Option<Uuid>,
+  },
+  PackageVersionYanked {
+    scope: ScopeName,
+    package: PackageName,
+    version: Version,
+    yanked: bool,
+  },
+  PackageVersionDeleted {
+    scope: ScopeName,
+    package: PackageName,
+    version: Version,
+  },
+  ScopePackageCreated {
+    scope: ScopeName,
+    package: PackageName,
+  },
+  ScopePackageDeleted {
+    scope: ScopeName,
+    package: PackageName,
+  },
+  ScopePackageArchived {
+    scope: ScopeName,
+    package: PackageName,
+    archived: bool,
+  },
+  ScopeMemberAdded {
+    scope: ScopeName,
+    user_id: Uuid,
+  },
+  ScopeMemberRemoved {
+    scope: ScopeName,
+    user_id: Uuid,
+  },
+}
+
+impl WebhookPayload {
+  pub fn kind(&self) -> WebhookEventKind {
+    match self {
+      Self::PackageVersionNpmTarballReady { .. } => {
+        WebhookEventKind::PackageVersionNpmTarballReady
+      }
+      Self::PackageVersionPublished { .. } => {
+        WebhookEventKind::PackageVersionPublished
+      }
+      Self::PackageVersionYanked { .. } => {
+        WebhookEventKind::PackageVersionYanked
+      }
+      Self::PackageVersionDeleted { .. } => {
+        WebhookEventKind::PackageVersionDeleted
+      }
+      Self::ScopePackageCreated { .. } => WebhookEventKind::ScopePackageCreated,
+      Self::ScopePackageDeleted { .. } => WebhookEventKind::ScopePackageDeleted,
+      Self::ScopePackageArchived { .. } => {
+        WebhookEventKind::ScopePackageArchived
+      }
+      Self::ScopeMemberAdded { .. } => WebhookEventKind::ScopeMemberAdded,
+      Self::ScopeMemberRemoved { .. } => WebhookEventKind::ScopeMemberRemoved,
+    }
+  }
+
+  pub fn scope(&self) -> &ScopeName {
+    match self {
+      Self::PackageVersionNpmTarballReady { scope, .. }
+      | Self::PackageVersionPublished { scope, .. }
+      | Self::PackageVersionYanked { scope, .. }
+      | Self::PackageVersionDeleted { scope, .. }
+      | Self::ScopePackageCreated { scope, .. }
+      | Self::ScopePackageDeleted { scope, .. }
+      | Self::ScopePackageArchived { scope, .. }
+      | Self::ScopeMemberAdded { scope, .. }
+      | Self::ScopeMemberRemoved { scope, .. } => scope,
+    }
+  }
+
+  pub fn package(&self) -> Option<&PackageName> {
+    match self {
+      Self::PackageVersionNpmTarballReady { package, .. }
+      | Self::PackageVersionPublished { package, .. }
+      | Self::PackageVersionYanked { package, .. }
+      | Self::PackageVersionDeleted { package, .. } => Some(package),
+      Self::ScopePackageCreated { .. }
+      | Self::ScopePackageDeleted { .. }
+      | Self::ScopePackageArchived { .. }
+      | Self::ScopeMemberAdded { .. }
+      | Self::ScopeMemberRemoved { .. } => None,
+    }
+  }
+}
+
+#[derive(Debug, Clone)]
+pub struct WebhookEvent {
+  pub id: Uuid,
+  pub scope: ScopeName,
+  pub package: Option<PackageName>,
+  pub event: WebhookEventKind,
+  pub payload: WebhookPayload,
+  pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone)]
+pub struct WebhookDelivery {
+  pub id: Uuid,
+  pub endpoint_id: Uuid,
+  pub event_id: Uuid,
+  pub status: WebhookDeliveryStatus,
+  pub attempts: i32,
+  pub request_headers: Option<serde_json::Value>,
+  pub request_body: Option<serde_json::Value>,
+  pub response_http_code: Option<i32>,
+  pub response_headers: Option<serde_json::Value>,
+  pub response_body: Option<String>,
+  pub error: Option<String>,
+  pub updated_at: DateTime<Utc>,
+  pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone)]
+pub struct WebhookDeliverySummary {
+  pub id: Uuid,
+  pub status: WebhookDeliveryStatus,
+  pub attempts: i32,
+  pub event: WebhookEventKind,
+  pub response_http_code: Option<i32>,
+  pub updated_at: DateTime<Utc>,
+  pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone)]
+pub struct WebhookForDispatch {
+  pub url: String,
+  pub status: WebhookDeliveryStatus,
+  pub event: WebhookEventKind,
+  pub event_id: Uuid,
+  pub payload_format: WebhookPayloadFormat,
+  pub secret: Option<String>,
+  pub payload: WebhookPayload,
+}
+
+pub struct WebhookDeliveryResult {
+  pub status: WebhookDeliveryStatus,
+  pub request_headers: serde_json::Value,
+  pub request_body: serde_json::Value,
+  pub response_http_code: Option<i32>,
+  pub response_headers: Option<serde_json::Value>,
+  pub response_body: Option<String>,
+  pub error: Option<String>,
+}

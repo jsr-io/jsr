@@ -41,6 +41,7 @@ use shared::s3::Buckets;
 use shared::traced_router::TracedRouterService;
 use shared::tracing::TracingExportTarget;
 use shared::tracing::setup_tracing;
+use shared::webhooks::Webhooks;
 
 use crate::config::Config;
 
@@ -61,6 +62,7 @@ pub struct MainRouterOptions {
     /* dataset_name */ String,
   )>,
   cache_purge_client: Option<shared::external::cloudflare::CachePurgeClient>,
+  webhooks: Webhooks,
 }
 
 fn main_router(
@@ -78,6 +80,7 @@ fn main_router(
     email_queue,
     analytics_engine_config,
     cache_purge_client,
+    webhooks,
   }: MainRouterOptions,
 ) -> App {
   let data = Data::default()
@@ -93,7 +96,8 @@ fn main_router(
     .with(NpmTarballBuildQueue(npm_tarball_build_queue))
     .with(EmailQueue(email_queue))
     .with(AnalyticsEngineConfig(analytics_engine_config))
-    .with(CachePurge(cache_purge_client));
+    .with(CachePurge(cache_purge_client))
+    .with(webhooks);
 
   // The api addresses the handlers under `/tasks`.
   router::app(Router::new().nest("/tasks", tasks_router()), data)
@@ -184,6 +188,11 @@ async fn build_options(config: Config) -> MainRouterOptions {
   let publish_queue = queue::binding("PUBLISH_QUEUE");
   let npm_tarball_build_queue = queue::binding("NPM_TARBALL_BUILD_QUEUE");
   let email_queue = queue::binding("EMAIL_QUEUE");
+  let webhooks = Webhooks::new(
+    queue::binding("WEBHOOK_QUEUE"),
+    config.webhook_secret_encryption_key.clone(),
+    config.registry_url.clone(),
+  );
 
   let cache_purge_client = match (
     config.cloudflare_zone_id.clone(),
@@ -253,6 +262,7 @@ async fn build_options(config: Config) -> MainRouterOptions {
     email_queue,
     analytics_engine_config,
     cache_purge_client,
+    webhooks,
   }
 }
 
@@ -526,6 +536,21 @@ mod worker {
           }
           message.ack();
         }
+      } else if queue.ends_with("-webhook") {
+        for message in
+          MessageBatch::<shared::webhooks::WebhookDispatchTask>::from(batch)
+            .iter()
+        {
+          let message = message.map_err(error)?;
+          let body = serde_json::to_vec(message.body()).map_err(error)?;
+          if !run_task("webhook_dispatch", Some(body), 0)
+            .await
+            .map_err(error)?
+          {
+            return Err(error("tasks/webhook_dispatch was busy"));
+          }
+          message.ack();
+        }
       } else {
         return Err(error(format!("unknown queue {queue}")));
       }
@@ -545,14 +570,16 @@ mod worker {
       .as_string()
       .unwrap_or_default();
     let routes: &[&str] = match cron.as_str() {
-      "*/5 * * * *" => {
-        &["requeue_stuck_publishing_tasks", "sweep_pending_emails"]
-      }
+      "*/5 * * * *" => &[
+        "requeue_stuck_publishing_tasks",
+        "sweep_pending_emails",
+        "sweep_pending_webhook_deliveries",
+      ],
       "*/15 * * * *" => &["npm_tarball_enqueue"],
       "15 * * * *" => &["scrape_download_counts?intervalHrs=12"],
       "0 0 * * *" => &["clean_oauth_states"],
       "0 3 * * *" => &["clean_download_counts_4h"],
-      "0 4 * * *" => &["anonymize_deleted_users"],
+      "0 4 * * *" => &["anonymize_deleted_users", "clean_webhook_data"],
       cron => {
         return Err(JsValue::from_str(&format!("unknown cron {cron}")));
       }

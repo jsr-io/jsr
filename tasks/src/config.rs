@@ -1,5 +1,6 @@
 // Copyright 2024 the JSR authors. All rights reserved. MIT license.
 use clap::Parser;
+use shared::webhooks::WebhookSecretKey;
 use url::Url;
 
 #[derive(Parser)]
@@ -136,6 +137,14 @@ pub struct Config {
   /// The Cloudflare Analytics Engine dataset name for download tracking.
   pub cloudflare_analytics_dataset: Option<String>,
 
+  #[clap(
+    long = "webhook_secret_encryption_key",
+    env = "WEBHOOK_SECRET_ENCRYPTION_KEY",
+    value_parser = parse_webhook_secret_key
+  )]
+  /// Base64-encoded 32-byte key that webhook secrets are encrypted with.
+  pub webhook_secret_encryption_key: WebhookSecretKey,
+
   #[clap(long = "postmark_token", env = "POSTMARK_TOKEN")]
   /// The Postmark token to use to send emails.
   pub postmark_token: Option<String>,
@@ -201,4 +210,8 @@ fn parse_base_url(s: &str) -> Result<Url, url::ParseError> {
   } else {
     Url::parse(&format!("{s}/"))
   }
+}
+
+fn parse_webhook_secret_key(s: &str) -> Result<WebhookSecretKey, String> {
+  WebhookSecretKey::from_base64(s).map_err(|err| err.to_string())
 }

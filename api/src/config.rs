@@ -1,6 +1,7 @@
 // Copyright 2024 the JSR authors. All rights reserved. MIT license.
 use clap::ArgAction;
 use clap::Parser;
+use shared::webhooks::WebhookSecretKey;
 use url::Url;
 
 #[derive(Parser)]
@@ -163,6 +164,14 @@ pub struct Config {
   /// `TURNSTILE_SITE_KEY`. Captcha verification is disabled if unset.
   pub turnstile_secret_key: Option<String>,
 
+  #[clap(
+    long = "webhook_secret_encryption_key",
+    env = "WEBHOOK_SECRET_ENCRYPTION_KEY",
+    value_parser = parse_webhook_secret_key
+  )]
+  /// Base64-encoded 32-byte key that webhook secrets are encrypted with.
+  pub webhook_secret_encryption_key: WebhookSecretKey,
+
   #[clap(long = "postmark_token", env = "POSTMARK_TOKEN")]
   /// The Postmark token to use to send emails.
   pub postmark_token: Option<String>,
@@ -307,4 +316,8 @@ fn parse_base_url(s: &str) -> Result<Url, url::ParseError> {
   } else {
     Url::parse(&format!("{s}/"))
   }
+}
+
+fn parse_webhook_secret_key(s: &str) -> Result<WebhookSecretKey, String> {
+  WebhookSecretKey::from_base64(s).map_err(|err| err.to_string())
 }

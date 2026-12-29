@@ -180,6 +180,14 @@ shared::errors!(
     status: NOT_FOUND,
     "The requested scope invite was not found.",
   },
+  WebhookNotFound {
+    status: NOT_FOUND,
+    "The requested webhook was not found.",
+  },
+  WebhookDeliveryNotFound {
+    status: NOT_FOUND,
+    "The requested webhook delivery was not found.",
+  },
   GithubSamlEnforcement {
     status: BAD_REQUEST,
     "To access this repository, GitHub requires SAML SSO. Please follow this guide to be able to link this repository to JSR: https://docs.github.com/en/enterprise-cloud@latest/apps/using-github-apps/saml-and-github-apps",

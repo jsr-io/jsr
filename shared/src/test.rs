@@ -138,6 +138,9 @@ impl Drop for FakeFallbackRegistry {
 /// A loopback URL with nothing listening on it, so connections are refused
 /// immediately. For exercising the "fallback registry is down" path without
 /// waiting on a DNS or connect timeout.
+pub const TEST_WEBHOOK_SECRET_KEY: &str =
+  "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+
 pub fn unreachable_fallback_url() -> Url {
   let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
   let addr = listener.local_addr().unwrap();
@@ -356,6 +359,15 @@ impl TestSetup {
 
   pub fn registry_url(&self) -> Url {
     Url::parse("http://jsr-tests.test").unwrap()
+  }
+
+  pub fn webhooks(&self) -> crate::webhooks::Webhooks {
+    crate::webhooks::Webhooks::new(
+      None,
+      crate::webhooks::WebhookSecretKey::from_base64(TEST_WEBHOOK_SECRET_KEY)
+        .unwrap(),
+      self.registry_url(),
+    )
   }
 
   pub fn npm_url(&self) -> Url {

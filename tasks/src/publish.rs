@@ -37,6 +37,7 @@ use shared::s3::S3UploadOptions;
 use shared::s3::UploadTaskBody;
 use shared::util::LicenseStore;
 use shared::util::decode_json;
+use shared::webhooks::Webhooks;
 
 use anyhow::Context;
 use axum::body::Body;
@@ -88,6 +89,7 @@ pub async fn publish_handler(mut req: Request<Body>) -> TaskResult<()> {
   let fallback_registry_url =
     req.data::<FallbackRegistryUrl>().unwrap().0.clone();
   let cache_purge = req.data::<CachePurge>().unwrap().clone();
+  let webhooks = req.data::<Webhooks>().unwrap().clone();
 
   publish_task(
     publishing_task_id,
@@ -100,6 +102,7 @@ pub async fn publish_handler(mut req: Request<Body>) -> TaskResult<()> {
     db,
     algolia_client,
     cache_purge,
+    webhooks,
   )
   .await?;
 
@@ -116,7 +119,8 @@ pub async fn publish_handler(mut req: Request<Body>) -> TaskResult<()> {
     registry_url,
     fallback_registry_url,
     algolia_client,
-    cache_purge
+    cache_purge,
+    webhooks
   ),
   err
 )]
@@ -131,6 +135,7 @@ pub async fn publish_task(
   db: Database,
   algolia_client: Option<AlgoliaClient>,
   cache_purge: CachePurge,
+  webhooks: Webhooks,
 ) -> Result<(), TaskError> {
   let (mut publishing_task, _) = db
     .get_publishing_task(publish_id)
@@ -211,15 +216,10 @@ pub async fn publish_task(
           &publishing_task,
         )
         .await?;
-        publishing_task = db
-          .update_publishing_task_status(
-            None,
-            publishing_task.id,
-            PublishingTaskStatus::Processed,
-            PublishingTaskStatus::Success,
-            None,
-          )
-          .await?;
+        let (task, webhook_deliveries) =
+          db.complete_publishing_task(publishing_task.id).await?;
+        publishing_task = task;
+        webhooks.enqueue(&db, webhook_deliveries).await;
       }
       PublishingTaskStatus::Failure => return Ok(()),
       PublishingTaskStatus::Success => {
@@ -716,7 +716,7 @@ mod tests {
       .create_package(&scope_name, package_name)
       .await
       .unwrap();
-    assert!(matches!(res, shared::db::CreatePackageResult::Ok(_)));
+    assert!(matches!(res, shared::db::CreatePackageResult::Ok { .. }));
 
     let CreatePublishingTaskResult::Created(task) = t
       .db()
@@ -774,6 +774,7 @@ mod tests {
         t.db(),
         None,
         CachePurge(None),
+        t.webhooks(),
       )
     };
     run(0).await.unwrap_err();
@@ -811,6 +812,7 @@ mod tests {
       t.db(),
       None,
       CachePurge(None),
+      t.webhooks(),
     )
     .await
     .unwrap();
@@ -848,6 +850,7 @@ mod tests {
       t.db(),
       None,
       CachePurge(None),
+      t.webhooks(),
     )
     .await
     .unwrap();
@@ -970,6 +973,7 @@ mod tests {
       t.db(),
       None,
       CachePurge(None),
+      t.webhooks(),
     )
     .await
     .unwrap();

@@ -4,12 +4,12 @@ locals {
   # What the worker runs on each of these is in its `scheduled` handler, in
   # tasks/src/main.rs.
   api_worker_cron_schedules = [
-    "*/5 * * * *",  # requeue stuck publishing tasks, sweep pending emails
+    "*/5 * * * *",  # requeue stuck publishing tasks, sweep pending emails and webhook deliveries
     "*/15 * * * *", # enqueue missing npm tarballs
     "15 * * * *",   # scrape download counts
     "0 0 * * *",    # clean oauth states
     "0 3 * * *",    # clean 4h download counts
-    "0 4 * * *",    # anonymize deleted users
+    "0 4 * * *",    # anonymize deleted users, clean webhook data
   ]
 }
 

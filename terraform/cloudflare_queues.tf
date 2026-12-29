@@ -29,6 +29,15 @@ locals {
       retry_delay     = 300
       max_concurrency = 10
     }
+
+    // The handler gives up on a delivery after MAX_WEBHOOK_ATTEMPTS in
+    // shared/src/webhooks.rs, which must stay below max_retries.
+    webhook = {
+      binding         = "WEBHOOK_QUEUE"
+      max_retries     = 5
+      retry_delay     = 60
+      max_concurrency = 10
+    }
   }
 }
 

@@ -12,7 +12,7 @@ import type { RuntimeCompat } from "./api_types.ts";
 const getEnv = Deno.env.get;
 Deno.env.get = (key) => key === "DENO_DEPLOYMENT_ID" ? "test" : getEnv(key);
 const { default: Settings, handler } = await import(
-  "../routes/package/settings.tsx"
+  "../routes/package/settings/index.tsx"
 )
   .finally(() => {
     Deno.env.get = getEnv;
@@ -34,6 +34,7 @@ function runtimeForm(runtimeCompat: RuntimeCompat) {
       },
       iam: { canAdmin: true },
       downloads: { total: [], recentVersions: [] },
+      webhooks: [],
     },
   } as unknown as ComponentProps<typeof Settings>));
 

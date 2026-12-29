@@ -16,6 +16,7 @@ anyhow.workspace = true
 askalono.workspace = true
 async-trait.workspace = true
 axum.workspace = true
+base64.workspace = true
 bytes.workspace = true
 chrono.workspace = true
 crc32fast.workspace = true
@@ -62,6 +63,7 @@ deadpool-postgres = "0.14.2"
 jsr_npm_tarball = { path = "../npm_tarball" }
 const_format = { version = "0.2", features = ["const_generics"] }
 pin-project = "1.1.3"
+ring = "0.17"
 postmark = "2"
 rusty-s3 = "0.10.2"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }

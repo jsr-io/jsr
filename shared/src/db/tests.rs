@@ -31,7 +31,7 @@ async fn publishing_tasks() {
     .await
     .unwrap();
   let res = db.create_package(&scope_name, &package_name).await.unwrap();
-  assert!(matches!(res, CreatePackageResult::Ok(_)));
+  assert!(matches!(res, CreatePackageResult::Ok { .. }));
 
   let CreatePublishingTaskResult::Created((pt, _)) = db
     .create_publishing_task(NewPublishingTask {
@@ -726,7 +726,7 @@ async fn packages() {
       .is_some()
   );
 
-  let CreatePackageResult::Ok(package) =
+  let CreatePackageResult::Ok { package, .. } =
     db.create_package(&scope_name, &package_name).await.unwrap()
   else {
     unreachable!()
@@ -859,7 +859,7 @@ async fn create_package_version_and_finalize_publishing_task() {
     .await
     .unwrap();
 
-  let CreatePackageResult::Ok(_package) =
+  let CreatePackageResult::Ok { .. } =
     db.create_package(&scope, &package_name).await.unwrap()
   else {
     unreachable!()
@@ -965,7 +965,7 @@ async fn package_version_with_large_meta() {
   )
   .await
   .unwrap();
-  let CreatePackageResult::Ok(package) =
+  let CreatePackageResult::Ok { package, .. } =
     db.create_package(&scope_name, &package_name).await.unwrap()
   else {
     unreachable!()
@@ -1029,7 +1029,7 @@ async fn package_files() {
   .await
   .unwrap();
 
-  let CreatePackageResult::Ok(package) =
+  let CreatePackageResult::Ok { package, .. } =
     db.create_package(&scope_name, &package_name).await.unwrap()
   else {
     unreachable!()
@@ -1216,6 +1216,9 @@ async fn enum_labels_match_database() {
     rust_labels::<TicketKind>(),
     rust_labels::<TicketStatus>(),
     rust_labels::<TicketMessageDirection>(),
+    rust_labels::<WebhookEventKind>(),
+    rust_labels::<WebhookPayloadFormat>(),
+    rust_labels::<WebhookDeliveryStatus>(),
   ] {
     let mut labels: Vec<String> = client
       .query(
@@ -1308,7 +1311,7 @@ async fn seed() -> Seed {
   db.create_scope(&bob.id, false, &scope, bob.id, &ScopeDescription::default())
     .await
     .unwrap();
-  let CreatePackageResult::Ok(_) =
+  let CreatePackageResult::Ok { .. } =
     db.create_package(&scope, &name).await.unwrap()
   else {
     unreachable!()
@@ -1578,7 +1581,7 @@ async fn package_and_version_queries() {
   assert_eq!(packages.len(), 1);
 
   let other_name = PackageName::try_from("bar").unwrap();
-  let CreatePackageResult::Ok(_) =
+  let CreatePackageResult::Ok { .. } =
     db.create_package(&scope, &other_name).await.unwrap()
   else {
     unreachable!()
@@ -1587,7 +1590,7 @@ async fn package_and_version_queries() {
   assert_eq!(packages.len(), 1);
   let other_version = Version::try_from("2.0.0").unwrap();
   publish(&db, &bob, &scope, &other_name, &other_version).await;
-  let package = db
+  let (package, _) = db
     .update_package_is_archived(&bob.id, false, &scope, &name, true)
     .await
     .unwrap();
@@ -1818,4 +1821,346 @@ async fn ticket_and_audit_log_queries() {
   assert_eq!(total, audit_logs.len());
   assert_eq!(total, 1);
   assert_eq!(audit_logs[0].0.action, "scope_set_package_limit");
+}
+
+#[tokio::test]
+async fn webhook_queries() {
+  let Seed {
+    db,
+    bob,
+    alice,
+    scope,
+    name,
+    version,
+  } = seed().await;
+
+  let (_, none) = db
+    .yank_package_version(&bob.id, false, &scope, &name, &version, true)
+    .await
+    .unwrap();
+  assert!(none.is_empty());
+
+  let scope_webhook = db
+    .create_webhook_endpoint(
+      &bob.id,
+      false,
+      NewWebhookEndpoint {
+        scope: &scope,
+        package: None,
+        url: "https://example.com/scope",
+        description: "scope",
+        secret: Some("encrypted"),
+        events: vec![
+          WebhookEventKind::PackageVersionYanked,
+          WebhookEventKind::ScopeMemberAdded,
+          WebhookEventKind::PackageVersionPublished,
+        ],
+        payload_format: WebhookPayloadFormat::Json,
+        is_active: true,
+      },
+    )
+    .await
+    .unwrap();
+  assert_eq!(scope_webhook.package, None);
+  assert_eq!(scope_webhook.events.len(), 3);
+  assert_eq!(scope_webhook.secret.as_deref(), Some("encrypted"));
+
+  let package_webhook = db
+    .create_webhook_endpoint(
+      &bob.id,
+      false,
+      NewWebhookEndpoint {
+        scope: &scope,
+        package: Some(&name),
+        url: "https://example.com/package",
+        description: "",
+        secret: None,
+        events: vec![WebhookEventKind::PackageVersionYanked],
+        payload_format: WebhookPayloadFormat::Discord,
+        is_active: true,
+      },
+    )
+    .await
+    .unwrap();
+  db.create_webhook_endpoint(
+    &bob.id,
+    false,
+    NewWebhookEndpoint {
+      scope: &scope,
+      package: None,
+      url: "https://example.com/inactive",
+      description: "",
+      secret: None,
+      events: vec![WebhookEventKind::PackageVersionYanked],
+      payload_format: WebhookPayloadFormat::Slack,
+      is_active: false,
+    },
+  )
+  .await
+  .unwrap();
+
+  let scope_webhooks = db.list_webhook_endpoints(&scope, None).await.unwrap();
+  assert_eq!(scope_webhooks.len(), 2);
+  let package_webhooks = db
+    .list_webhook_endpoints(&scope, Some(&name))
+    .await
+    .unwrap();
+  assert_eq!(package_webhooks.len(), 1);
+  assert!(
+    db.get_webhook_endpoint(&scope, None, package_webhook.id)
+      .await
+      .unwrap()
+      .is_none()
+  );
+  assert_eq!(
+    db.get_webhook_endpoint(&scope, Some(&name), package_webhook.id)
+      .await
+      .unwrap()
+      .unwrap()
+      .payload_format,
+    WebhookPayloadFormat::Discord
+  );
+
+  let (_, yanked) = db
+    .yank_package_version(&bob.id, false, &scope, &name, &version, false)
+    .await
+    .unwrap();
+  assert_eq!(yanked.len(), 2);
+
+  let (_, added) = db
+    .accept_scope_invite(&alice.id, &scope)
+    .await
+    .unwrap()
+    .unwrap();
+  assert_eq!(added.len(), 1);
+
+  let deliveries = db.list_webhook_deliveries(scope_webhook.id).await.unwrap();
+  assert_eq!(deliveries.len(), 2);
+  assert_eq!(deliveries[0].event, WebhookEventKind::ScopeMemberAdded);
+  assert_eq!(deliveries[0].status, WebhookDeliveryStatus::Pending);
+
+  let dispatch = db
+    .get_webhook_for_dispatch(added[0])
+    .await
+    .unwrap()
+    .unwrap();
+  assert_eq!(dispatch.url, "https://example.com/scope");
+  assert_eq!(dispatch.event, WebhookEventKind::ScopeMemberAdded);
+  assert!(matches!(
+    dispatch.payload,
+    WebhookPayload::ScopeMemberAdded { user_id, .. } if user_id == alice.id
+  ));
+
+  let unattempted =
+    db.list_unattempted_webhook_deliveries(0, 10).await.unwrap();
+  assert_eq!(unattempted.len(), 3);
+
+  let result = |status| WebhookDeliveryResult {
+    status,
+    request_headers: serde_json::json!({ "x-jsr-event": ["scope_member_added"] }),
+    request_body: serde_json::json!({}),
+    response_http_code: Some(500),
+    response_headers: Some(serde_json::json!({})),
+    response_body: Some("nope".into()),
+    error: None,
+  };
+  let status = db
+    .record_webhook_delivery(
+      added[0],
+      result(WebhookDeliveryStatus::Failure),
+      2,
+    )
+    .await
+    .unwrap();
+  assert_eq!(status, WebhookDeliveryStatus::Retrying);
+  let status = db
+    .record_webhook_delivery(
+      added[0],
+      result(WebhookDeliveryStatus::Failure),
+      2,
+    )
+    .await
+    .unwrap();
+  assert_eq!(status, WebhookDeliveryStatus::Failure);
+  let status = db
+    .record_webhook_delivery(
+      yanked[0],
+      result(WebhookDeliveryStatus::Success),
+      2,
+    )
+    .await
+    .unwrap();
+  assert_eq!(status, WebhookDeliveryStatus::Success);
+  assert_eq!(
+    db.list_unattempted_webhook_deliveries(0, 10)
+      .await
+      .unwrap()
+      .len(),
+    1
+  );
+
+  let (delivery, event) = db
+    .get_webhook_delivery(scope_webhook.id, added[0])
+    .await
+    .unwrap()
+    .unwrap();
+  assert_eq!(event, WebhookEventKind::ScopeMemberAdded);
+  assert_eq!(delivery.attempts, 2);
+  assert_eq!(delivery.response_body.as_deref(), Some("nope"));
+  assert!(
+    db.get_webhook_delivery(package_webhook.id, added[0])
+      .await
+      .unwrap()
+      .is_none()
+  );
+
+  let redelivered = db
+    .redeliver_webhook(scope_webhook.id, added[0])
+    .await
+    .unwrap()
+    .unwrap();
+  assert_ne!(redelivered, added[0]);
+  assert!(
+    db.redeliver_webhook(package_webhook.id, added[0])
+      .await
+      .unwrap()
+      .is_none()
+  );
+
+  let test_delivery = db
+    .create_webhook_test_delivery(
+      &scope_webhook,
+      &WebhookPayload::PackageVersionPublished {
+        scope: scope.clone(),
+        package: PackageName::try_from("example").unwrap(),
+        version: version.clone(),
+        user_id: None,
+      },
+    )
+    .await
+    .unwrap();
+  assert!(
+    db.get_webhook_for_dispatch(test_delivery)
+      .await
+      .unwrap()
+      .is_some()
+  );
+
+  let new_version = Version::try_from("2.0.0").unwrap();
+  let config_file = PackagePath::try_from("/jsr.json").unwrap();
+  let CreatePublishingTaskResult::Created((task, _)) = db
+    .create_publishing_task(NewPublishingTask {
+      user_id: Some(bob.id),
+      package_scope: &scope,
+      package_name: &name,
+      package_version: &new_version,
+      config_file: &config_file,
+    })
+    .await
+    .unwrap()
+  else {
+    unreachable!()
+  };
+  for (from, to) in [
+    (
+      PublishingTaskStatus::Pending,
+      PublishingTaskStatus::Processing,
+    ),
+    (
+      PublishingTaskStatus::Processing,
+      PublishingTaskStatus::Processed,
+    ),
+  ] {
+    db.update_publishing_task_status(None, task.id, from, to, None)
+      .await
+      .unwrap();
+  }
+  let (task, published) = db.complete_publishing_task(task.id).await.unwrap();
+  assert_eq!(task.status, PublishingTaskStatus::Success);
+  assert_eq!(published.len(), 1);
+  assert!(db.complete_publishing_task(task.id).await.is_err());
+
+  let rebuilt = db
+    .insert_npm_tarball_ready_webhook_event(
+      &scope,
+      &name,
+      &version,
+      NPM_TARBALL_REVISION as i32 + 1,
+    )
+    .await
+    .unwrap();
+  assert!(rebuilt.is_empty());
+
+  let updated = db
+    .update_webhook_endpoint(
+      &bob.id,
+      false,
+      &scope,
+      None,
+      scope_webhook.id,
+      UpdateWebhookEndpoint {
+        url: None,
+        description: Some("renamed".into()),
+        secret: None,
+        clear_secret: true,
+        events: Some(vec![WebhookEventKind::ScopeMemberRemoved]),
+        payload_format: Some(WebhookPayloadFormat::Slack),
+        is_active: None,
+      },
+    )
+    .await
+    .unwrap()
+    .unwrap();
+  assert_eq!(updated.description, "renamed");
+  assert_eq!(updated.url, "https://example.com/scope");
+  assert_eq!(updated.secret, None);
+  assert_eq!(updated.events, vec![WebhookEventKind::ScopeMemberRemoved]);
+  assert_eq!(updated.payload_format, WebhookPayloadFormat::Slack);
+  assert!(updated.is_active);
+  assert!(
+    db.update_webhook_endpoint(
+      &bob.id,
+      false,
+      &scope,
+      Some(&name),
+      scope_webhook.id,
+      UpdateWebhookEndpoint {
+        url: None,
+        description: None,
+        secret: None,
+        clear_secret: false,
+        events: None,
+        payload_format: None,
+        is_active: None,
+      },
+    )
+    .await
+    .unwrap()
+    .is_none()
+  );
+
+  let (deliveries, events) = db
+    .cleanup_old_webhook_data(Utc::now() + chrono::Duration::days(1))
+    .await
+    .unwrap();
+  assert_eq!(deliveries, 6);
+  assert_eq!(events, 4);
+  assert!(
+    db.list_webhook_deliveries(scope_webhook.id)
+      .await
+      .unwrap()
+      .is_empty()
+  );
+
+  assert!(
+    db.delete_webhook_endpoint(&bob.id, false, &scope, None, scope_webhook.id)
+      .await
+      .unwrap()
+  );
+  assert!(
+    !db
+      .delete_webhook_endpoint(&bob.id, false, &scope, None, package_webhook.id)
+      .await
+      .unwrap()
+  );
 }
