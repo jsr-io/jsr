@@ -38,7 +38,8 @@ This is the source code for https://jsr.io, the new JavaScript registry.
   - The database is highly available
   - Not used for serving registry requests
 - Search powered by Algolia
-- Distributed tracing using Google Cloud Trace (and Jaeger in development)
+- Distributed tracing using Cloudflare Workers Observability (and Jaeger in
+  development)
 
 For a detailed breakdown of the system, see
 [architecture.md](./architecture.md).

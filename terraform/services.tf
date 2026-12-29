@@ -11,12 +11,6 @@ resource "google_project_service" "service_compute" {
   disable_on_destroy = false
 }
 
-resource "google_project_service" "service_dns" {
-  project            = var.gcp_project
-  service            = "dns.googleapis.com"
-  disable_on_destroy = false
-}
-
 resource "google_project_service" "service_iam" {
   project            = var.gcp_project
   service            = "iam.googleapis.com"
@@ -38,11 +32,5 @@ resource "google_project_service" "service_storage" {
 resource "google_project_service" "service_sqladmin" {
   project            = var.gcp_project
   service            = "sqladmin.googleapis.com"
-  disable_on_destroy = false
-}
-
-resource "google_project_service" "service_bigquery" {
-  project            = var.gcp_project
-  service            = "bigquery.googleapis.com"
   disable_on_destroy = false
 }
