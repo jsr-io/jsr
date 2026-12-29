@@ -1,72 +1,69 @@
 // Copyright 2024 the JSR authors. All rights reserved. MIT license.
 
+#[cfg(not(target_arch = "wasm32"))]
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
-mod analysis;
 mod api;
 mod auth;
 mod config;
-mod db;
 mod docs;
 mod emails;
-mod errors_internal;
 mod external;
-mod gcp;
 mod iam;
-mod ids;
+#[cfg(not(target_arch = "wasm32"))]
 mod jemalloc_profiling;
-mod metadata;
-mod npm;
 mod object_cache;
 mod provenance;
-mod publish;
-mod router;
-mod s3;
-mod s3_paths;
+#[cfg(test)]
+mod router_tests;
 mod sitemap;
 mod source_links;
-mod tarball;
-mod task_queue;
-mod tasks;
+mod task_dispatch;
 mod token;
-mod traced_router;
-mod tracing;
-mod tree_sitter;
 mod util;
 
 use crate::api::InboundTrustedAuthservId;
 use crate::api::PostmarkWebhookPassword;
-use crate::api::PublishQueue;
 use crate::api::api_router;
 use crate::config::Config;
-use crate::db::Database;
 use crate::emails::EmailQueue;
 use crate::emails::EmailSender;
-use crate::external::algolia::AlgoliaClient;
-use crate::external::cloudflare::CachePurge;
-use crate::external::cloudflare::Turnstile;
-use crate::external::cloudflare::TurnstileClient;
-use crate::gcp::Queue;
-use crate::router::App;
-use crate::router::Data;
-use crate::s3::Buckets;
 use crate::sitemap::packages_sitemap_handler;
 use crate::sitemap::scopes_sitemap_handler;
 use crate::sitemap::sitemap_index_handler;
-use crate::tasks::NpmTarballBuildQueue;
-use crate::tasks::tasks_router;
-use crate::traced_router::TracedRouterService;
-use crate::tracing::TracingExportTarget;
-use crate::tracing::setup_tracing;
+
+use shared::FallbackRegistryUrl;
+use shared::NpmUrl;
+use shared::PublishQueue;
+use shared::RegistryUrl;
+use shared::db::Database;
+use shared::external::algolia::AlgoliaClient;
+use shared::external::cloudflare::CachePurge;
+use shared::external::cloudflare::Turnstile;
+use shared::external::cloudflare::TurnstileClient;
+use shared::queue;
+use shared::queue::Queue;
+use shared::router;
+use shared::router::App;
+use shared::router::Data;
+use shared::s3;
+use shared::s3::Buckets;
+use shared::traced_router::TracedRouterService;
+use shared::tracing::TracingExportTarget;
+use shared::tracing::setup_tracing;
+
+use anyhow::Context;
+
+use crate::task_dispatch::TaskDispatch;
 
 use axum::Router;
 use axum::routing::get;
 use axum::routing::post;
 use clap::Parser;
+#[cfg(not(target_arch = "wasm32"))]
 use std::net::SocketAddr;
 use std::time::Duration;
-use tasks::AnalyticsEngineConfig;
 use url::Url;
 
 pub struct MainRouterOptions {
@@ -79,28 +76,17 @@ pub struct MainRouterOptions {
   gitlab_client: auth::gitlab::Oauth2Client,
   algolia_client: Option<AlgoliaClient>,
   email_sender: Option<EmailSender>,
-  license_store: util::LicenseStore,
   registry_url: Url,
   npm_url: Url,
   fallback_registry_url: Option<Url>,
   publish_queue: Option<Queue>,
-  npm_tarball_build_queue: Option<Queue>,
   email_queue: Option<Queue>,
-  analytics_engine_config: Option<(
-    external::cloudflare::AnalyticsEngineClient,
-    /* dataset_name */ String,
-  )>,
-  cache_purge_client: Option<external::cloudflare::CachePurgeClient>,
+  cache_purge_client: Option<shared::external::cloudflare::CachePurgeClient>,
   turnstile: Turnstile,
   postmark_webhook_password: PostmarkWebhookPassword,
   inbound_trusted_authserv_id: InboundTrustedAuthservId,
-  expose_api: bool,
-  expose_tasks: bool,
+  task_dispatch: TaskDispatch,
 }
-
-pub struct RegistryUrl(pub Url);
-pub struct NpmUrl(pub Url);
-pub struct FallbackRegistryUrl(pub Option<Url>);
 
 pub(crate) fn main_router(
   MainRouterOptions {
@@ -112,21 +98,17 @@ pub(crate) fn main_router(
     github_client,
     gitlab_client,
     algolia_client,
-    license_store,
     email_sender,
     registry_url,
     npm_url,
     fallback_registry_url,
     publish_queue,
-    npm_tarball_build_queue,
     email_queue,
-    analytics_engine_config,
     cache_purge_client,
     turnstile,
     postmark_webhook_password,
     inbound_trusted_authserv_id,
-    expose_api,
-    expose_tasks,
+    task_dispatch,
   }: MainRouterOptions,
 ) -> App {
   let data = Data::default()
@@ -139,70 +121,132 @@ pub(crate) fn main_router(
     .with(gitlab_client)
     .with(algolia_client)
     .with(email_sender)
-    .with(license_store)
     .with(RegistryUrl(registry_url))
     .with(NpmUrl(npm_url))
     .with(FallbackRegistryUrl(fallback_registry_url))
     .with(PublishQueue(publish_queue))
-    .with(NpmTarballBuildQueue(npm_tarball_build_queue))
     .with(EmailQueue(email_queue))
-    .with(AnalyticsEngineConfig(analytics_engine_config))
     .with(CachePurge(cache_purge_client))
     .with(turnstile)
     .with(postmark_webhook_password)
     .with(inbound_trusted_authserv_id)
-    .with(db::DependentCountCache::new());
+    .with(task_dispatch)
+    .with(shared::db::DependentCountCache::new());
 
-  let router = Router::new();
-
-  let router = if expose_api {
-    router
-      .nest("/api", api_router())
-      .route("/sitemap.xml", get(sitemap_index_handler))
-      .route("/sitemap-scopes.xml", get(scopes_sitemap_handler))
-      .route("/sitemap-packages.xml", get(packages_sitemap_handler))
-      // POST, not GET: the login form carries the Turnstile response token in
-      // its body, which keeps it out of URLs, logs and `Referer` headers. It
-      // also means a bare link to this route can no longer start a login flow,
-      // so the captcha cannot be sidestepped by navigating straight here.
-      .route("/login/{service}", post(auth::login_handler))
-      .route(
-        "/login/callback/{service}",
-        get(auth::login_callback_handler),
-      )
-      .route("/logout", get(auth::logout_handler))
-      .route(
-        "/connect/{service}",
-        get(util::full_auth(auth::connect_handler)),
-      )
-      .route(
-        "/connect/callback/{service}",
-        get(util::full_auth(auth::connect_callback_handler)),
-      )
-      .route(
-        "/disconnect/{service}",
-        get(util::full_auth(auth::disconnect_handler)),
-      )
-  } else {
-    router
-  };
-
-  let router = if expose_tasks {
-    router.nest("/tasks", tasks_router())
-  } else {
-    router
-  };
+  let router = Router::new()
+    .nest("/api", api_router())
+    .route("/sitemap.xml", get(sitemap_index_handler))
+    .route("/sitemap-scopes.xml", get(scopes_sitemap_handler))
+    .route("/sitemap-packages.xml", get(packages_sitemap_handler))
+    // POST, not GET: the login form carries the Turnstile response token in
+    // its body, which keeps it out of URLs, logs and `Referer` headers. It
+    // also means a bare link to this route can no longer start a login flow,
+    // so the captcha cannot be sidestepped by navigating straight here.
+    .route("/login/{service}", post(auth::login_handler))
+    .route(
+      "/login/callback/{service}",
+      get(auth::login_callback_handler),
+    )
+    .route("/logout", get(auth::logout_handler))
+    .route(
+      "/connect/{service}",
+      get(util::full_auth(auth::connect_handler)),
+    )
+    .route(
+      "/connect/callback/{service}",
+      get(util::full_auth(auth::connect_callback_handler)),
+    )
+    .route(
+      "/disconnect/{service}",
+      get(util::full_auth(auth::disconnect_handler)),
+    );
 
   router::app(router, data)
 }
 
-#[tokio::main]
-async fn main() {
-  dotenvy::from_filename(".env.local").ok();
-  dotenvy::dotenv().ok();
-  let config = Config::parse();
-  println!("{config:?}");
+/// Migrates the database and upserts the service account token.
+async fn setup(
+  database: &Database,
+  service_account_token: Option<&str>,
+) -> anyhow::Result<()> {
+  database.migrate().await.context("database schema error")?;
+  database
+    .upsert_service_account_token(
+      service_account_token
+        .filter(|token| !token.is_empty())
+        .map(token::hash),
+    )
+    .await
+    .context("failed to upsert service account token")?;
+  Ok(())
+}
 
+/// `registry_api setup`: runs [`setup`] and exits. Deploys run this once
+/// before the new version serves, see `terraform/api_setup.tf`.
+#[cfg(not(target_arch = "wasm32"))]
+async fn setup_command() {
+  let config = config::SetupConfig::parse_from(std::env::args().skip(1));
+  let tls = match (
+    config.db_client_cert,
+    config.db_client_key,
+    config.db_server_ca,
+  ) {
+    (Some(client_cert), Some(client_key), server_ca) => {
+      Some(shared::db::DbTls {
+        client_cert,
+        client_key,
+        server_ca,
+      })
+    }
+    (_, _, Some(_)) => {
+      eprintln!("DB_SERVER_CA requires DB_CLIENT_CERT and DB_CLIENT_KEY");
+      std::process::exit(1);
+    }
+    _ => None,
+  };
+  let result = tokio::time::timeout(Duration::from_secs(600), async {
+    let database =
+      Database::connect(&config.database_url, 1, Duration::from_secs(15), tls)
+        .await?;
+    setup(&database, config.service_account_token.as_deref()).await
+  })
+  .await;
+  match result {
+    Ok(Ok(())) => println!("database setup succeeded"),
+    Ok(Err(err)) => {
+      use shared::db::MigrateError;
+      match err.downcast_ref::<MigrateError>() {
+        Some(MigrateError::Failed {
+          version,
+          description,
+          source,
+        }) => println!(
+          "database setup failed at migration {version} ({description}), SQLSTATE {}",
+          source.code().map_or("unknown", |code| code.code())
+        ),
+        Some(
+          err @ (MigrateError::Missing(_)
+          | MigrateError::Modified(_)
+          | MigrateError::Dirty(_)),
+        ) => println!("database setup failed: {err}"),
+        _ => println!("database setup failed"),
+      }
+      eprintln!("database setup failed: {err:?}");
+      std::process::exit(1);
+    }
+    Err(_) => {
+      println!("database setup timed out");
+      std::process::exit(1);
+    }
+  }
+}
+
+async fn build_router(config: Config) -> App {
+  main_router(build_options(config).await)
+}
+
+/// Connects to everything the API and the tasks use.
+async fn build_options(config: Config) -> MainRouterOptions {
   // Treat a present-but-empty OTLP_ENDPOINT as unset: clap parses an empty env
   // var as Some(""), which would otherwise build a schemeless endpoint and
   // panic the exporter at boot. Filtering here means empty == export disabled.
@@ -211,7 +255,7 @@ async fn main() {
   {
     TracingExportTarget::Otlp {
       endpoint,
-      headers: crate::tracing::parse_otlp_headers(
+      headers: shared::tracing::parse_otlp_headers(
         config.otlp_headers.as_deref(),
       ),
     }
@@ -221,9 +265,10 @@ async fn main() {
   setup_tracing("api", export_target, config.deployment_environment).await;
 
   let db_tls = match (config.db_client_cert, config.db_client_key) {
-    (Some(client_cert), Some(client_key)) => Some(crate::db::DbTls {
+    (Some(client_cert), Some(client_key)) => Some(shared::db::DbTls {
       client_cert,
       client_key,
+      server_ca: None,
     }),
     _ => None,
   };
@@ -237,16 +282,11 @@ async fn main() {
   .await
   .unwrap();
 
-  database
-    .upsert_service_account_token(
-      config
-        .service_account_token
-        .as_deref()
-        .filter(|token| !token.is_empty())
-        .map(token::hash),
-    )
-    .await
-    .expect("failed to upsert service account token");
+  if config.setup {
+    setup(&database, config.service_account_token.as_deref())
+      .await
+      .unwrap();
+  }
 
   let s3_client = s3::S3Client::new(
     &config.s3_endpoint,
@@ -256,7 +296,6 @@ async fn main() {
   )
   .unwrap();
 
-  let gcp_client = gcp::Client::new(config.metadata_strategy);
   let publishing_bucket = s3::BucketWithQueue::new(
     s3::Bucket::new(&s3_client, config.publishing_bucket).unwrap(),
   );
@@ -280,37 +319,16 @@ async fn main() {
     ticket_attachments_bucket,
   };
 
-  let publish_queue = config
-    .publish_queue_id
-    .map(|id| Queue::new(gcp_client.clone(), id, None));
-
-  let npm_tarball_build_queue = config
-    .npm_tarball_build_queue_id
-    .map(|id: String| Queue::new(gcp_client.clone(), id, None));
-
-  let email_queue = config
-    .email_queue_id
-    .map(|id: String| Queue::new(gcp_client.clone(), id, None));
+  let publish_queue = queue::binding("PUBLISH_QUEUE");
+  let email_queue = queue::binding("EMAIL_QUEUE");
 
   let cache_purge_client = match (
     config.cloudflare_zone_id.clone(),
     config.cloudflare_api_token.clone(),
   ) {
     (Some(zone_id), Some(api_token)) => Some(
-      external::cloudflare::CachePurgeClient::new(zone_id, api_token),
+      shared::external::cloudflare::CachePurgeClient::new(zone_id, api_token),
     ),
-    _ => None,
-  };
-
-  let analytics_engine_config = match (
-    config.cloudflare_account_id,
-    config.cloudflare_api_token,
-    config.cloudflare_analytics_dataset,
-  ) {
-    (Some(account_id), Some(api_token), Some(dataset_name)) => Some((
-      external::cloudflare::AnalyticsEngineClient::new(account_id, api_token),
-      dataset_name,
-    )),
     _ => None,
   };
 
@@ -347,10 +365,8 @@ async fn main() {
   };
 
   let email_sender = config.postmark_token.map(|token| {
-    EmailSender::new(
-      postmark::reqwest::PostmarkClient::builder()
-        .server_token(token)
-        .build(),
+    EmailSender::from_postmark_token(
+      token,
       config
         .email_from
         .expect("email_from must be set when postmark_token is set"),
@@ -360,13 +376,13 @@ async fn main() {
     )
   });
 
-  let license_store = util::license_store();
-
   let generate_ctx_cache = crate::docs::GenerateCtxCache::new();
   let object_cache = crate::object_cache::ObjectCache::new();
   let registry_metadata_cache = crate::api::RegistryMetadataCache::new();
 
-  let router = main_router(MainRouterOptions {
+  let task_dispatch = TaskDispatch::new(config.tasks_url);
+
+  MainRouterOptions {
     database,
     buckets,
     generate_ctx_cache,
@@ -376,14 +392,11 @@ async fn main() {
     gitlab_client,
     algolia_client,
     email_sender,
-    license_store,
     registry_url: config.registry_url,
     npm_url: config.npm_url,
     fallback_registry_url: config.fallback_registry_url,
     publish_queue,
-    npm_tarball_build_queue,
     email_queue,
-    analytics_engine_config,
     cache_purge_client,
     turnstile,
     postmark_webhook_password: PostmarkWebhookPassword(
@@ -392,15 +405,29 @@ async fn main() {
     inbound_trusted_authserv_id: InboundTrustedAuthservId(
       config.inbound_trusted_authserv_id,
     ),
-    expose_api: config.api,
-    expose_tasks: config.tasks,
-  });
+    task_dispatch,
+  }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::main]
+async fn main() {
+  dotenvy::from_filename(".env.local").ok();
+  dotenvy::dotenv().ok();
+  if std::env::args().nth(1).as_deref() == Some("setup") {
+    return setup_command().await;
+  }
+  let config = Config::parse();
+  println!("{config:?}");
+  let port = config.port;
+
+  let router = build_router(config).await;
 
   // Create a Service from the router above to handle incoming requests.
   let service = TracedRouterService::new(router, true);
 
   // The address on which the server will be listening.
-  let addr = SocketAddr::from(([0, 0, 0, 0], config.port));
+  let addr = SocketAddr::from(([0, 0, 0, 0], port));
   let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
 
   println!("App is running on: {}", addr);
@@ -408,5 +435,47 @@ async fn main() {
     axum::serve(listener, axum::ServiceExt::into_make_service(service)).await
   {
     eprintln!("Server error: {}", err);
+  }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn main() {}
+
+#[cfg(target_arch = "wasm32")]
+mod worker {
+  use super::*;
+  use shared::worker_js;
+  use tower::ServiceExt;
+  use wasm_bindgen::prelude::*;
+  // Keeps the crate linked: its start function installs the panic hook that
+  // reports a panic to the runtime.
+  use ::worker as _;
+
+  #[wasm_bindgen(experimental_tokio = "isolated")]
+  pub async fn fetch(
+    request: web_sys::Request,
+    env: JsValue,
+    _ctx: JsValue,
+  ) -> Result<web_sys::Response, JsValue> {
+    // Each invocation runs on its own tokio runtime, so nothing (the DB
+    // connection included) can be reused across invocations.
+    worker_js::env_into_process(&env);
+    worker_js::set_env(env);
+    if let Some(url) = worker_js::hyperdrive_database_url() {
+      // SAFETY: single-threaded emscripten worker; no other threads race here.
+      unsafe { std::env::set_var("DATABASE_URL", url) };
+    }
+    let config = Config::try_parse_from(["registry_api", "--setup=false"])
+      .map_err(|e| JsValue::from_str(&format!("config: {e}")))?;
+    // Keeps the invocation's span active on every poll: the spans the request
+    // starts are parented under whichever span is active.
+    shared::worker_spans::in_active_span(worker_js::with_background(async {
+      let app = build_router(config).await;
+      let hyper_req = worker_js::to_hyper_request(request).await?;
+      let Ok(hyper_resp) =
+        TracedRouterService::new(app, true).oneshot(hyper_req).await;
+      worker_js::to_web_response(hyper_resp).await
+    }))
+    .await
   }
 }

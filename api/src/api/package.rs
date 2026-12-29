@@ -1,5 +1,6 @@
 // Copyright 2024 the JSR authors. All rights reserved. MIT license.
 use crate::router::RequestExt;
+use crate::util::Fetch;
 use anyhow::Context;
 use axum::Router;
 use axum::body::Body;
@@ -8,9 +9,7 @@ use axum::routing::delete;
 use axum::routing::get;
 use axum::routing::patch;
 use axum::routing::post;
-use bytes::Bytes;
 use chrono::Utc;
-use comrak::adapters::SyntaxHighlighterAdapter;
 use deno_ast::MediaType;
 use deno_ast::ModuleSpecifier;
 use deno_error::JsErrorBox;
@@ -45,6 +44,7 @@ use std::collections::HashSet;
 use std::io;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use tracing::Instrument;
@@ -58,40 +58,16 @@ use uuid::Uuid;
 use crate::FallbackRegistryUrl;
 use crate::NpmUrl;
 use crate::RegistryUrl;
-use crate::analysis::JsrResolver;
-use crate::analysis::ModuleParser;
+use crate::api::ApiMetrics;
+use crate::api::ApiStats;
+use crate::api::ApiStatsPackage;
+use crate::api::ApiStatsPackageVersion;
 use crate::auth;
-use crate::db::CreatePackageResult;
-use crate::db::CreatePublishingTaskResult;
-use crate::db::Database;
-use crate::db::NewGithubRepository;
-use crate::db::NewPublishingTask;
-use crate::db::Package;
-use crate::db::RuntimeCompat;
-use crate::db::User;
-use crate::docs::DocsRequest;
-use crate::docs::GeneratedDocsOutput;
-use crate::external::algolia::AlgoliaClient;
-use crate::external::cloudflare::CachePurge;
-use crate::gcp;
 use crate::iam::IamInfo;
 use crate::iam::ReqIamExt;
-use crate::ids::PackageName;
-use crate::ids::PackagePath;
-use crate::ids::ScopeName;
-use crate::ids::Version;
-use crate::metadata::PackageMetadata;
-use crate::metadata::VersionMetadata;
-use crate::npm::generate_npm_version_manifest;
 use crate::provenance;
-use crate::publish::publish_task;
-use crate::s3::Buckets;
-use crate::s3::CACHE_CONTROL_MANIFEST;
-use crate::s3::S3UploadOptions;
-use crate::s3::UploadTaskBody;
-use crate::tarball::bucket_tarball_path;
+use crate::task_dispatch::TaskDispatch;
 use crate::util;
-use crate::util::LicenseStore;
 use crate::util::RequestIdExt;
 use crate::util::VersionOrLatest;
 use crate::util::decode_json;
@@ -99,6 +75,8 @@ use crate::util::pagination;
 use crate::util::search;
 use crate::util::{ApiResult, docs_queries};
 use crate::util::{CacheDuration, DocsQueries};
+use shared::graph::JsrResolver;
+use shared::graph::ModuleParser;
 
 use super::ApiCreatePackageRequest;
 use super::ApiDependency;
@@ -107,7 +85,6 @@ use super::ApiDependent;
 use super::ApiDownloadDataPoint;
 use super::ApiError;
 use super::ApiList;
-use super::ApiMetrics;
 use super::ApiPackage;
 use super::ApiPackageDownloads;
 use super::ApiPackageDownloadsRecentVersion;
@@ -121,21 +98,43 @@ use super::ApiPublishingTask;
 use super::ApiSource;
 use super::ApiSourceDirEntry;
 use super::ApiSourceDirEntryKind;
-use super::ApiStats;
-use super::ApiStatsPackage;
-use super::ApiStatsPackageVersion;
+use super::ApiSourceLink;
 use super::ApiUpdatePackageGithubRepositoryRequest;
+use shared::db::CreatePackageResult;
+use shared::db::CreatePublishingTaskResult;
+use shared::db::Database;
+use shared::docs::DocsRequest;
+use shared::docs::GeneratedDocsOutput;
+use shared::errors::SharedError;
+use shared::external::algolia::AlgoliaClient;
+use shared::external::cloudflare::CachePurge;
+use shared::ids::PackageName;
+use shared::ids::PackagePath;
+use shared::ids::ScopeName;
+use shared::ids::Version;
+use shared::metadata::PackageMetadata;
+use shared::metadata::VersionMetadata;
+use shared::models::NewGithubRepository;
+use shared::models::NewPublishingTask;
+use shared::models::Package;
+use shared::models::PublishingTaskError;
+use shared::models::PublishingTaskStatus;
+use shared::models::RuntimeCompat;
+use shared::models::User;
+use shared::npm::generate_npm_version_manifest;
+use shared::s3::Buckets;
+use shared::s3::CACHE_CONTROL_MANIFEST;
+use shared::s3::S3UploadOptions;
+use shared::s3::UploadTaskBody;
+use shared::s3_paths::bucket_tarball_path;
+use shared::{MAX_PUBLISH_TARBALL_SIZE, PublishQueue};
 
 use super::ApiUpdatePackageRequest;
 use super::ApiUpdatePackageVersionRequest;
 
-pub const MAX_PUBLISH_TARBALL_SIZE: u64 = 20 * 1024 * 1024; // 20mb
-
 /// The maximum number of downloads a version may have to still be deletable by
 /// a scope admin.
 const MAX_DELETABLE_VERSION_DOWNLOADS: i64 = 10;
-
-pub struct PublishQueue(pub Option<gcp::Queue>);
 
 pub fn package_router() -> Router {
   Router::new()
@@ -443,7 +442,7 @@ pub async fn create_handler(mut req: Request<Body>) -> ApiResult<ApiPackage> {
   let registry_url = &req.data::<RegistryUrl>().unwrap().0;
   let cache_purge = req.data::<CachePurge>().unwrap();
   cache_purge
-    .purge(crate::s3_paths::scope_api_cache_urls(registry_url, &scope))
+    .purge(shared::s3_paths::scope_api_cache_urls(registry_url, &scope))
     .await;
 
   Ok(ApiPackage::from((package, None, Default::default())))
@@ -478,7 +477,7 @@ pub async fn get_handler(req: Request<Body>) -> ApiResult<ApiPackage> {
   }
 
   let dependent_count_cache =
-    req.data::<crate::db::DependentCountCache>().unwrap();
+    req.data::<shared::db::DependentCountCache>().unwrap();
   let dependent_count = dependent_count_cache
     .count_package_dependents(db, &scope, &package)
     .await?;
@@ -529,7 +528,7 @@ pub async fn update_handler(mut req: Request<Body>) -> ApiResult<ApiPackage> {
   // Every update variant mutates the aggressively-cached `:package` response,
   // so cache-bust it (and the scope aggregates) afterwards.
   let registry_url = req.data::<RegistryUrl>().unwrap().0.clone();
-  let purge_urls = crate::s3_paths::package_api_cache_urls(
+  let purge_urls = shared::s3_paths::package_api_cache_urls(
     &registry_url,
     &scope,
     &package_name,
@@ -708,15 +707,21 @@ async fn update_description(
   let description = description.trim().replace('\n', " ").replace('\r', "");
 
   if description.len() > 250 {
-    return Err(ApiError::MalformedRequest {
-      msg: "description must not be longer than 250 characters".into(),
-    });
+    return Err(
+      SharedError::MalformedRequest {
+        msg: "description must not be longer than 250 characters".into(),
+      }
+      .into(),
+    );
   }
 
   if description.contains(|c: char| c.is_control()) {
-    return Err(ApiError::MalformedRequest {
-      msg: "description must not contain control characters".into(),
-    });
+    return Err(
+      SharedError::MalformedRequest {
+        msg: "description must not contain control characters".into(),
+      }
+      .into(),
+    );
   }
 
   let (package, _, meta) = db
@@ -734,7 +739,7 @@ async fn update_description(
   }
 
   let npm_version_manifest_path =
-    crate::s3_paths::npm_version_manifest_path(scope, &package.name);
+    shared::s3_paths::npm_version_manifest_path(scope, &package.name);
   let npm_version_manifest =
     generate_npm_version_manifest(db, npm_url, scope, &package.name).await?;
   let content = serde_json::to_vec_pretty(&npm_version_manifest)?;
@@ -742,7 +747,7 @@ async fn update_description(
     .npm_bucket
     .upload(
       npm_version_manifest_path.into(),
-      crate::s3::UploadTaskBody::Bytes(content.into()),
+      shared::s3::UploadTaskBody::Bytes(content.into()),
       S3UploadOptions {
         content_type: Some("application/json".into()),
         cache_control: Some(CACHE_CONTROL_MANIFEST.into()),
@@ -752,7 +757,7 @@ async fn update_description(
     .await?;
 
   cache_purge
-    .purge(crate::s3_paths::npm_version_manifest_purge_urls(
+    .purge(shared::s3_paths::npm_version_manifest_purge_urls(
       npm_url,
       scope,
       &package.name,
@@ -763,7 +768,7 @@ async fn update_description(
 }
 
 #[allow(clippy::too_many_arguments)]
-#[instrument(skip(db, scope, package, github_oauth2_client, req), err, fields(repo.owner = req.owner, repo.name = req.name))]
+#[instrument(skip(db, scope, package, github_oauth2_client, req), fields(repo.owner = req.owner, repo.name = req.name))]
 async fn update_github_repository(
   actor_id: &Uuid,
   is_sudo: bool,
@@ -776,7 +781,7 @@ async fn update_github_repository(
 ) -> Result<ApiPackage, ApiError> {
   let gh_user_id = user.github_id.ok_or_else(|| {
     error!("user is not linked to a GitHub account");
-    ApiError::InternalServerError
+    SharedError::InternalServerError
   })?;
 
   let ghid = db.get_github_identity(gh_user_id).await?;
@@ -833,7 +838,8 @@ async fn upload_package_manifests(
   scope: &ScopeName,
   package: &PackageName,
 ) -> Result<(), ApiError> {
-  let package_metadata_path = crate::s3_paths::package_metadata(scope, package);
+  let package_metadata_path =
+    shared::s3_paths::package_metadata(scope, package);
   let package_metadata = PackageMetadata::create(db, scope, package).await?;
   let content = serde_json::to_vec(&package_metadata)?;
   buckets
@@ -850,7 +856,7 @@ async fn upload_package_manifests(
     .await?;
 
   let npm_version_manifest_path =
-    crate::s3_paths::npm_version_manifest_path(scope, package);
+    shared::s3_paths::npm_version_manifest_path(scope, package);
   let npm_version_manifest =
     generate_npm_version_manifest(db, npm_url, scope, package).await?;
   let content = serde_json::to_vec_pretty(&npm_version_manifest)?;
@@ -868,8 +874,8 @@ async fn upload_package_manifests(
     .await?;
 
   let mut purge_urls =
-    crate::s3_paths::package_metadata_purge_urls(registry_url, scope, package);
-  purge_urls.extend(crate::s3_paths::npm_version_manifest_purge_urls(
+    shared::s3_paths::package_metadata_purge_urls(registry_url, scope, package);
+  purge_urls.extend(shared::s3_paths::npm_version_manifest_purge_urls(
     npm_url, scope, package,
   ));
   cache_purge.purge(purge_urls).await;
@@ -944,7 +950,7 @@ pub async fn delete_handler(req: Request<Body>) -> ApiResult<Response<Body>> {
   let registry_url = &req.data::<RegistryUrl>().unwrap().0;
   let cache_purge = req.data::<CachePurge>().unwrap();
   cache_purge
-    .purge(crate::s3_paths::package_api_cache_urls(
+    .purge(shared::s3_paths::package_api_cache_urls(
       registry_url,
       &scope,
       &package,
@@ -994,7 +1000,7 @@ pub async fn get_version_handler(
     }
   };
 
-  let version = maybe_version.ok_or(ApiError::PackageVersionNotFound)?;
+  let version = maybe_version.ok_or(SharedError::PackageVersionNotFound)?;
 
   Ok(ApiPackageVersion::from(version))
 }
@@ -1016,7 +1022,7 @@ pub async fn version_publish_handler(
   let config_file =
     PackagePath::try_from(&**req.query("config").ok_or_else(|| {
       let msg = "Missing query parameter 'config'".into();
-      ApiError::MalformedRequest { msg }
+      SharedError::MalformedRequest { msg }
     })?)
     .map_err(|err| {
       let msg = format!(
@@ -1024,7 +1030,7 @@ pub async fn version_publish_handler(
         req.query("config").unwrap()
       )
       .into();
-      ApiError::MalformedRequest { msg }
+      SharedError::MalformedRequest { msg }
     })?;
 
   // If there is a content-length header, check it isn't too big.
@@ -1046,14 +1052,8 @@ pub async fn version_publish_handler(
 
   let db = req.data::<Database>().unwrap().clone();
   let buckets = req.data::<Buckets>().unwrap().clone();
-  let license_store = req.data::<LicenseStore>().unwrap().clone();
-  let registry_url = req.data::<RegistryUrl>().unwrap().0.clone();
-  let npm_url = req.data::<NpmUrl>().unwrap().0.clone();
-  let fallback_registry_url =
-    req.data::<FallbackRegistryUrl>().unwrap().0.clone();
   let publish_queue = req.data::<PublishQueue>().unwrap().0.clone();
-  let cache_purge = req.data::<CachePurge>().unwrap().clone();
-  let algolia_client = req.data::<Option<AlgoliaClient>>().unwrap().clone();
+  let task_dispatch = req.data::<TaskDispatch>().unwrap().clone();
 
   let iam = req.iam();
   let (access_restriction, user_id) = iam
@@ -1090,87 +1090,129 @@ pub async fn version_publish_handler(
     }
   };
 
-  let s3_path = bucket_tarball_path(publishing_task.id);
+  // The task row now exists as `pending`, and `create_publishing_task` turns
+  // away every other publish of this version until it reaches `failure`. If
+  // anything below fails, the task is never enqueued, so fail it here to let
+  // the client retry instead of waiting on a task nothing will pick up.
+  let publishing_task_id = publishing_task.id;
+  let res = async {
+    let s3_path = bucket_tarball_path(publishing_task.id);
 
-  let body = req.into_body().into_data_stream();
-  let total_size = Arc::new(AtomicU64::new(0));
-  let total_size_ = total_size.clone();
+    let size_hint = req
+      .headers()
+      .get(hyper::header::CONTENT_LENGTH)
+      .and_then(|value| value.to_str().ok()?.parse::<u64>().ok())
+      .map_or(0, |len| len.min(MAX_PUBLISH_TARBALL_SIZE) as usize);
+    let body = req.into_body().into_data_stream();
+    let total_size = Arc::new(AtomicU64::new(0));
+    let total_size_ = total_size.clone();
 
-  let hash = Arc::new(Mutex::new(Some(sha2::Sha256::new())));
+    let hash = Arc::new(Mutex::new(Some(sha2::Sha256::new())));
 
-  let hash_ = hash.clone();
-  let stream = body.map(move |res| match res {
-    Ok(bytes) => {
-      hash_.lock().unwrap().as_mut().unwrap().update(&bytes);
-      total_size_.fetch_add(bytes.len() as u64, Ordering::SeqCst);
-      if total_size_.load(Ordering::SeqCst) > MAX_PUBLISH_TARBALL_SIZE {
-        Err(io::Error::other("Payload too large"))
-      } else {
-        Ok(bytes)
+    let hash_ = hash.clone();
+    let stream = body.map(move |res| match res {
+      Ok(bytes) => {
+        hash_.lock().unwrap().as_mut().unwrap().update(&bytes);
+        total_size_.fetch_add(bytes.len() as u64, Ordering::SeqCst);
+        if total_size_.load(Ordering::SeqCst) > MAX_PUBLISH_TARBALL_SIZE {
+          Err(io::Error::other("Payload too large"))
+        } else {
+          Ok(bytes)
+        }
       }
-    }
-    Err(err) => Err(io::Error::other(err)),
-  });
-
-  let upload_result = buckets
-    .publishing_bucket
-    .upload(
-      s3_path.into(),
-      crate::s3::UploadTaskBody::Stream(Box::new(stream)),
-      S3UploadOptions {
-        content_type: Some("application/x-tar".into()),
-        cache_control: None,
-        gzip_encoded: true,
-      },
-    )
-    .await;
-
-  let hash = hash.lock().unwrap().take().unwrap().finalize();
-  let hash = format!("sha256-{:02x}", hash);
-  if let Some(tarball_hash) = access_restriction.tarball_hash
-    && tarball_hash != hash
-  {
-    error!(
-      "Tarball hash mismatch: expected {}, got {}",
-      tarball_hash, hash
-    );
-    return Err(ApiError::MissingPermission);
-  }
-
-  // If the upload failed due to the size limit, we can cancel the task.
-  let total_size = total_size.load(Ordering::SeqCst);
-  if total_size > MAX_PUBLISH_TARBALL_SIZE {
-    return Err(ApiError::TarballSizeLimitExceeded {
-      size: total_size,
-      max_size: MAX_PUBLISH_TARBALL_SIZE,
+      Err(err) => Err(io::Error::other(err)),
     });
+
+    let upload_result = buckets
+      .publishing_bucket
+      .upload(
+        s3_path.into(),
+        crate::s3::UploadTaskBody::Stream(Box::new(stream), size_hint),
+        S3UploadOptions {
+          content_type: Some("application/x-tar".into()),
+          cache_control: None,
+          gzip_encoded: true,
+        },
+      )
+      .await;
+
+    let hash = hash.lock().unwrap().take().unwrap().finalize();
+    let hash = format!("sha256-{:02x}", hash);
+    if let Some(tarball_hash) = access_restriction.tarball_hash
+      && tarball_hash != hash
+    {
+      tracing::warn!(
+        "Tarball hash mismatch: expected {}, got {}",
+        tarball_hash,
+        hash
+      );
+      return Err(ApiError::MissingPermission);
+    }
+
+    // If the upload failed due to the size limit, report that instead.
+    let total_size = total_size.load(Ordering::SeqCst);
+    if total_size > MAX_PUBLISH_TARBALL_SIZE {
+      return Err(ApiError::TarballSizeLimitExceeded {
+        size: total_size,
+        max_size: MAX_PUBLISH_TARBALL_SIZE,
+      });
+    }
+
+    // Otherwise, we can just propagate the error.
+    upload_result?;
+
+    if let Some(queue) = publish_queue {
+      let body = serde_json::to_vec(&publishing_task.id).unwrap();
+      queue.send(body.into()).await?;
+    } else {
+      // No queue (local development): ask the tasks service to publish now.
+      let publishing_task_id = publishing_task.id;
+      crate::util::spawn_background(
+        async move {
+          if let Err(err) = task_dispatch.publish(publishing_task_id).await {
+            error!("publish of {publishing_task_id} failed: {err:?}");
+          }
+        }
+        .instrument(Span::current()),
+      );
+    }
+
+    Ok::<_, ApiError>(())
   }
-
-  // Otherwise, we can just propagate the error.
-  upload_result?;
-
-  if let Some(queue) = publish_queue {
-    let body = serde_json::to_vec(&publishing_task.id).unwrap();
-    queue.task_buffer(None, Some(body.into())).await?;
-  } else {
-    let span = Span::current();
-    let fut = publish_task(
-      publishing_task.id,
-      0,
-      buckets,
-      license_store,
-      registry_url,
-      npm_url,
-      fallback_registry_url,
-      db,
-      algolia_client,
-      cache_purge,
-    )
-    .instrument(span);
-    tokio::spawn(fut);
+  .await;
+  if let Err(err) = res {
+    fail_unqueued_publishing_task(&db, publishing_task_id, &err).await;
+    return Err(err);
   }
 
   Ok((publishing_task, user).into())
+}
+
+/// Mark a publishing task that never reached the publish queue as failed, so
+/// the version can be published again.
+async fn fail_unqueued_publishing_task(
+  db: &Database,
+  id: Uuid,
+  err: &ApiError,
+) {
+  let error = PublishingTaskError {
+    code: err.code().to_string(),
+    message: err.message().into_owned(),
+  };
+  // A failed update only means the task stays `pending` until the stale-task
+  // reaper re-drives it, so log and move on.
+  if let Err(db_err) = db
+    .update_publishing_task_status(
+      None,
+      id,
+      PublishingTaskStatus::Pending,
+      PublishingTaskStatus::Failure,
+      Some(error),
+    )
+    .await
+  {
+    error!("failed to mark unqueued publishing task {id} as failed: {db_err}");
+  }
 }
 
 #[instrument(
@@ -1203,7 +1245,7 @@ pub async fn version_provenance_statements_handler(
   let (db_package, github_repository, meta) =
     db.get_package(&scope, &package).await?.ok_or_else(|| {
       error!("package not found when inserting provenance statement");
-      ApiError::InternalServerError
+      SharedError::InternalServerError
     })?;
   let expected_repo = github_repository.map(|repo| (repo.owner, repo.name));
 
@@ -1216,7 +1258,7 @@ pub async fn version_provenance_statements_handler(
       .await?
       .ok_or_else(|| {
         error!("no published manifest for version when verifying provenance");
-        ApiError::InternalServerError
+        SharedError::InternalServerError
       })?;
 
   let name = format!("pkg:jsr/@{}/{}@{}", scope, package, version);
@@ -1253,7 +1295,7 @@ async fn version_manifest_digest(
   package: &PackageName,
   version: &Version,
 ) -> Result<Option<String>, ApiError> {
-  let path = crate::s3_paths::version_metadata(scope, package, version);
+  let path = shared::s3_paths::version_metadata(scope, package, version);
   let Some(manifest) = buckets.modules_bucket.download(path.into()).await?
   else {
     return Ok(None);
@@ -1313,7 +1355,7 @@ pub async fn version_update_handler(
   .await?;
 
   cache_purge
-    .purge(crate::s3_paths::package_api_cache_urls(
+    .purge(shared::s3_paths::package_api_cache_urls(
       registry_url,
       &scope,
       &package,
@@ -1361,7 +1403,7 @@ pub async fn version_delete_handler(
   let package_version = db
     .get_package_version(&scope, &package, &version)
     .await?
-    .ok_or(ApiError::PackageVersionNotFound)?;
+    .ok_or(SharedError::PackageVersionNotFound)?;
 
   if !sudo {
     if Utc::now() - package_version.created_at > chrono::Duration::hours(24) {
@@ -1418,23 +1460,23 @@ pub async fn version_delete_handler(
     .delete_package_version(&user_id, sudo, &scope, &package, &version)
     .await?;
   if !deleted {
-    return Err(ApiError::PackageVersionNotFound);
+    return Err(SharedError::PackageVersionNotFound.into());
   }
 
-  let v1_path = crate::s3_paths::docs_v1_path(&scope, &package, &version);
-  let v2_path = crate::s3_paths::docs_v2_path(&scope, &package, &version);
+  let v1_path = shared::s3_paths::docs_v1_path(&scope, &package, &version);
+  let v2_path = shared::s3_paths::docs_v2_path(&scope, &package, &version);
   buckets.docs_bucket.delete_file(v1_path.into()).await?;
   buckets.docs_bucket.delete_file(v2_path.into()).await?;
 
-  let path = crate::s3_paths::version_metadata(&scope, &package, &version);
+  let path = shared::s3_paths::version_metadata(&scope, &package, &version);
   buckets.modules_bucket.delete_file(path.into()).await?;
 
   let path =
-    crate::s3_paths::file_path_root_directory(&scope, &package, &version);
+    shared::s3_paths::file_path_root_directory(&scope, &package, &version);
   buckets.modules_bucket.delete_directory(path.into()).await?;
 
   for npm_tarball in npm_tarballs {
-    let path = crate::s3_paths::npm_tarball_path(
+    let path = shared::s3_paths::npm_tarball_path(
       &scope,
       &package,
       &version,
@@ -1455,7 +1497,7 @@ pub async fn version_delete_handler(
   .await?;
 
   cache_purge
-    .purge(crate::s3_paths::package_api_cache_urls(
+    .purge(shared::s3_paths::package_api_cache_urls(
       registry_url,
       &scope,
       &package,
@@ -1501,24 +1543,18 @@ pub async fn version_tarball_handler(
     .await?;
 
   let path = bucket_tarball_path(task.id);
-  let body = buckets
+  let mut resp = buckets
     .publishing_bucket
     .bucket
-    .download_stream(&path, None)
+    .download_response(&path)
     .await?
     .unwrap();
+  resp.headers_mut().insert(
+    hyper::header::CONTENT_TYPE,
+    hyper::header::HeaderValue::from_static("application/gzip"),
+  );
 
-  Ok(
-    Response::builder()
-      .status(StatusCode::OK)
-      .header(hyper::header::CONTENT_TYPE, "application/gzip")
-      .body(Body::from_stream(body.map(|r| {
-        r.map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
-          Box::new(e)
-        })
-      })))
-      .unwrap(),
-  )
+  Ok(resp)
 }
 
 #[instrument(
@@ -1562,7 +1598,7 @@ pub async fn get_docs_handler(
       let latest = db
         .get_latest_unyanked_version_for_package_for_docs(&scope, &package_name)
         .await?
-        .ok_or(ApiError::PackageVersionNotFound)?;
+        .ok_or(SharedError::PackageVersionNotFound)?;
       if latest.version != *version {
         return Err(ApiError::DocsOnlyForLatestVersion);
       }
@@ -1571,7 +1607,7 @@ pub async fn get_docs_handler(
     VersionOrLatest::Latest => db
       .get_latest_unyanked_version_for_package_for_docs(&scope, &package_name)
       .await?
-      .ok_or(ApiError::PackageVersionNotFound)?,
+      .ok_or(SharedError::PackageVersionNotFound)?,
   };
 
   let has_readme = !all_symbols
@@ -1580,7 +1616,7 @@ pub async fn get_docs_handler(
     && version.readme_path.is_some();
 
   let readme_fut = if has_readme {
-    let s3_path = crate::s3_paths::file_path(
+    let s3_path = shared::s3_paths::file_path(
       &scope,
       &package_name,
       &version.version,
@@ -1626,7 +1662,7 @@ pub async fn get_docs_handler(
       "docs not found for {}/{}/{}",
       scope, package_name, version.version
     );
-    ApiError::InternalServerError
+    SharedError::InternalServerError
   })?;
 
   let readme = readme.and_then(|readme| {
@@ -1660,7 +1696,7 @@ pub async fn get_docs_handler(
     crate::docs::render_docs_html(&ctx, req, readme, package.readme_source)
       .map_err(|e| {
         error!("failed to generate docs: {}", e);
-        ApiError::InternalServerError
+        SharedError::InternalServerError
       })?
       .ok_or(ApiError::EntrypointOrSymbolNotFound)?;
 
@@ -1709,7 +1745,7 @@ pub async fn get_docs_search_handler(
       let latest = db
         .get_latest_unyanked_version_for_package_for_docs(&scope, &package_name)
         .await?
-        .ok_or(ApiError::PackageVersionNotFound)?;
+        .ok_or(SharedError::PackageVersionNotFound)?;
       if latest.version != *version {
         return Err(ApiError::DocsOnlyForLatestVersion);
       }
@@ -1718,7 +1754,7 @@ pub async fn get_docs_search_handler(
     VersionOrLatest::Latest => db
       .get_latest_unyanked_version_for_package_for_docs(&scope, &package_name)
       .await?
-      .ok_or(ApiError::PackageVersionNotFound)?,
+      .ok_or(SharedError::PackageVersionNotFound)?,
   };
 
   let registry_url = req.data::<RegistryUrl>().unwrap().0.to_string();
@@ -1744,7 +1780,7 @@ pub async fn get_docs_search_handler(
       "docs not found for {}/{}/{}",
       scope, package_name, version.version
     );
-    ApiError::InternalServerError
+    SharedError::InternalServerError
   })?;
 
   if crate::docs::all_symbols_listing_too_large(&ctx) {
@@ -1787,7 +1823,7 @@ pub async fn get_docs_search_structured_handler(
       let latest = db
         .get_latest_unyanked_version_for_package_for_docs(&scope, &package_name)
         .await?
-        .ok_or(ApiError::PackageVersionNotFound)?;
+        .ok_or(SharedError::PackageVersionNotFound)?;
       if latest.version != *version {
         return Err(ApiError::DocsOnlyForLatestVersion);
       }
@@ -1796,7 +1832,7 @@ pub async fn get_docs_search_structured_handler(
     VersionOrLatest::Latest => db
       .get_latest_unyanked_version_for_package_for_docs(&scope, &package_name)
       .await?
-      .ok_or(ApiError::PackageVersionNotFound)?,
+      .ok_or(SharedError::PackageVersionNotFound)?,
   };
 
   let registry_url = req.data::<RegistryUrl>().unwrap().0.to_string();
@@ -1822,7 +1858,7 @@ pub async fn get_docs_search_structured_handler(
       "docs not found for {}/{}/{}",
       scope, package_name, version.version
     );
-    ApiError::InternalServerError
+    SharedError::InternalServerError
   })?;
 
   if crate::docs::all_symbols_listing_too_large(&ctx) {
@@ -1838,19 +1874,35 @@ pub async fn get_docs_search_structured_handler(
   )
   .map_err(|e| {
     error!("failed to generate docs: {}", e);
-    ApiError::InternalServerError
+    SharedError::InternalServerError
   })?
   .unwrap();
 
   let search = match docs {
-    GeneratedDocsOutput::Docs(crate::docs::GeneratedDocs {
-      main: crate::docs::GeneratedDocsContent::AllSymbols(main),
+    GeneratedDocsOutput::Docs(shared::docs::GeneratedDocs {
+      main: shared::docs::GeneratedDocsContent::AllSymbols(main),
       ..
     }) => main,
     _ => unreachable!(),
   };
 
   Ok(search)
+}
+
+const SOURCE_VIEW_MAX_BYTES: usize = 512 * 1024;
+
+fn trim_source_view(text: &str, max_bytes: usize) -> &str {
+  if text.len() <= max_bytes {
+    return text;
+  }
+  let mut end = max_bytes;
+  while !text.is_char_boundary(end) {
+    end -= 1;
+  }
+  match text[..end].rfind('\n') {
+    Some(newline) => &text[..=newline],
+    None => &text[..end],
+  }
 }
 
 #[instrument(
@@ -1887,17 +1939,17 @@ pub async fn get_source_handler(
         .await?
     }
   };
-  let version = maybe_version.ok_or(ApiError::PackageVersionNotFound)?;
+  let version = maybe_version.ok_or(SharedError::PackageVersionNotFound)?;
 
   let file = if path == "meta.json" {
-    let source_file_path = crate::s3_paths::package_metadata(&scope, &package);
+    let source_file_path = shared::s3_paths::package_metadata(&scope, &package);
     buckets
       .modules_bucket
       .download(source_file_path.into())
       .await?
   } else if path == format!("{}_meta.json", version.version) {
     let source_file_path =
-      crate::s3_paths::version_metadata(&scope, &package, &version.version);
+      shared::s3_paths::version_metadata(&scope, &package, &version.version);
     req
       .data::<crate::object_cache::ObjectCache>()
       .unwrap()
@@ -1906,10 +1958,10 @@ pub async fn get_source_handler(
   } else if path != "/" {
     let package_path = PackagePath::try_from(path.as_str()).map_err(|err| {
       let msg = format!("failed to parse path parameter 'path': {err}").into();
-      ApiError::MalformedRequest { msg }
+      SharedError::MalformedRequest { msg }
     })?;
 
-    let source_file_path = crate::s3_paths::file_path(
+    let source_file_path = shared::s3_paths::file_path(
       &scope,
       &package,
       &version.version,
@@ -1927,47 +1979,34 @@ pub async fn get_source_handler(
 
   let source = if let Some(file) = file {
     let size = file.len();
+    let text = std::str::from_utf8(&file).ok();
+    let truncated = text.is_some_and(|text| text.len() > SOURCE_VIEW_MAX_BYTES);
+    let text = text.map(|text| trim_source_view(text, SOURCE_VIEW_MAX_BYTES));
 
-    let view = if let Ok(file) = String::from_utf8(file.to_vec()) {
-      let links = source_specifier_links(
-        &scope,
-        &package,
-        &version.version,
-        &path,
-        &file,
-        buckets,
-        req.data::<crate::object_cache::ObjectCache>().unwrap(),
-        req.data::<RegistryUrl>().unwrap().0.as_str(),
-      )
-      .await;
-
-      let mut adapter = crate::tree_sitter::ComrakAdapter::new(true);
-      adapter.links = links;
-      let highlighter = deno_doc::html::comrak::ComrakHighlightWrapperAdapter(
-        Some(Arc::new(adapter)),
-      );
-
-      let mut out = String::new();
-      highlighter.write_pre_tag(&mut out, Default::default())?;
-      highlighter.write_code_tag(&mut out, Default::default())?;
-      highlighter.write_highlighted(
-        &mut out,
-        path_buf
-          .extension()
-          .map(|ext| ext.to_string_lossy())
-          .as_deref()
-          .map(|ext| match ext {
-            "mts" | "cts" => "ts",
-            "mjs" | "cjs" => "js",
-            ext => ext,
-          }),
-        &file,
-      )?;
-      out.push_str("</code></pre>");
-
-      Some(out)
-    } else {
-      None
+    let links = match text {
+      Some(text) => {
+        let mut links = source_specifier_links(
+          &scope,
+          &package,
+          &version.version,
+          &path,
+          text,
+          buckets,
+          req.data::<crate::object_cache::ObjectCache>().unwrap(),
+          req.data::<RegistryUrl>().unwrap().0.as_str(),
+        )
+        .await;
+        links.retain(|link| link.range.end <= text.len());
+        crate::source_links::to_utf16_ranges(text, links)
+          .into_iter()
+          .map(|link| ApiSourceLink {
+            start: link.range.start,
+            end: link.range.end,
+            href: link.href,
+          })
+          .collect()
+      }
+      None => Vec::new(),
     };
 
     // Markdown files additionally get a rendered form so the frontend can
@@ -1976,7 +2015,7 @@ pub async fn get_source_handler(
       .extension()
       .is_some_and(|ext| matches!(&*ext.to_string_lossy(), "md" | "markdown"))
     {
-      std::str::from_utf8(&file).ok().and_then(|md| {
+      text.and_then(|md| {
         crate::docs::render_markdown_file(
           md,
           &scope,
@@ -1992,8 +2031,10 @@ pub async fn get_source_handler(
 
     ApiSource::File {
       size,
-      view,
+      content: text.map(str::to_owned),
+      links,
       rendered,
+      truncated,
     }
   } else {
     let files = db
@@ -2069,7 +2110,7 @@ async fn source_specifier_links(
   buckets: &Buckets,
   object_cache: &crate::object_cache::ObjectCache,
   registry_url: &str,
-) -> Vec<crate::tree_sitter::SourceLink> {
+) -> Vec<crate::source_links::SourceLink> {
   if !crate::source_links::is_module_path(path) {
     return Vec::new();
   }
@@ -2078,13 +2119,14 @@ async fn source_specifier_links(
   // through the object cache: without it each source-file view re-downloaded
   // the whole manifest just to read one module's entry.
   let metadata_path =
-    crate::s3_paths::version_metadata(scope, package, version);
+    shared::s3_paths::version_metadata(scope, package, version);
   let metadata = match object_cache
     .download(&buckets.modules_bucket, metadata_path.into())
     .await
   {
     Ok(Some(bytes)) => {
-      match serde_json::from_slice::<crate::metadata::VersionMetadata>(&bytes) {
+      match serde_json::from_slice::<shared::metadata::VersionMetadata>(&bytes)
+      {
         Ok(metadata) => metadata,
         Err(err) => {
           error!("failed to parse version metadata for links: {err}");
@@ -2146,7 +2188,7 @@ pub async fn get_diff_handler(
   let old_version = Version::try_from(old_version.as_str()).map_err(|err| {
     let msg =
       format!("failed to parse path parameter 'old_version': {err}").into();
-    ApiError::MalformedRequest { msg }
+    SharedError::MalformedRequest { msg }
   })?;
   Span::current().record("old_version", field::display(&old_version));
 
@@ -2154,7 +2196,7 @@ pub async fn get_diff_handler(
   let new_version = Version::try_from(new_version.as_str()).map_err(|err| {
     let msg =
       format!("failed to parse path parameter 'new_version': {err}").into();
-    ApiError::MalformedRequest { msg }
+    SharedError::MalformedRequest { msg }
   })?;
   Span::current().record("new_version", field::display(&new_version));
 
@@ -2186,11 +2228,11 @@ pub async fn get_diff_handler(
   let old_version = db
     .get_package_version(&scope, &package_name, &old_version)
     .await?
-    .ok_or(ApiError::PackageVersionNotFound)?;
+    .ok_or(SharedError::PackageVersionNotFound)?;
   let new_version = db
     .get_package_version(&scope, &package_name, &new_version)
     .await?
-    .ok_or(ApiError::PackageVersionNotFound)?;
+    .ok_or(SharedError::PackageVersionNotFound)?;
 
   let (old_doc_nodes, new_doc_nodes) = futures::future::try_join(
     crate::docs::download_doc_nodes(
@@ -2213,14 +2255,14 @@ pub async fn get_diff_handler(
       "docs not found for {}/{}/{}",
       scope, package_name, old_version.version
     );
-    ApiError::InternalServerError
+    SharedError::InternalServerError
   })?;
   let new_doc_nodes = new_doc_nodes.ok_or_else(|| {
     error!(
       "docs not found for {}/{}/{}",
       scope, package_name, new_version.version
     );
-    ApiError::InternalServerError
+    SharedError::InternalServerError
   })?;
 
   // diffs are applied on top of the new version
@@ -2274,7 +2316,7 @@ pub async fn get_diff_handler(
     crate::docs::render_docs_html(&ctx, docs_req, None, package.readme_source)
       .map_err(|e| {
         error!("failed to generate docs: {}", e);
-        ApiError::InternalServerError
+        SharedError::InternalServerError
       })?
       .ok_or(ApiError::EntrypointOrSymbolNotFound)?;
 
@@ -2427,7 +2469,7 @@ pub async fn list_dependencies_handler(
 
   db.get_package_version(&scope, &package, &version)
     .await?
-    .ok_or(ApiError::PackageVersionNotFound)?;
+    .ok_or(SharedError::PackageVersionNotFound)?;
 
   let deps = db
     .list_package_version_dependencies(&scope, &package, &version)
@@ -2443,7 +2485,7 @@ pub async fn list_dependencies_handler(
 /// Upper bound on a single fallback-registry request made while building a
 /// dependency graph.
 ///
-/// Deliberately much tighter than [`crate::tarball::FALLBACK_REQUEST_TIMEOUT`],
+/// Deliberately much tighter than the fallback timeout used by publish analysis,
 /// which this used to share. A publish can afford to wait half a minute on a
 /// degraded fallback; a page render cannot, and the probe fires once per object
 /// the modules bucket does not hold — so on a fallback-hosted package the
@@ -2488,12 +2530,12 @@ pub struct RegistryMetadataCache {
   /// `<version>_meta.json`. Published once and never rewritten (it goes up with
   /// `CACHE_CONTROL_IMMUTABLE`), so the only reason to expire it is to give the
   /// memory back.
-  version: moka::sync::Cache<Arc<str>, Bytes>,
+  version: moka::sync::Cache<Arc<str>, Arc<[u8]>>,
   /// `meta.json`, the package's version list. Rewritten by every publish, and
   /// it decides which version a `jsr:` range resolves to — so it is held only
   /// briefly, and a newly published version starts being picked up within
   /// [`PACKAGE_METADATA_TTL`].
-  package: moka::sync::Cache<Arc<str>, Bytes>,
+  package: moka::sync::Cache<Arc<str>, Arc<[u8]>>,
 }
 
 /// Ceiling on the metadata held in memory. Documents average ~12KB, so this is
@@ -2519,10 +2561,12 @@ const VERSION_METADATA_TTL: std::time::Duration =
 
 impl RegistryMetadataCache {
   pub fn new() -> Self {
-    fn build(ttl: std::time::Duration) -> moka::sync::Cache<Arc<str>, Bytes> {
+    fn build(
+      ttl: std::time::Duration,
+    ) -> moka::sync::Cache<Arc<str>, Arc<[u8]>> {
       moka::sync::Cache::builder()
         .max_capacity(REGISTRY_METADATA_CACHE_BYTES)
-        .weigher(|_key: &Arc<str>, value: &Bytes| {
+        .weigher(|_key: &Arc<str>, value: &Arc<[u8]>| {
           value.len().try_into().unwrap_or(u32::MAX)
         })
         .time_to_live(ttl)
@@ -2544,8 +2588,8 @@ impl RegistryMetadataCache {
     &self,
     kind: MetadataKind,
     path: Arc<str>,
-    bucket: &crate::s3::BucketWithQueue,
-  ) -> Result<Option<Bytes>, crate::s3::S3Error> {
+    bucket: &shared::s3::BucketWithQueue,
+  ) -> Result<Option<Arc<[u8]>>, shared::s3::S3Error> {
     let cache = match kind {
       MetadataKind::Version => &self.version,
       MetadataKind::Package => &self.package,
@@ -2553,7 +2597,10 @@ impl RegistryMetadataCache {
     if let Some(hit) = cache.get(&path) {
       return Ok(Some(hit));
     }
-    let bytes = bucket.download(path.clone()).await?;
+    let bytes = bucket
+      .download(path.clone())
+      .await?
+      .map(|bytes| Arc::<[u8]>::from(&*bytes));
     if let Some(bytes) = &bytes {
       cache.insert(path, bytes.clone());
     }
@@ -2611,8 +2658,8 @@ fn metadata_size_key(
 struct DepTreeLoader {
   scope: ScopeName,
   package: PackageName,
-  version: crate::ids::Version,
-  bucket: crate::s3::BucketWithQueue,
+  version: shared::ids::Version,
+  bucket: shared::s3::BucketWithQueue,
   exports: Arc<tokio::sync::Mutex<IndexMap<String, IndexMap<String, String>>>>,
   registry_url: Url,
   fallback_registry_url: Option<Url>,
@@ -2624,6 +2671,7 @@ struct DepTreeLoader {
   root_module_info: Arc<HashMap<String, ModuleInfo>>,
   metadata_sizes: MetadataSizes,
   metadata_cache: RegistryMetadataCache,
+  transient_failure: Arc<AtomicBool>,
 }
 
 impl DepTreeLoader {
@@ -2644,21 +2692,25 @@ impl DepTreeLoader {
         let package = self.package.clone();
         let version = self.version.clone();
         let bucket = self.bucket.clone();
+        let transient_failure = self.transient_failure.clone();
 
         async move {
           let Some(bytes) = bucket
             .download(
-              crate::s3_paths::file_path(&scope, &package, &version, &path)
+              shared::s3_paths::file_path(&scope, &package, &version, &path)
                 .into(),
             )
             .await
-            .map_err(|e| LoadError::Other(Arc::new(JsErrorBox::from_err(e))))?
+            .map_err(|e| {
+              transient_failure.store(true, Ordering::Relaxed);
+              LoadError::Other(Arc::new(JsErrorBox::from_err(e)))
+            })?
           else {
             return Ok(None);
           };
 
           Ok(Some(deno_graph::source::LoadResponse::Module {
-            content: bytes.to_vec().into(),
+            content: Arc::from(&*bytes),
             mtime: None,
             specifier: specifier.clone(),
             maybe_headers: None,
@@ -2674,9 +2726,17 @@ impl DepTreeLoader {
         let fallback_packages = self.fallback_packages.clone();
         let metadata_sizes = self.metadata_sizes.clone();
         let metadata_cache = self.metadata_cache.clone();
+        let transient_failure = self.transient_failure.clone();
 
         async move {
-          let jsr_matches = JSR_DEP_PATH_RE.captures(specifier.path()).unwrap();
+          let Some(jsr_matches) = specifier
+            .as_str()
+            .strip_prefix(registry_url.as_str())
+            .filter(|rest| rest.starts_with('@'))
+            .and_then(|_| JSR_DEP_PATH_RE.captures(specifier.path()))
+          else {
+            return Ok(None);
+          };
 
           let scope = jsr_matches.name("scope").unwrap();
           let package = jsr_matches.name("package").unwrap();
@@ -2733,9 +2793,15 @@ impl DepTreeLoader {
                 .get_or_download(kind, full_path.clone(), &bucket)
                 .await
             }
-            None => bucket.download(full_path.clone()).await,
+            None => bucket
+              .download(full_path.clone())
+              .await
+              .map(|bytes| bytes.map(|bytes| Arc::<[u8]>::from(&*bytes))),
           }
-          .map_err(|e| LoadError::Other(Arc::new(JsErrorBox::from_err(e))))?;
+          .map_err(|e| {
+            transient_failure.store(true, Ordering::Relaxed);
+            LoadError::Other(Arc::new(JsErrorBox::from_err(e)))
+          })?;
 
           let mut from_fallback = false;
 
@@ -2758,18 +2824,29 @@ impl DepTreeLoader {
               let response = crate::util::shared_http_client()
                 .get(&fallback_specifier)
                 .timeout(DEP_TREE_FALLBACK_REQUEST_TIMEOUT)
-                .send()
-                .await
-                .ok();
-              if let Some(response) = response
-                && response.status().is_success()
-                // Only a fully-read body counts as served by the fallback: a
-                // mid-body failure must not taint the package as
-                // fallback-hosted below.
-                && let Ok(body) = response.bytes().await
-              {
-                bytes = Some(body);
-                from_fallback = true;
+                .fetch()
+                .await;
+              match response {
+                Ok(response) if response.status().is_success() => {
+                  // Only a fully-read body counts as served by the fallback: a
+                  // mid-body failure must not taint the package as
+                  // fallback-hosted below.
+                  match response.bytes().await {
+                    Ok(body) => {
+                      bytes = Some(Arc::from(&*body));
+                      from_fallback = true;
+                    }
+                    Err(_) => transient_failure.store(true, Ordering::Relaxed),
+                  }
+                }
+                Ok(response)
+                  if response.status().is_server_error()
+                    || response.status() == StatusCode::TOO_MANY_REQUESTS =>
+                {
+                  transient_failure.store(true, Ordering::Relaxed)
+                }
+                Ok(_) => {}
+                Err(_) => transient_failure.store(true, Ordering::Relaxed),
               }
             } else {
               tracing::warn!(
@@ -2800,10 +2877,14 @@ impl DepTreeLoader {
             let version = captures.name("version").unwrap();
             // The bytes may have come from the fallback registry over HTTP, so
             // a parse failure is a load error, not a programmer error.
-            let meta = serde_json::from_slice::<VersionMetadata>(&bytes)
+            let meta = serde_json::from_slice::<DepVersionMetadata>(&bytes)
               .map_err(|e| {
                 LoadError::Other(Arc::new(JsErrorBox::from_err(e)))
               })?;
+            let module_paths = meta
+              .module_graph_2
+              .or(meta.module_graph_1)
+              .unwrap_or_default();
 
             // Record what this metadata lets us answer without ever fetching
             // the files it describes: their sizes. Restricted to files
@@ -2812,16 +2893,15 @@ impl DepTreeLoader {
             // parsed, and so still needs downloading.
             let mut sizes = metadata_sizes.lock().await;
             for (path, entry) in &meta.manifest {
-              let path = path.to_string();
-              if meta.module_graph_2.contains_key(&path) {
+              if module_paths.contains_key(path) {
                 sizes.insert(
                   metadata_size_key(
                     scope.as_str(),
                     package.as_str(),
                     version.as_str(),
-                    &path,
+                    path,
                   ),
-                  entry.size as u64,
+                  entry.size,
                 );
               }
             }
@@ -2840,7 +2920,7 @@ impl DepTreeLoader {
           }
 
           Ok(Some(deno_graph::source::LoadResponse::Module {
-            content: bytes.to_vec().into(),
+            content: bytes,
             mtime: None,
             specifier: specifier.clone(),
             maybe_headers: None,
@@ -2909,6 +2989,41 @@ impl deno_graph::source::Loader for DepTreeLoader {
   }
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DepVersionMetadata {
+  manifest: HashMap<String, DepManifestEntry>,
+  #[serde(default)]
+  module_graph_2: Option<HashMap<String, serde::de::IgnoredAny>>,
+  #[serde(default)]
+  module_graph_1: Option<HashMap<String, serde::de::IgnoredAny>>,
+  exports: IndexMap<String, String>,
+}
+
+#[derive(Deserialize)]
+struct DepManifestEntry {
+  size: u64,
+}
+
+#[cfg(target_arch = "wasm32")]
+struct DepTreeExecutor;
+
+#[cfg(target_arch = "wasm32")]
+impl deno_graph::Executor for DepTreeExecutor {
+  fn execute(
+    &self,
+    fut: std::pin::Pin<Box<dyn std::future::Future<Output = ()>>>,
+  ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()>>> {
+    use futures::FutureExt;
+    let handle =
+      tokio::spawn(shared::worker_js::AssertSend(fut.in_current_span()));
+    async move {
+      let _ = handle.await;
+    }
+    .boxed_local()
+  }
+}
+
 struct DepTreeJsrUrlProvider(Url);
 
 impl JsrUrlProvider for DepTreeJsrUrlProvider {
@@ -2925,7 +3040,7 @@ impl JsrUrlProvider for DepTreeJsrUrlProvider {
 /// the fallback registry, and packages old enough that their metadata predates
 /// `moduleGraph2` — those still get parsed, as before.
 ///
-/// Unlike [`crate::analysis::ModuleAnalyzer`] this keeps nothing: the endpoint
+/// Unlike the publish analysis's module analyzer this keeps nothing: the endpoint
 /// reads dependencies, size and media type off the graph and never looks at a
 /// [`deno_ast::ParsedSource`], so retaining every parse for the life of the
 /// request only cost memory.
@@ -2962,7 +3077,7 @@ impl deno_graph::analysis::ModuleAnalyzer for DepTreeAnalyzer {
     #[cfg(test)]
     MODULES_PARSED.lock().unwrap().push(specifier.to_string());
 
-    ParserModuleAnalyzer::new(&ModuleParser::default())
+    ParserModuleAnalyzer::new(&ModuleParser)
       .analyze(specifier, source, media_type)
       .await
   }
@@ -2979,17 +3094,17 @@ lazy_static::lazy_static! {
 struct DepTreeRegistry {
   url: Url,
   fallback_url: Option<Url>,
-  bucket: crate::s3::BucketWithQueue,
+  bucket: shared::s3::BucketWithQueue,
   metadata_cache: RegistryMetadataCache,
 }
 
 #[allow(clippy::result_large_err)]
-#[tokio::main(flavor = "current_thread")]
+#[cfg_attr(not(target_arch = "wasm32"), tokio::main(flavor = "current_thread"))]
 async fn analyze_deps_tree(
   registry: DepTreeRegistry,
   scope: ScopeName,
   package: PackageName,
-  version: crate::ids::Version,
+  version: shared::ids::Version,
   version_meta: VersionMetadata,
 ) -> Result<
   IndexMap<DependencyKind, DependencyInfo>,
@@ -3050,6 +3165,7 @@ async fn analyze_deps_tree(
     root_module_info,
     metadata_sizes: Default::default(),
     metadata_cache,
+    transient_failure: Default::default(),
   };
   graph
     .build(
@@ -3067,6 +3183,9 @@ async fn analyze_deps_tree(
         resolver: Some(&JsrResolver { member }),
         npm_resolver: None,
         reporter: None,
+        #[cfg(target_arch = "wasm32")]
+        executor: &DepTreeExecutor,
+        #[cfg(not(target_arch = "wasm32"))]
         executor: Default::default(),
         locker: None,
         skip_dynamic_deps: false,
@@ -3080,14 +3199,14 @@ async fn analyze_deps_tree(
       },
     )
     .await;
-  graph.valid()?;
+  if loader.transient_failure.load(Ordering::Relaxed) {
+    graph.valid()?;
+  }
 
   let mut index = 0;
   let mut dependencies = Default::default();
 
-  let exports_by_identifier = Arc::into_inner(loader.exports)
-    .unwrap()
-    .into_inner()
+  let exports_by_identifier = std::mem::take(&mut *loader.exports.lock().await)
     .into_iter()
     .map(|(p, exports)| {
       // flips export keys->filepaths mapping, and removes leading . in filepaths
@@ -3106,8 +3225,9 @@ async fn analyze_deps_tree(
     })
     .collect();
 
-  let fallback_packages_set = loader.fallback_packages.lock().await.clone();
-  let metadata_sizes = loader.metadata_sizes.lock().await.clone();
+  let fallback_packages_set =
+    std::mem::take(&mut *loader.fallback_packages.lock().await);
+  let metadata_sizes = std::mem::take(&mut *loader.metadata_sizes.lock().await);
 
   let mut collector = GraphDependencyCollector {
     graph: &graph,
@@ -3151,8 +3271,34 @@ impl GraphDependencyCollector<'_> {
   /// every walk adds to.
   pub fn collect_root(&mut self, root: &ModuleSpecifier) {
     self.visited = Default::default();
-    let root_module = self.graph.try_get(root).unwrap().unwrap();
-    self.build_module_info(root_module).unwrap();
+    match self.graph.try_get(root) {
+      Ok(Some(module)) => {
+        self.build_module_info(module);
+      }
+      Err(err) => {
+        self.build_error_info(err.to_string());
+      }
+      Ok(None) => {}
+    }
+  }
+
+  fn build_error_info(&mut self, error: String) -> usize {
+    let dependency = DependencyKind::Error { error };
+    if let Some(info) = self.dependencies.get(&dependency) {
+      return info.id;
+    }
+    let id = *self.id_index;
+    *self.id_index += 1;
+    self.dependencies.insert(
+      dependency,
+      DependencyInfo {
+        id,
+        children: Default::default(),
+        size: None,
+        media_type: None,
+      },
+    );
+    id
   }
 
   fn build_module_info(&mut self, module: &Module) -> Option<usize> {
@@ -3163,11 +3309,19 @@ impl GraphDependencyCollector<'_> {
     // is a stub, so there is nothing to measure.
     let (dependency, published_size) = match module {
       Module::Js(_) | Module::Json(_) => {
-        if let Some(jsr_matches) = JSR_DEP_PATH_RE.captures(specifier.as_str())
+        if specifier.scheme() == "file" {
+          (
+            DependencyKind::Root {
+              path: specifier.path().to_string(),
+            },
+            self.root_sizes.get(specifier.path()).copied(),
+          )
+        } else if let Some(jsr_matches) =
+          JSR_DEP_PATH_RE.captures(specifier.as_str())
+          && let Some(version) = jsr_matches.name("version")
         {
           let scope = jsr_matches.name("scope").unwrap();
           let package = jsr_matches.name("package").unwrap();
-          let version = jsr_matches.name("version").unwrap();
           let path = jsr_matches.name("path").unwrap();
 
           let identifier = format!(
@@ -3214,12 +3368,10 @@ impl GraphDependencyCollector<'_> {
               .copied(),
           )
         } else {
-          (
-            DependencyKind::Root {
-              path: specifier.path().to_string(),
-            },
-            self.root_sizes.get(specifier.path()).copied(),
-          )
+          return Some(
+            self
+              .build_error_info(format!("Unsupported module \"{specifier}\"")),
+          );
         }
       }
       Module::Wasm(_)
@@ -3309,29 +3461,12 @@ impl GraphDependencyCollector<'_> {
         let resolved_specifier = self.graph.resolve(specifier);
         match self.graph.try_get(resolved_specifier) {
           Ok(Some(module)) => self.build_module_info(module),
-          Err(err) => {
-            let id = *self.id_index;
-
-            self.dependencies.insert(
-              DependencyKind::Error {
-                error: err.to_string(),
-              },
-              DependencyInfo {
-                id,
-                children: Default::default(),
-                size: None,
-                media_type: None,
-              },
-            );
-
-            *self.id_index += 1;
-
-            Some(id)
-          }
+          Err(err) => Some(self.build_error_info(err.to_string())),
           Ok(None) => None,
         }
       }
-      _ => None,
+      Resolution::Err(err) => Some(self.build_error_info(err.to_string())),
+      Resolution::None => None,
     }
   }
 }
@@ -3396,18 +3531,19 @@ pub async fn get_dependencies_graph_handler(
   // request for a package that is being looked at at all reaches the bucket
   // zero times.
   let s3_path =
-    crate::s3_paths::version_metadata(&scope, &package, &version).into();
+    shared::s3_paths::version_metadata(&scope, &package, &version).into();
   let version_meta = metadata_cache
     .get_or_download(MetadataKind::Version, s3_path, &buckets.modules_bucket)
     .await?
-    .ok_or(ApiError::PackageVersionNotFound)?;
+    .ok_or(SharedError::PackageVersionNotFound)?;
   let version_meta = serde_json::from_slice::<VersionMetadata>(&version_meta)?;
 
   let registry_url = req.data::<RegistryUrl>().unwrap().0.clone();
   let fallback_registry_url =
     req.data::<FallbackRegistryUrl>().unwrap().0.clone();
 
-  let deps = tokio::task::spawn_blocking(|| {
+  #[allow(clippy::result_large_err)]
+  let deps = crate::util::spawn_blocking(|| {
     analyze_deps_tree(
       DepTreeRegistry {
         url: registry_url,
@@ -3422,8 +3558,14 @@ pub async fn get_dependencies_graph_handler(
     )
   })
   .await
-  .unwrap()
-  .unwrap();
+  .map_err(|err| {
+    tracing::error!("dependency graph task panicked: {err:?}");
+    ApiError::InternalServerError
+  })?
+  .map_err(|err| {
+    tracing::error!("failed to build dependency graph: {err}");
+    ApiError::InternalServerError
+  })?;
 
   let api_deps = deps
     .into_iter()
@@ -3497,42 +3639,44 @@ mod test {
   use crate::api::ApiPackageVersion;
   use crate::api::ApiPackageVersionDocs;
   use crate::api::ApiPackageVersionSource;
+  use crate::api::ApiPublishingTask;
   use crate::api::ApiSource;
   use crate::api::ApiSourceDirEntry;
   use crate::api::ApiSourceDirEntryKind;
   use crate::api::{ApiDependency, ApiReadmeSource};
-  use crate::db::CreatePackageResult;
-  use crate::db::CreatePublishingTaskResult;
-  use crate::db::DownloadKind;
-  use crate::db::ExportsMap;
-  use crate::db::NewGithubRepository;
-  use crate::db::NewPackageVersion;
-  use crate::db::NewPublishingTask;
-  use crate::db::NewScopeInvite;
-  use crate::db::NewScopeMember;
-  use crate::db::PackagePublishPermission;
-  use crate::db::Permission;
-  use crate::db::Permissions;
-  use crate::db::PublishingTaskStatus;
-  use crate::db::TokenType;
-  use crate::db::VersionDownloadCount;
-  use crate::ids::{
-    PackageName, PackagePath, ScopeDescription, ScopeName, Version,
-  };
-  use crate::publish::tests::create_mock_tarball;
-  use crate::publish::tests::process_tarball_setup;
-  use crate::publish::tests::process_tarball_setup2;
-  use crate::s3::S3UploadOptions;
-  use crate::s3::UploadTaskBody;
   use crate::token::create_token;
   use crate::util::test::ApiResultExt;
   use crate::util::test::FakeFallbackRegistry;
   use crate::util::test::TestSetup;
+  use crate::util::test::process_tarball_setup;
+  use crate::util::test::process_tarball_setup2;
   use axum::body::Body;
   use chrono::Utc;
   use hyper::StatusCode;
   use indexmap::IndexSet;
   use serde_json::json;
+  use shared::MAX_PUBLISH_TARBALL_SIZE;
+  use shared::db::CreatePackageResult;
+  use shared::db::CreatePublishingTaskResult;
+  use shared::ids::{
+    PackageName, PackagePath, ScopeDescription, ScopeName, Version,
+  };
+  use shared::models::DownloadKind;
+  use shared::models::ExportsMap;
+  use shared::models::NewGithubRepository;
+  use shared::models::NewPackageVersion;
+  use shared::models::NewPublishingTask;
+  use shared::models::NewScopeInvite;
+  use shared::models::NewScopeMember;
+  use shared::models::PackagePublishPermission;
+  use shared::models::Permission;
+  use shared::models::Permissions;
+  use shared::models::PublishingTaskStatus;
+  use shared::models::TokenType;
+  use shared::models::VersionDownloadCount;
+  use shared::s3::S3UploadOptions;
+  use shared::s3::UploadTaskBody;
+  use shared::test::create_mock_tarball;
 
   #[tokio::test]
   async fn test_packages_list() {
@@ -3956,7 +4100,7 @@ mod test {
     t.buckets()
       .modules_bucket
       .upload(
-        crate::s3_paths::version_metadata(
+        shared::s3_paths::version_metadata(
           &scope,
           &name,
           &"1.0.0".try_into().unwrap(),
@@ -4068,7 +4212,7 @@ ggHohNAjhbzDaY2iBW/m3NC5dehGUP4T2GBo/cwGhg==
       .await
       .unwrap();
     resp
-      .expect_err_code(StatusCode::INTERNAL_SERVER_ERROR, "internalServerError")
+      .expect_err_code(StatusCode::BAD_REQUEST, "invalidProvenanceBundle")
       .await;
 
     let mut resp = t
@@ -4092,13 +4236,13 @@ ggHohNAjhbzDaY2iBW/m3NC5dehGUP4T2GBo/cwGhg==
     );
     let mut resp = t
       .http()
-      .post("/api/scopes/scope/packages/foo/versions/1.0.1/provenance")
+      .post("/api/scopes/scope/packages/foo/versions/1.0.0/provenance")
       .body_json(serde_json::json!({ "bundle": bundle }))
       .call()
       .await
       .unwrap();
     resp
-      .expect_err_code(StatusCode::INTERNAL_SERVER_ERROR, "internalServerError")
+      .expect_err_code(StatusCode::BAD_REQUEST, "invalidProvenanceBundle")
       .await;
 
     // Invalid certificate.
@@ -4108,6 +4252,17 @@ ggHohNAjhbzDaY2iBW/m3NC5dehGUP4T2GBo/cwGhg==
       .x509_certificate_chain
       .certificates[0]
       .raw_bytes = "invalid".to_string();
+    let mut resp = t
+      .http()
+      .post("/api/scopes/scope/packages/foo/versions/1.0.0/provenance")
+      .body_json(serde_json::json!({ "bundle": bundle }))
+      .call()
+      .await
+      .unwrap();
+    resp
+      .expect_err_code(StatusCode::BAD_REQUEST, "invalidProvenanceBundle")
+      .await;
+
     let mut resp = t
       .http()
       .post("/api/scopes/scope/packages/foo/versions/1.0.1/provenance")
@@ -5054,7 +5209,7 @@ ggHohNAjhbzDaY2iBW/m3NC5dehGUP4T2GBo/cwGhg==
     // publish a package that only has a prerelease version (no stable release)
     let package_name = PackageName::try_from("foo").unwrap();
     let version = Version::try_from("1.2.3-alpha.1").unwrap();
-    let task = crate::publish::tests::process_tarball_setup2(
+    let task = process_tarball_setup2(
       &t,
       create_mock_tarball("ok_prerelease"),
       &package_name,
@@ -5141,7 +5296,7 @@ ggHohNAjhbzDaY2iBW/m3NC5dehGUP4T2GBo/cwGhg==
 
     let package_name = PackageName::try_from("bar").unwrap();
     let version = Version::try_from("1.2.3").unwrap();
-    let task = crate::publish::tests::process_tarball_setup2(
+    let task = process_tarball_setup2(
       &t,
       create_mock_tarball("depends_on_ok"),
       &package_name,
@@ -5197,7 +5352,7 @@ ggHohNAjhbzDaY2iBW/m3NC5dehGUP4T2GBo/cwGhg==
 
     let package_name = PackageName::try_from("bar").unwrap();
     let version = Version::try_from("1.2.4").unwrap();
-    let task = crate::publish::tests::process_tarball_setup2(
+    let task = process_tarball_setup2(
       &t,
       create_mock_tarball("depends_on_ok2"),
       &package_name,
@@ -5209,7 +5364,7 @@ ggHohNAjhbzDaY2iBW/m3NC5dehGUP4T2GBo/cwGhg==
 
     let package_name = PackageName::try_from("baz").unwrap();
     let version = Version::try_from("1.2.3").unwrap();
-    let task = crate::publish::tests::process_tarball_setup2(
+    let task = process_tarball_setup2(
       &t,
       create_mock_tarball("depends_on_ok3"),
       &package_name,
@@ -5317,7 +5472,7 @@ ggHohNAjhbzDaY2iBW/m3NC5dehGUP4T2GBo/cwGhg==
     // layer (`npm:@jsr/scope__name`) are also counted as dependents.
     let package_name = PackageName::try_from("qux").unwrap();
     let version = Version::try_from("1.2.3").unwrap();
-    let task = crate::publish::tests::process_tarball_setup2(
+    let task = process_tarball_setup2(
       &t,
       create_mock_tarball("depends_on_ok_npm_mapped"),
       &package_name,
@@ -5423,7 +5578,7 @@ ggHohNAjhbzDaY2iBW/m3NC5dehGUP4T2GBo/cwGhg==
     // Now publish a package that has a few deps
     let package_name = PackageName::try_from("bar").unwrap();
     let version = Version::try_from("1.2.3").unwrap();
-    let task = crate::publish::tests::process_tarball_setup2(
+    let task = process_tarball_setup2(
       &t,
       create_mock_tarball("depends_on_ok"),
       &package_name,
@@ -5486,6 +5641,168 @@ ggHohNAjhbzDaY2iBW/m3NC5dehGUP4T2GBo/cwGhg==
         .any(|s| s.starts_with("file:") || s.contains("/@scope/foo/")),
       "modules were parsed instead of read from published metadata: {parsed:?}"
     );
+  }
+
+  #[tokio::test]
+  async fn test_package_dependencies_graph_unknown_export() {
+    let mut t = TestSetup::new().await;
+
+    let task = process_tarball_setup(&t, create_mock_tarball("ok")).await;
+    assert_eq!(task.status, PublishingTaskStatus::Success, "{:?}", task);
+    let task = process_tarball_setup2(
+      &t,
+      create_mock_tarball("depends_on_ok"),
+      &PackageName::try_from("bar").unwrap(),
+      &Version::try_from("1.2.3").unwrap(),
+      false,
+    )
+    .await;
+    assert_eq!(task.status, PublishingTaskStatus::Success, "{:?}", task);
+
+    let bucket = t.buckets.modules_bucket.clone();
+    let mut meta: serde_json::Value = serde_json::from_slice(
+      &bucket
+        .download("@scope/foo/1.2.3_meta.json".into())
+        .await
+        .unwrap()
+        .unwrap(),
+    )
+    .unwrap();
+    meta["exports"] = json!({ "./other": "./mod.ts" });
+    bucket
+      .upload(
+        "@scope/foo/1.2.3_meta.json".into(),
+        UploadTaskBody::Bytes(serde_json::to_vec(&meta).unwrap().into()),
+        S3UploadOptions {
+          content_type: Some("application/json".into()),
+          cache_control: None,
+          gzip_encoded: false,
+        },
+      )
+      .await
+      .unwrap();
+
+    let mut resp = t
+      .http()
+      .get("/api/scopes/scope/packages/bar/versions/1.2.3/dependencies/graph")
+      .call()
+      .await
+      .unwrap();
+    let deps: Vec<ApiDependencyGraphItem> = resp.expect_ok().await;
+    assert_eq!(deps.len(), 2, "{deps:?}");
+    let error = deps
+      .iter()
+      .find(|dep| {
+        matches!(
+          &dep.dependency,
+          super::DependencyKind::Error { error }
+            if error.contains("Unknown export '.' for '@scope/foo@1.2.3'")
+        )
+      })
+      .unwrap_or_else(|| panic!("no unknown export error node: {deps:?}"));
+    let root = deps
+      .iter()
+      .find(|dep| matches!(dep.dependency, super::DependencyKind::Root { .. }))
+      .unwrap();
+    assert_eq!(root.children, IndexSet::from([error.id]));
+  }
+
+  #[tokio::test]
+  async fn test_package_dependencies_graph_non_package_urls() {
+    let mut t = TestSetup::new().await;
+
+    let task = process_tarball_setup(&t, create_mock_tarball("ok")).await;
+    assert_eq!(task.status, PublishingTaskStatus::Success, "{:?}", task);
+    let task = process_tarball_setup2(
+      &t,
+      create_mock_tarball("depends_on_ok"),
+      &PackageName::try_from("bar").unwrap(),
+      &Version::try_from("1.2.3").unwrap(),
+      false,
+    )
+    .await;
+    assert_eq!(task.status, PublishingTaskStatus::Success, "{:?}", task);
+
+    let bucket = t.buckets.modules_bucket.clone();
+    let mut meta: serde_json::Value = serde_json::from_slice(
+      &bucket
+        .download("@scope/foo/1.2.3_meta.json".into())
+        .await
+        .unwrap()
+        .unwrap(),
+    )
+    .unwrap();
+    let range = json!([[0, 0], [0, 1]]);
+    meta["moduleGraph2"]["/mod.ts"]["dependencies"] = json!([
+      {
+        "type": "static",
+        "kind": "importType",
+        "specifier": "../../../node_modules/undici/index.d.ts",
+        "specifierRange": range,
+      },
+      {
+        "type": "static",
+        "kind": "import",
+        "specifier": "../../../other/pkg/1.0.0/mod.ts",
+        "specifierRange": range,
+      },
+      {
+        "type": "static",
+        "kind": "import",
+        "specifier": "https://deno.land/std@0.200.0/path/mod.ts",
+        "specifierRange": range,
+      },
+      {
+        "type": "static",
+        "kind": "import",
+        "specifier": "../meta.json",
+        "specifierRange": range,
+        "importAttributes": { "known": { "type": "json" } },
+      },
+    ]);
+    bucket
+      .upload(
+        "@scope/foo/1.2.3_meta.json".into(),
+        UploadTaskBody::Bytes(serde_json::to_vec(&meta).unwrap().into()),
+        S3UploadOptions {
+          content_type: Some("application/json".into()),
+          cache_control: None,
+          gzip_encoded: false,
+        },
+      )
+      .await
+      .unwrap();
+
+    let mut resp = t
+      .http()
+      .get("/api/scopes/scope/packages/bar/versions/1.2.3/dependencies/graph")
+      .call()
+      .await
+      .unwrap();
+    let deps: Vec<ApiDependencyGraphItem> = resp.expect_ok().await;
+    let errors = deps
+      .iter()
+      .filter_map(|dep| match &dep.dependency {
+        super::DependencyKind::Error { error } => Some(error.as_str()),
+        _ => None,
+      })
+      .collect::<Vec<_>>();
+    assert_eq!(
+      errors,
+      vec![
+        "Module not found \"http://jsr-tests.test/node_modules/undici/index.d.ts\".",
+        "JSR package version not found: other/pkg@1.0.0",
+        "Importing JSR packages via HTTPS specifiers for type checking is not supported for performance reasons. If you would like types, import via a `jsr:` specifier instead or else use a non-statically analyzable dynamic import.\n  Importing: http://jsr-tests.test/other/pkg/1.0.0/mod.ts",
+        "Module not found \"https://deno.land/std@0.200.0/path/mod.ts\".",
+        "Unsupported module \"http://jsr-tests.test/@scope/foo/meta.json\"",
+      ],
+      "{deps:?}"
+    );
+    let foo = deps
+      .iter()
+      .find(|dep| matches!(dep.dependency, super::DependencyKind::Jsr { .. }))
+      .unwrap();
+    assert_eq!(foo.children.len(), 5, "{deps:?}");
   }
 
   #[tokio::test]
@@ -5588,7 +5905,7 @@ ggHohNAjhbzDaY2iBW/m3NC5dehGUP4T2GBo/cwGhg==
     let name = PackageName::try_from("foo").unwrap();
 
     let version = Version::try_from("1.2.3").unwrap();
-    let task = crate::publish::tests::process_tarball_setup2(
+    let task = process_tarball_setup2(
       &t,
       create_mock_tarball("ok"),
       &name,
@@ -5771,15 +6088,19 @@ ggHohNAjhbzDaY2iBW/m3NC5dehGUP4T2GBo/cwGhg==
 
     let ApiSource::File {
       size,
-      view,
+      content,
       rendered,
+      truncated,
+      ..
     } = body.source
     else {
       panic!();
     };
 
+    assert!(!truncated);
+
     assert_eq!(size, 124);
-    assert!(view.is_some());
+    assert_eq!(content.map(|content| content.len()), Some(124));
     assert!(rendered.is_none());
 
     let url = format!(
@@ -5791,16 +6112,36 @@ ggHohNAjhbzDaY2iBW/m3NC5dehGUP4T2GBo/cwGhg==
 
     let ApiSource::File {
       size,
-      view,
+      content,
+      links,
       rendered,
+      truncated,
     } = body.source
     else {
       panic!();
     };
 
+    assert!(!truncated);
+
     assert_eq!(size, 1000);
-    assert!(view.is_none());
+    assert!(content.is_none());
+    assert!(links.is_empty());
     assert!(rendered.is_none());
+  }
+
+  #[test]
+  fn trim_source_view_keeps_small_files_whole() {
+    assert_eq!(super::trim_source_view("a\nb", 3), "a\nb");
+  }
+
+  #[test]
+  fn trim_source_view_cuts_at_the_last_full_line() {
+    assert_eq!(super::trim_source_view("one\ntwo\nthree", 10), "one\ntwo\n");
+  }
+
+  #[test]
+  fn trim_source_view_without_newline_respects_char_boundaries() {
+    assert_eq!(super::trim_source_view("aé", 2), "a");
   }
 
   #[tokio::test]
@@ -6103,7 +6444,7 @@ ggHohNAjhbzDaY2iBW/m3NC5dehGUP4T2GBo/cwGhg==
     let npm_tarball_paths = npm_tarballs
       .iter()
       .map(|tarball| {
-        crate::s3_paths::npm_tarball_path(
+        shared::s3_paths::npm_tarball_path(
           &scope_name,
           &foo_name,
           &version2,
@@ -6293,5 +6634,152 @@ ggHohNAjhbzDaY2iBW/m3NC5dehGUP4T2GBo/cwGhg==
       }
       _ => panic!("expected JSR dependency"),
     }
+  }
+
+  // Publishing over HTTP: these exercise the api endpoint in front of the
+  // publish task, so they live here rather than with the task.
+
+  #[tokio::test]
+  async fn payload_too_large() {
+    let body = Body::from(vec![0; MAX_PUBLISH_TARBALL_SIZE as usize + 10]);
+
+    let mut t = TestSetup::new().await;
+    let mut resp = t
+      .http()
+      .post("/api/scopes/scope/packages/foo/versions/1.2.3?config=/jsr.json")
+      .gzip()
+      .body(body)
+      .call()
+      .await
+      .unwrap();
+    resp
+      .expect_err_code(
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "tarballSizeLimitExceeded",
+      )
+      .await;
+  }
+
+  #[tokio::test]
+  async fn payload_too_large_stream() {
+    // Convert the Vec<u8> into a hyper Body with chunked transfer encoding
+    let body = Body::from_stream(tokio_stream::once(Ok::<_, std::io::Error>(
+      vec![0; MAX_PUBLISH_TARBALL_SIZE as usize + 10],
+    )));
+
+    let mut t = TestSetup::new().await;
+    let name = PackageName::new("foo".to_owned()).unwrap();
+    t.db().create_package(&t.scope.scope, &name).await.unwrap();
+    let mut resp = t
+      .http()
+      .post("/api/scopes/scope/packages/foo/versions/1.2.3?config=/jsr.json")
+      .gzip()
+      .body(body)
+      .call()
+      .await
+      .unwrap();
+    resp
+      .expect_err_code(
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "tarballSizeLimitExceeded",
+      )
+      .await;
+
+    // The rejected upload must not leave a `pending` task behind that blocks
+    // publishing this version again (jsr-io/jsr#1554).
+    let body = Body::from_stream(tokio_stream::once(Ok::<_, std::io::Error>(
+      create_mock_tarball("ok"),
+    )));
+    let mut resp = t
+      .http()
+      .post("/api/scopes/scope/packages/foo/versions/1.2.3?config=/jsr.json")
+      .gzip()
+      .body(body)
+      .call()
+      .await
+      .unwrap();
+    resp.expect_ok::<ApiPublishingTask>().await;
+  }
+
+  #[tokio::test]
+  async fn stream_success() {
+    let mut t = TestSetup::new().await;
+    let name = PackageName::new("foo".to_owned()).unwrap();
+    t.db().create_package(&t.scope.scope, &name).await.unwrap();
+
+    let data = create_mock_tarball("ok");
+
+    // Convert the Vec<u8> into a hyper Body with chunked transfer encoding
+    let body_stream = tokio_stream::once(Ok::<_, std::io::Error>(data));
+    let body = Body::from_stream(body_stream);
+
+    let mut resp = t
+      .http()
+      .post("/api/scopes/scope/packages/foo/versions/1.2.3?config=/jsr.json")
+      .gzip()
+      .body(body)
+      .call()
+      .await
+      .unwrap();
+    let _task = resp.expect_ok::<ApiPublishingTask>().await;
+    // todo: await task completion
+  }
+
+  #[tokio::test]
+  async fn not_allowed() {
+    let mut t = TestSetup::new().await;
+
+    let data = create_mock_tarball("ok");
+
+    // Convert the Vec<u8> into a hyper Body with chunked transfer encoding
+    let body_stream = tokio_stream::once(Ok::<_, std::io::Error>(data));
+    let body = Body::from_stream(body_stream);
+
+    let token = t.user2.token.clone();
+
+    let mut resp = t
+      .http()
+      .post("/api/scopes/scope/packages/foo/versions/1.2.3?config=/jsr.json")
+      .gzip()
+      .token(Some(&token))
+      .body(body)
+      .call()
+      .await
+      .unwrap();
+    resp
+      .expect_err_code(StatusCode::FORBIDDEN, "actorNotScopeMember")
+      .await;
+  }
+
+  #[tokio::test]
+  async fn only_from_ci() {
+    let mut t = TestSetup::new().await;
+
+    let data = create_mock_tarball("ok");
+
+    t.db()
+      .scope_set_require_publishing_from_ci(
+        &t.user1.user.id,
+        false,
+        &t.scope.scope,
+        true,
+      )
+      .await
+      .unwrap();
+
+    let token = t.user2.token.clone();
+
+    let mut resp: hyper::Response<Body> = t
+      .http()
+      .post("/api/scopes/scope/packages/foo/versions/1.2.3?config=/jsr.json")
+      .gzip()
+      .token(Some(&token))
+      .body(Body::from(data))
+      .call()
+      .await
+      .unwrap();
+    resp
+      .expect_err_code(StatusCode::FORBIDDEN, "scopeRequiresPublishingFromCi")
+      .await;
   }
 }

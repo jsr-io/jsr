@@ -9,44 +9,27 @@ use hyper::StatusCode;
 use hyper::header;
 use hyper::header::COOKIE;
 use hyper::http::HeaderName;
-use serde::Serialize;
-use serde::de::DeserializeOwned;
 use std::future::Future;
-use std::pin::Pin;
 use std::sync::Arc;
 use tracing::Span;
-use tracing::error;
 use tracing::field;
 use tracing::instrument;
 use url::Url;
 use uuid::Uuid;
 
 use crate::api::ApiError;
-use crate::db::Database;
 use crate::external::github;
 use crate::external::oidc::OidcProviderKind;
 use crate::iam::IamInfo;
 use crate::iam::ReqIamExt as _;
-use crate::ids::PackageName;
-use crate::ids::ScopeName;
-use crate::ids::Version;
-use crate::router::RequestExt;
+use shared::db::Database;
+use shared::errors::SharedError;
+use shared::ids::PackageName;
+use shared::ids::ScopeName;
+use shared::ids::Version;
+use shared::router::RequestExt;
 
-pub const USER_AGENT: &str = "JSR";
-
-/// A shared `reqwest::Client` for all outbound HTTP requests. Reusing a single
-/// client avoids per-request connection pool and TLS session allocation.
-pub fn shared_http_client() -> &'static reqwest::Client {
-  static CLIENT: std::sync::OnceLock<reqwest::Client> =
-    std::sync::OnceLock::new();
-  CLIENT.get_or_init(|| {
-    reqwest::Client::builder()
-      .user_agent(USER_AGENT)
-      .connect_timeout(std::time::Duration::from_secs(10))
-      .build()
-      .expect("failed to build shared reqwest client")
-  })
-}
+pub use shared::util::*;
 
 /// The HTTP client the OAuth2 flows use to reach the providers' token and
 /// revocation endpoints, in the shape `oauth2` accepts: pass
@@ -67,6 +50,12 @@ pub async fn oauth2_http_request(
       .build()
       .expect("failed to build oauth2 reqwest client")
   });
+  #[cfg(target_arch = "wasm32")]
+  let mut response = {
+    let _ = client;
+    shared::worker_js::fetch(request.try_into()?, false, true).await
+  };
+  #[cfg(not(target_arch = "wasm32"))]
   let mut response = client.execute(request.try_into()?).await?;
   let status = response.status();
   let headers = std::mem::take(response.headers_mut());
@@ -77,9 +66,7 @@ pub async fn oauth2_http_request(
 }
 
 pub type ApiResult<D> = Result<D, ApiError>;
-
-pub type ApiHandlerFuture<D> =
-  Pin<Box<dyn Future<Output = ApiResult<D>> + Send>>;
+pub type ApiHandlerFuture<D> = HandlerFuture<D, ApiError>;
 
 pub trait RouteHandler:
   Fn(Request<Body>) -> ApiHandlerFuture<Response<Body>>
@@ -97,48 +84,6 @@ impl<T> RouteHandler for T where
     + Sync
     + 'static
 {
-}
-
-/// Wrap an endpoint handler converting it's success return value into a JSON response
-///
-/// Uses [`respond_json`] under the hood, with a 200 status code.
-pub fn json<D, H, HF>(handler: H) -> impl RouteHandler
-where
-  D: Serialize,
-  H: Fn(Request<Body>) -> HF + Clone + Send + Sync + 'static,
-  HF: Future<Output = ApiResult<D>> + Send + 'static,
-{
-  move |req: Request<Body>| {
-    let fut = handler(req);
-    async move {
-      let data = fut.await?;
-      Ok::<Response<Body>, ApiError>(respond_json(&data, StatusCode::OK))
-    }
-    .boxed()
-  }
-}
-
-pub fn respond_json<V: ?Sized + Serialize>(
-  value: &V,
-  status_code: StatusCode,
-) -> Response<Body> {
-  let body = serde_json::to_string(value).unwrap();
-  create_response(status_code, "application/json", body)
-}
-
-pub fn create_response<B>(
-  status: StatusCode,
-  mime: &str, // TODO mime::Mime,
-  body: B,
-) -> Response<Body>
-where
-  B: Into<Body>,
-{
-  Response::builder()
-    .status(status)
-    .header(header::CONTENT_TYPE, mime)
-    .body(body.into())
-    .expect("expected to be able to create response")
 }
 
 /// Wrap a handler so its response is explicitly uncacheable
@@ -186,12 +131,6 @@ where
         Err(ApiError::MissingAuthentication)
       }
     }
-    .map(|res| {
-      if let Err(err) = &res {
-        error!({ code = err.code() }, "{}", err.message());
-      }
-      res
-    })
     .boxed()
   }
 }
@@ -512,7 +451,7 @@ where
   }
 }
 
-#[instrument(name = "auth", skip(req), err, fields(token.kind, user.id, repo.id))]
+#[instrument(name = "auth", skip(req), fields(token.kind, user.id, repo.id))]
 pub async fn auth_middleware(
   mut req: Request<Body>,
 ) -> ApiResult<Request<Body>> {
@@ -640,21 +579,6 @@ fn extract_token_and_sudo(
   None
 }
 
-pub async fn decode_json<T>(req: &mut Request<Body>) -> ApiResult<T>
-where
-  T: DeserializeOwned,
-{
-  let bytes = axum::body::to_bytes(std::mem::take(req.body_mut()), usize::MAX)
-    .await
-    .map_err(anyhow::Error::from)?;
-  let data = serde_json::from_slice(&bytes).map_err(|error| {
-    ApiError::MalformedRequest {
-      msg: error.to_string().into(),
-    }
-  })?;
-  Ok(data)
-}
-
 pub fn search(req: &Request<Body>) -> Option<&str> {
   req.query("query").map(|q| q.as_str())
 }
@@ -702,9 +626,12 @@ pub fn docs_queries(req: &Request<Body>) -> Result<DocsQueries<'_>, ApiError> {
     .transpose()?;
 
   if all_symbols && (entrypoint.is_some() || symbol.is_some()) {
-    return Err(ApiError::MalformedRequest {
-      msg: "Cannot specify both all_symbols and entrypoint".into(),
-    });
+    return Err(
+      SharedError::MalformedRequest {
+        msg: "Cannot specify both all_symbols and entrypoint".into(),
+      }
+      .into(),
+    );
   }
 
   Ok(DocsQueries {
@@ -831,55 +758,23 @@ impl RequestIdExt for Request<Body> {
   }
 }
 
-#[derive(Clone)]
-pub struct LicenseStore(pub Arc<askalono::Store>);
-
-impl LicenseStore {
-  /// Check if a license identifier is recognized, either as a primary key
-  /// or as an alias of another license (e.g. GPL-3.0-or-later is an alias
-  /// of GPL-3.0-only because they share the same license text).
-  pub fn is_recognized(&self, name: &str) -> bool {
-    if self.0.get_original(name).is_some() {
-      return true;
-    }
-    self.0.licenses().any(|key| {
-      self
-        .0
-        .aliases(key)
-        .is_ok_and(|aliases| aliases.iter().any(|a| a == name))
-    })
-  }
-}
-
-pub fn license_store() -> LicenseStore {
-  static CACHE: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/license-store.cache"));
-  let store = askalono::Store::from_cache(CACHE).unwrap();
-  LicenseStore(Arc::new(store))
-}
-
 #[cfg(test)]
 pub mod test {
   use crate::MainRouterOptions;
-  use crate::db::Database;
-  use crate::db::EphemeralDatabase;
-  use crate::db::NewGithubIdentity;
-  use crate::db::NewGitlabIdentity;
-  use crate::db::NewUser;
-  use crate::db::User;
-  use crate::errors_internal::ApiErrorStruct;
-  use crate::ids::ScopeDescription;
-  use crate::s3::BucketWithQueue;
-  use crate::s3::Buckets;
-  use crate::s3::FakeS3Tester;
-  use crate::util::LicenseStore;
-
-  static SERVERS_STARTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-  static LICENSE_STORE: std::sync::OnceLock<LicenseStore> =
-    std::sync::OnceLock::new();
-
-  static TEST_INSTANCE_COUNTER: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
+  use bytes::Bytes;
+  use shared::db::CreatePackageResult;
+  use shared::db::CreatePublishingTaskResult;
+  use shared::db::Database;
+  use shared::errors_internal::ErrorStruct;
+  use shared::ids::PackageName;
+  use shared::ids::PackagePath;
+  use shared::ids::Version;
+  use shared::models::NewPublishingTask;
+  use shared::models::PublishingTask;
+  use shared::models::User;
+  use shared::s3::S3UploadOptions;
+  use shared::s3::UploadTaskBody;
+  use shared::s3_paths::bucket_tarball_path;
 
   /// The password the inbound email webhook accepts under test.
   pub const TEST_POSTMARK_WEBHOOK_PASSWORD: &str = "test-webhook-password";
@@ -888,13 +783,6 @@ pub mod test {
   /// under test.
   pub const TEST_TRUSTED_AUTHSERV_ID: &str = "mx.test.example";
 
-  /// Ensure fake s3 server is running. The first call starts S3; subsequent calls return immediately.
-  fn ensure_servers_started() {
-    SERVERS_STARTED.get_or_init(|| {
-      FakeS3Tester::new();
-    });
-  }
-  use crate::router::App;
   use crate::util::sanitize_redirect_url;
   use axum::body::Body;
   use hyper::HeaderMap;
@@ -903,8 +791,8 @@ pub mod test {
   use hyper::http::HeaderName;
   use hyper::http::HeaderValue;
   use serde::de::DeserializeOwned;
+  use shared::router::App;
   use std::convert::Infallible;
-  use std::net::Ipv4Addr;
   use tower::ServiceExt;
   use url::Url;
 
@@ -915,125 +803,157 @@ pub mod test {
     pub github_name: String,
   }
 
-  /// An in-process stand-in for a fallback JSR registry, serving the handful of
-  /// artifacts the fallback path asks for: package metadata, version metadata,
-  /// and module files.
-  ///
-  /// The fallback tests used to point at the real jsr.io, which made them
-  /// depend on network access and on whatever `@std/assert` happens to publish.
-  /// This serves a fixed `@std/assert@1.0.0` instead, so the tests assert the
-  /// fallback *mechanism* and nothing else.
-  pub struct FakeFallbackRegistry {
-    url: Url,
-    shutdown: Option<tokio::sync::oneshot::Sender<()>>,
+  pub use shared::test::FakeFallbackRegistry;
+
+  /// The tasks service for one [`TestSetup`]: the workspace's own
+  /// `registry_api_tasks` binary, run against the harness's database and
+  /// buckets, so the api's task dispatch goes over HTTP exactly as it does in
+  /// production.
+  pub struct TasksProcess {
+    child: std::process::Child,
+    pub url: Url,
   }
 
-  impl FakeFallbackRegistry {
-    pub async fn start() -> Self {
-      let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .await
-        .unwrap();
-      let addr = listener.local_addr().unwrap();
+  static TASKS_BINARY: std::sync::OnceLock<std::path::PathBuf> =
+    std::sync::OnceLock::new();
 
-      let (tx, rx) = tokio::sync::oneshot::channel();
-      let app =
-        axum::Router::new().fallback(|req: hyper::Request<Body>| async move {
-          Self::respond(req.uri().path())
-        });
-      let server = axum::serve(listener, app).with_graceful_shutdown(async {
-        let _ = rx.await;
+  impl TasksProcess {
+    /// The `registry_api_tasks` binary, built once per test process so it
+    /// matches the current `tasks` code.
+    fn binary() -> &'static std::path::Path {
+      TASKS_BINARY.get_or_init(|| {
+        let workspace_root =
+          std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let target_dir = std::env::var_os("CARGO_TARGET_DIR")
+          .map(std::path::PathBuf::from)
+          .unwrap_or_else(|| workspace_root.join("target"));
+        let profile = if cfg!(debug_assertions) {
+          "debug"
+        } else {
+          "release"
+        };
+        let binary = target_dir.join(profile).join(format!(
+          "registry_api_tasks{}",
+          std::env::consts::EXE_SUFFIX
+        ));
+        let mut cmd = std::process::Command::new(env!("CARGO"));
+        cmd.args(["build", "-p", "registry_api_tasks"]);
+        if profile == "release" {
+          cmd.arg("--release");
+        }
+        let status = cmd.current_dir(&workspace_root).status().unwrap();
+        assert!(status.success(), "failed to build registry_api_tasks");
+        binary
+      })
+    }
+
+    fn start(inner: &shared::test::TestSetup, registry_url: &Url) -> Self {
+      use std::io::BufRead;
+
+      let mut cmd = std::process::Command::new(Self::binary());
+      // Nothing from the test process's environment (which includes whatever
+      // `.env` holds) should leak in: every setting is passed explicitly.
+      cmd
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        // An empty directory, so no `.env` file is picked up either.
+        .current_dir(std::env::temp_dir())
+        .args(["--port=0", "--database_pool_size=1"])
+        .env("DATABASE_URL", inner.database_url())
+        .env("S3_REGION", "us-east-1")
+        .env("S3_ENDPOINT", &inner.s3_endpoint)
+        .env("S3_ACCESS_KEY", "minioadmin")
+        .env("S3_SECRET_KEY", "minioadmin")
+        .env(
+          "PUBLISHING_BUCKET",
+          inner.buckets.publishing_bucket.bucket.name(),
+        )
+        .env("MODULES_BUCKET", inner.buckets.modules_bucket.bucket.name())
+        .env("DOCS_BUCKET", inner.buckets.docs_bucket.bucket.name())
+        .env("NPM_BUCKET", inner.buckets.npm_bucket.bucket.name())
+        .env(
+          "TICKET_ATTACHMENTS_BUCKET",
+          inner.buckets.ticket_attachments_bucket.bucket.name(),
+        )
+        .env("REGISTRY_URL", registry_url.as_str())
+        .env("NPM_URL", inner.npm_url().as_str())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+      if let Some(url) = &inner.fallback_registry_url {
+        cmd.env("FALLBACK_REGISTRY_URL", url.as_str());
+      }
+      let mut child = cmd.spawn().expect("failed to start registry_api_tasks");
+
+      // Wait for the bound port, which the binary prints once it is serving.
+      let stdout = child.stdout.take().unwrap();
+      let mut stdout = std::io::BufReader::new(stdout);
+      let port = loop {
+        let mut line = String::new();
+        if stdout.read_line(&mut line).unwrap() == 0 {
+          let _ = child.kill();
+          let mut stderr = String::new();
+          if let Some(mut err) = child.stderr.take() {
+            let _ = std::io::Read::read_to_string(&mut err, &mut stderr);
+          }
+          panic!("registry_api_tasks exited before serving:\n{stderr}");
+        }
+        if let Some(addr) =
+          line.trim().strip_prefix("Tasks server is running on: ")
+        {
+          break addr.rsplit(':').next().unwrap().parse::<u16>().unwrap();
+        }
+      };
+      // Keep draining its output so it never blocks on a full pipe.
+      std::thread::spawn(move || {
+        std::io::copy(&mut stdout.into_inner(), &mut std::io::sink()).ok();
       });
-      tokio::spawn(async move {
-        let _ = server.await;
+      let mut stderr = child.stderr.take().unwrap();
+      std::thread::spawn(move || {
+        std::io::copy(&mut stderr, &mut std::io::sink()).ok();
       });
 
       Self {
-        url: Url::parse(&format!("http://{addr}/")).unwrap(),
-        shutdown: Some(tx),
+        child,
+        url: Url::parse(&format!("http://127.0.0.1:{port}/")).unwrap(),
       }
-    }
-
-    pub fn url(&self) -> Url {
-      self.url.clone()
-    }
-
-    fn respond(path: &str) -> Response<Body> {
-      let (content_type, body) = match path {
-        "/@std/assert/meta.json" => (
-          "application/json",
-          r#"{
-            "scope": "std",
-            "name": "assert",
-            "latest": "1.0.0",
-            "versions": { "1.0.0": { "createdAt": "2024-01-01T00:00:00Z" } }
-          }"#
-            .to_owned(),
-        ),
-        "/@std/assert/1.0.0_meta.json" => (
-          "application/json",
-          r#"{
-            "manifest": {},
-            "moduleGraph2": {},
-            "exports": { ".": "./mod.ts" }
-          }"#
-            .to_owned(),
-        ),
-        "/@std/assert/1.0.0/mod.ts" => (
-          "text/typescript",
-          "export function assert(cond: unknown): asserts cond {\n  if (!cond) throw new Error(\"assertion failed\");\n}\n"
-            .to_owned(),
-        ),
-        _ => {
-          return Response::builder()
-            .status(StatusCode::NOT_FOUND)
-            .body(Body::from("not found"))
-            .unwrap();
-        }
-      };
-
-      Response::builder()
-        .status(StatusCode::OK)
-        .header(hyper::header::CONTENT_TYPE, content_type)
-        .body(Body::from(body))
-        .unwrap()
     }
   }
 
-  impl Drop for FakeFallbackRegistry {
+  impl Drop for TasksProcess {
     fn drop(&mut self) {
-      if let Some(tx) = self.shutdown.take() {
-        let _ = tx.send(());
-      }
+      let _ = self.child.kill();
+      let _ = self.child.wait();
     }
   }
 
-  /// A loopback URL with nothing listening on it, so connections are refused
-  /// immediately. For exercising the "fallback registry is down" path without
-  /// waiting on a DNS or connect timeout.
-  pub fn unreachable_fallback_url() -> Url {
-    let listener =
-      std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let addr = listener.local_addr().unwrap();
-    drop(listener);
-    Url::parse(&format!("http://{addr}/")).unwrap()
-  }
-
+  /// The shared harness (database, buckets, users, scope) plus the api router,
+  /// a tasks service and a web token for each user. Derefs to the inner harness, so
+  /// `t.db()`, `t.scope` and friends work as before, and `&t` can be handed to
+  /// the publish test helpers.
   pub struct TestSetup {
-    pub ephemeral_database: EphemeralDatabase,
-    pub buckets: Buckets,
-    pub license_store: LicenseStore,
+    // Declared first so it is shut down before the database it uses is
+    // dropped.
+    _tasks_process: TasksProcess,
+    inner: shared::test::TestSetup,
     pub user1: TestUser,
     pub user2: TestUser,
     pub user3: TestUser,
     pub staff_user: TestUser,
     #[allow(dead_code)]
-    pub scope: crate::db::Scope,
-    #[allow(dead_code)]
     pub github_oauth2_client: crate::auth::github::Oauth2Client,
     #[allow(dead_code)]
     pub gitlab_oauth2_client: crate::auth::gitlab::Oauth2Client,
     pub service: App,
-    pub fallback_registry_url: Option<Url>,
+    pub task_dispatch: crate::task_dispatch::TaskDispatch,
+  }
+
+  impl std::ops::Deref for TestSetup {
+    type Target = shared::test::TestSetup;
+
+    fn deref(&self) -> &Self::Target {
+      &self.inner
+    }
   }
 
   impl TestSetup {
@@ -1048,40 +968,13 @@ pub mod test {
     pub async fn with_fallback_registry(
       fallback_registry_url: Option<Url>,
     ) -> Self {
-      ensure_servers_started();
-      let test_id = TEST_INSTANCE_COUNTER
-        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-      let ephemeral_database = EphemeralDatabase::create().await;
-      let db = ephemeral_database.database.clone().unwrap();
-      let s3 = FakeS3Tester::new();
-      let publishing_name = format!("publishing-{test_id}");
-      let modules_name = format!("modules-{test_id}");
-      let docs_name = format!("docs-{test_id}");
-      let npm_name = format!("npm-{test_id}");
-      let ticket_attachments_name = format!("ticket-attachments-{test_id}");
-      let (
-        publishing_bucket,
-        modules_bucket,
-        docs_bucket,
-        npm_bucket,
-        ticket_attachments_bucket,
-      ) = tokio::join!(
-        s3.create_bucket(&publishing_name),
-        s3.create_bucket(&modules_name),
-        s3.create_bucket(&docs_name),
-        s3.create_bucket(&npm_name),
-        s3.create_bucket(&ticket_attachments_name),
-      );
-      let buckets = Buckets {
-        publishing_bucket: crate::s3::BucketWithQueue::new(publishing_bucket),
-        modules_bucket: BucketWithQueue::new(modules_bucket),
-        docs_bucket: crate::s3::BucketWithQueue::new(docs_bucket),
-        npm_bucket: crate::s3::BucketWithQueue::new(npm_bucket),
-        ticket_attachments_bucket: crate::s3::BucketWithQueue::new(
-          ticket_attachments_bucket,
-        ),
-      };
-      let registry_url = "http://jsr-tests.test".parse().unwrap();
+      let inner = shared::test::TestSetup::with_fallback_registry(
+        fallback_registry_url.clone(),
+      )
+      .await;
+      let db = inner.db();
+
+      let registry_url = inner.registry_url();
       let github_oauth2_client = crate::auth::github::Oauth2Client::new(
         &registry_url,
         "".to_string(),
@@ -1093,96 +986,18 @@ pub mod test {
         "".to_string(),
       );
 
-      let user1 = Self::create_user(
-        &db,
-        NewUser {
-          name: "User 1",
-          email: None,
-          avatar_url: "https://avatars0.githubusercontent.com/u/952?v=4",
-          github_id: Some(101),
-          gitlab_id: Some(101),
-          is_blocked: false,
-          is_staff: false,
-        },
-        "ry",
-      )
-      .await;
+      let user1 = Self::with_token(&db, &inner.user1).await;
+      let user2 = Self::with_token(&db, &inner.user2).await;
+      let user3 = Self::with_token(&db, &inner.user3).await;
+      let staff_user = Self::with_token(&db, &inner.staff_user).await;
 
-      let user2 = Self::create_user(
-        &db,
-        NewUser {
-          name: "User 2",
-          email: None,
-          avatar_url: "",
-          github_id: Some(102),
-          gitlab_id: Some(102),
-          is_blocked: false,
-          is_staff: false,
-        },
-        "lucacasonato",
-      )
-      .await;
-
-      let user3 = Self::create_user(
-        &db,
-        NewUser {
-          name: "User 3",
-          email: None,
-          avatar_url: "",
-          github_id: Some(103),
-          gitlab_id: Some(103),
-          is_blocked: false,
-          is_staff: false,
-        },
-        "crowlkats",
-      )
-      .await;
-
-      let staff_user = Self::create_user(
-        &db,
-        NewUser {
-          name: "User 4",
-          email: None,
-          avatar_url: "",
-          github_id: Some(104),
-          gitlab_id: Some(104),
-          is_blocked: false,
-          is_staff: true,
-        },
-        "bartlomieju",
-      )
-      .await;
-
-      let scope_name = "scope".try_into().unwrap();
-
-      db.create_scope(
-        &user1.user.id,
-        false,
-        &scope_name,
-        user1.user.id,
-        &ScopeDescription::default(),
-      )
-      .await
-      .unwrap();
-      let (scope, _, _) = db
-        .update_scope_limits(
-          &staff_user.user.id,
-          &scope_name,
-          Some(250),
-          Some(200),
-          Some(1000),
-        )
-        .await
-        .unwrap();
-
-      db.add_bad_word_for_test("somebadword").await.unwrap();
-
-      let license_store =
-        LICENSE_STORE.get_or_init(super::license_store).clone();
+      let tasks_process = TasksProcess::start(&inner, &registry_url);
+      let task_dispatch =
+        crate::task_dispatch::TaskDispatch::new(tasks_process.url.clone());
 
       let service = crate::main_router(MainRouterOptions {
         database: db,
-        buckets: buckets.clone(),
+        buckets: inner.buckets(),
         generate_ctx_cache: crate::docs::GenerateCtxCache::new(),
         object_cache: crate::object_cache::ObjectCache::new(),
         registry_metadata_cache: crate::api::RegistryMetadataCache::new(),
@@ -1190,73 +1005,46 @@ pub mod test {
         gitlab_client: gitlab_oauth2_client.clone(),
         algolia_client: None,
         email_sender: None,
-        license_store: license_store.clone(),
         registry_url,
-        npm_url: "http://npm.jsr-tests.test".parse().unwrap(),
-        fallback_registry_url: fallback_registry_url.clone(),
-        publish_queue: None,           // no queue locally
-        npm_tarball_build_queue: None, // no queue locally
+        npm_url: inner.npm_url(),
+        fallback_registry_url,
+        publish_queue: None, // no queue locally
         // No Cloud Tasks locally, so queued email is delivered inline.
         email_queue: None,
-        analytics_engine_config: None, // no analytics engine locally
-        cache_purge_client: None,      // no Cloudflare purge locally
+        cache_purge_client: None, // no Cloudflare purge locally
         // No secret key, so the login captcha is not verified in tests.
-        turnstile: crate::external::cloudflare::Turnstile(None),
+        turnstile: shared::external::cloudflare::Turnstile(None),
         postmark_webhook_password: crate::api::PostmarkWebhookPassword(Some(
           TEST_POSTMARK_WEBHOOK_PASSWORD.to_owned(),
         )),
         inbound_trusted_authserv_id: crate::api::InboundTrustedAuthservId(
           Some(TEST_TRUSTED_AUTHSERV_ID.to_owned()),
         ),
-        expose_api: true,   // api enabled
-        expose_tasks: true, // task endpoints enabled
+        task_dispatch: task_dispatch.clone(),
       });
 
       Self {
-        ephemeral_database,
-        buckets,
-        license_store,
+        _tasks_process: tasks_process,
+        inner,
         user1,
         user2,
         user3,
         staff_user,
-        scope,
         github_oauth2_client,
         gitlab_oauth2_client,
         service,
-        fallback_registry_url,
+        task_dispatch,
       }
     }
 
-    async fn create_user<'a>(
+    async fn with_token(
       db: &Database,
-      new_user: NewUser<'a>,
-      github_name: &str,
+      user: &shared::test::TestUser,
     ) -> TestUser {
-      db.upsert_github_identity(NewGithubIdentity {
-        github_id: new_user.github_id.unwrap(),
-        access_token: None,
-        access_token_expires_at: None,
-        refresh_token: None,
-        refresh_token_expires_at: None,
-      })
-      .await
-      .unwrap();
-      db.upsert_gitlab_identity(NewGitlabIdentity {
-        gitlab_id: new_user.gitlab_id.unwrap(),
-        access_token: None,
-        access_token_expires_at: None,
-        refresh_token: None,
-      })
-      .await
-      .unwrap();
-
-      let user = db.insert_user(new_user).await.unwrap();
-
       let token = crate::token::create_token(
         db,
-        user.id,
-        crate::db::TokenType::Web,
+        user.user.id,
+        shared::models::TokenType::Web,
         None,
         Some(chrono::Utc::now() + chrono::Duration::try_days(7).unwrap()),
         None,
@@ -1265,30 +1053,10 @@ pub mod test {
       .unwrap();
 
       TestUser {
-        user,
+        user: user.user.clone(),
         token,
-        github_name: github_name.to_string(),
+        github_name: user.github_name.clone(),
       }
-    }
-
-    pub fn db(&self) -> Database {
-      self.ephemeral_database.database.clone().unwrap()
-    }
-
-    pub fn buckets(&self) -> Buckets {
-      self.buckets.clone()
-    }
-
-    pub fn license_store(&self) -> LicenseStore {
-      self.license_store.clone()
-    }
-
-    pub fn registry_url(&self) -> Url {
-      Url::parse("http://jsr-tests.test").unwrap()
-    }
-
-    pub fn npm_url(&self) -> Url {
-      Url::parse("http://npm.jsr-tests.test").unwrap()
     }
 
     pub fn http(&'_ mut self) -> TestHttpClient<'_, '_> {
@@ -1304,6 +1072,84 @@ pub mod test {
         auth: None,
       }
     }
+  }
+
+  /// Publishes `tarball_data` as `@scope/foo@1.2.3` and returns the finished
+  /// publishing task.
+  pub async fn process_tarball_setup(
+    t: &TestSetup,
+    tarball_data: Bytes,
+  ) -> PublishingTask {
+    let package_name = PackageName::try_from("foo").unwrap();
+    let version = Version::try_from("1.2.3").unwrap();
+    process_tarball_setup2(t, tarball_data, &package_name, &version, false)
+      .await
+  }
+
+  /// Publishes `tarball_data` as the given version the way the upload
+  /// endpoint does: a publishing task row, the tarball in the publishing
+  /// bucket, then the publish run through the api's task dispatch.
+  pub async fn process_tarball_setup2(
+    t: &TestSetup,
+    tarball_data: Bytes,
+    package_name: &PackageName,
+    version: &Version,
+    jsonc: bool,
+  ) -> PublishingTask {
+    let scope_name = "scope".try_into().unwrap();
+
+    let res = t
+      .db()
+      .create_package(&scope_name, package_name)
+      .await
+      .unwrap();
+    assert!(
+      matches!(res, CreatePackageResult::Ok(_))
+        || matches!(res, CreatePackageResult::AlreadyExists)
+    );
+
+    let CreatePublishingTaskResult::Created(task) = t
+      .db()
+      .create_publishing_task(NewPublishingTask {
+        user_id: Some(t.user1.user.id),
+        package_scope: &scope_name,
+        package_name,
+        package_version: version,
+        config_file: &PackagePath::try_from(format!(
+          "/jsr.json{}",
+          if jsonc { "c" } else { "" }
+        ))
+        .unwrap(),
+      })
+      .await
+      .unwrap()
+    else {
+      unreachable!()
+    };
+
+    let tarball_path = bucket_tarball_path(task.0.id);
+    t.buckets
+      .publishing_bucket
+      .upload(
+        tarball_path.into(),
+        UploadTaskBody::Bytes(tarball_data),
+        S3UploadOptions {
+          content_type: Some("application/x-tar".into()),
+          cache_control: None,
+          gzip_encoded: true,
+        },
+      )
+      .await
+      .unwrap();
+
+    t.task_dispatch.publish(task.0.id).await.unwrap();
+
+    t.db()
+      .get_publishing_task(task.0.id)
+      .await
+      .unwrap()
+      .unwrap()
+      .0
   }
 
   pub struct TestHttpClient<'s, 't> {
@@ -1460,7 +1306,7 @@ pub mod test {
     async fn expect_ok_no_content(&mut self);
 
     #[track_caller]
-    async fn expect_err(&mut self, status: StatusCode) -> ApiErrorStruct {
+    async fn expect_err(&mut self, status: StatusCode) -> ErrorStruct {
       self.expect_json(status).await
     }
 
@@ -1469,8 +1315,8 @@ pub mod test {
       &mut self,
       status: StatusCode,
       code: &str,
-    ) -> ApiErrorStruct {
-      let err: ApiErrorStruct = self.expect_json(status).await;
+    ) -> ErrorStruct {
+      let err: ErrorStruct = self.expect_json(status).await;
       assert_eq!(err.code, code, "{}", err.message);
       err
     }

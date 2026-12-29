@@ -2,8 +2,6 @@
 
 use crate::RegistryUrl;
 use crate::api::ApiError;
-use crate::db::*;
-use crate::external::cloudflare::Turnstile;
 use crate::iam::ReqIamExt;
 use crate::router::RequestExt;
 use crate::util::ApiResult;
@@ -15,6 +13,9 @@ use hyper::Response;
 use hyper::StatusCode;
 use hyper::header;
 use oauth2::{AccessToken, RedirectUrl, RefreshToken, StandardRevocableToken};
+use shared::db::*;
+use shared::external::cloudflare::Turnstile;
+use shared::models::*;
 use std::borrow::Cow;
 use tracing::Span;
 use tracing::instrument;
@@ -84,7 +85,7 @@ async fn turnstile_token(
   )
 }
 
-#[instrument(name = "POST /login/:service", skip(req), err, fields(redirect))]
+#[instrument(name = "POST /login/:service", skip(req), fields(redirect))]
 pub async fn login_handler(
   mut req: Request<Body>,
 ) -> ApiResult<Response<Body>> {
@@ -160,12 +161,7 @@ pub async fn login_handler(
   )
 }
 
-#[instrument(
-  name = "GET /login/callback/:service",
-  skip(req),
-  err,
-  fields(state)
-)]
+#[instrument(name = "GET /login/callback/:service", skip(req), fields(state))]
 pub async fn login_callback_handler(
   req: Request<Body>,
 ) -> ApiResult<Response<Body>> {
@@ -260,7 +256,7 @@ pub async fn login_callback_handler(
   Ok(res)
 }
 
-#[instrument(name = "GET /logout", skip(req), err, fields(redirect))]
+#[instrument(name = "GET /logout", skip(req), fields(redirect))]
 pub async fn logout_handler(req: Request<Body>) -> ApiResult<Response<Body>> {
   let mut redirect_url = req
     .query("redirect")
@@ -283,7 +279,7 @@ pub async fn logout_handler(req: Request<Body>) -> ApiResult<Response<Body>> {
   )
 }
 
-#[instrument(name = "GET /connect/:service", skip(req), err, fields(redirect))]
+#[instrument(name = "GET /connect/:service", skip(req), fields(redirect))]
 pub async fn connect_handler(req: Request<Body>) -> ApiResult<Response<Body>> {
   let service = service_param(&req)?;
 
@@ -358,12 +354,7 @@ pub async fn connect_handler(req: Request<Body>) -> ApiResult<Response<Body>> {
   )
 }
 
-#[instrument(
-  name = "GET /connect/callback/:service",
-  skip(req),
-  err,
-  fields(state)
-)]
+#[instrument(name = "GET /connect/callback/:service", skip(req), fields(state))]
 pub async fn connect_callback_handler(
   req: Request<Body>,
 ) -> ApiResult<Response<Body>> {
@@ -461,7 +452,7 @@ pub async fn connect_callback_handler(
   Ok(res)
 }
 
-#[instrument(name = "GET /disconnect/:service", skip(req), err, fields(state))]
+#[instrument(name = "GET /disconnect/:service", skip(req), fields(state))]
 pub async fn disconnect_handler(
   req: Request<Body>,
 ) -> ApiResult<Response<Body>> {
@@ -536,9 +527,9 @@ pub async fn disconnect_handler(
 #[cfg(test)]
 mod tests {
   use crate::api::ApiFullUser;
-  use crate::db::NewOauthState;
   use hyper::StatusCode;
   use serde_json::json;
+  use shared::models::NewOauthState;
 
   //use super::*;
   use crate::util::test::{ApiResultExt, TestSetup};

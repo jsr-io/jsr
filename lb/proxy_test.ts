@@ -1291,3 +1291,53 @@ Deno.test("proxyToBackend never serves an authenticated caller a viewer-specific
     (globalThis as any).caches = { default: undefined };
   }
 });
+
+Deno.test("proxyToBackend leaves auth headers to a backend that sets them", async () => {
+  const cache = createFakeCache();
+  (globalThis as any).caches = { default: cache };
+
+  const backend = {
+    fetch: () =>
+      Promise.resolve(
+        new Response("x", {
+          headers: { "Cache-Control": "public, max-age=31536000, immutable" },
+        }),
+      ),
+  };
+
+  try {
+    const request = new Request("https://jsr.io/assets/a-123.js", {
+      headers: { Cookie: "token=abc" },
+    });
+    const response = await proxyToBackend(
+      request,
+      backend,
+      undefined,
+      undefined,
+      true,
+    );
+
+    assertEquals(
+      response.headers.get("Cache-Control"),
+      "public, max-age=31536000, immutable",
+    );
+    assertEquals(response.headers.get("Vary"), null);
+    assertEquals(cache.putCalls.length, 0);
+  } finally {
+    (globalThis as any).caches = { default: undefined };
+  }
+});
+
+Deno.test("proxyToBackend still marks non-cacheable requests private for such a backend", async () => {
+  const backend = {
+    fetch: () => Promise.resolve(new Response("x")),
+  };
+  const response = await proxyToBackend(
+    new Request("https://jsr.io/login"),
+    backend,
+    undefined,
+    undefined,
+    true,
+  );
+  assertEquals(response.headers.get("Cache-Control"), "private, no-store");
+});
