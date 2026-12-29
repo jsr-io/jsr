@@ -1,5 +1,6 @@
 // Copyright 2024 the JSR authors. All rights reserved. MIT license.
 terraform {
+  required_version = ">= 1.17.1"
   backend "gcs" {
     # gsutil mb -p deno-registry3-staging -l us-central1 -b on gs://deno-registry3-staging-terraform
     bucket = "${var.gcp_project}-terraform"

@@ -9,7 +9,7 @@ on:
   merge_group:
 
 env:
-  TERRAFORM_VERSION: "1.9.8"
+  TERRAFORM_VERSION: "1.17.1"
 
 # Read-only by default; the jobs that need more declare their own block.
 permissions:
