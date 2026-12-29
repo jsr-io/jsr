@@ -74,7 +74,7 @@ export declare function createAdd(): Add;
 //# sourceMappingURL=main.d.ts.map
 
 == /_dist/main.d.ts.map ==
-{"version":3,"file":"main.d.ts","sources":["../main.ts"],"names":[],"mappings":"AAAA,SAAS,KAAK,OAAO,IAAI,oBAAmB;AAC5C,cAAc,OAAO,IAAI,oBAAmB;AAC5C,+BAA8B;AAC9B,YAAO,KAAU,GAAG,kBAAiB;AACrC,SAAc,GAAG,oBAAmB;AAEpC,OAAO,iBAAS,aAAa"}
+{"version":3,"file":"main.d.ts","names":[],"sources":["../main.ts"],"mappings":"AAAA,cAAc,OAAO,YAAY;AACjC,cAAc,OAAO,YAAY;AACjC,mBAAmB;AACnB,iBAAiB,SAAS;AAC1B,SAAc,WAAW;AAEzB,OAAO,iBAAS,aAAa"}
 
 == /adder.d.ts ==
 export interface Adder {
@@ -118,7 +118,7 @@ export function createAdd() {
 //# sourceMappingURL=main.js.map
 
 == /main.js.map ==
-{"version":3,"file":"main.js","sources":["./main.ts"],"names":[],"mappings":"AAIA,SAAS,GAAG,QAAa,WAAW;AAEpC,OAAO,SAAS;EACd,OAAO;AACT"}
+{"version":3,"file":"main.js","names":[],"sources":["./main.ts"],"mappings":"AAIA,SAAS,WAAgB;AAEzB,OAAO,SAAS,YAAiB;EAC/B,OAAO;AACT"}
 
 == /main.ts ==
 export { type Add as Add2 } from "./foo.js";

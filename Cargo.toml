@@ -24,11 +24,11 @@ clap = { version = "4", default-features = false, features = [
     "suggestions",
 ] }
 crc32fast = "1.3.2"
-deno_ast = { version = "0.54.0", features = ["view", "visit"] }
+deno_ast = { version = "0.53.0", features = ["transpiling", "visit"] }
 # sync with frontend/deno.json
-deno_doc = { version = "=0.213.0", features = ["comrak"] }
+deno_doc = { version = "=0.210.0", features = ["comrak"] }
 deno_error = "0.7.0"
-deno_graph = "=0.113.0"
+deno_graph = "=0.111.1"
 deno_semver = "0.10.1"
 dotenvy = "0.15.7"
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
@@ -102,3 +102,7 @@ tokio = { git = "https://github.com/guybedford/tokio", rev = "7227f2d72739c3bc98
 tokio-macros = { git = "https://github.com/guybedford/tokio", rev = "7227f2d72739c3bc9821074cc704e7582be92907" }
 # https://github.com/briansmith/ring/pull/2877
 ring = { git = "https://github.com/guybedford/ring", rev = "a1930ce8d9b8006e5060eda14cacf7cf6f7401c1" }
+# oxc port: denoland/deno_ast#331, denoland/deno_graph#638, denoland/deno_doc#803
+deno_ast = { git = "https://github.com/nathanwhit/deno_ast", branch = "oxc-port" }
+deno_graph = { git = "https://github.com/nathanwhit/deno_graph", branch = "oxc-port" }
+deno_doc = { git = "https://github.com/nathanwhit/deno_doc", branch = "oxc-port" }

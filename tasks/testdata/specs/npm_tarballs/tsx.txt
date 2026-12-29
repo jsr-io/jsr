@@ -27,7 +27,7 @@ export declare function App(props: {
 //# sourceMappingURL=mod.d.ts.map
 
 == /_dist/mod.d.ts.map ==
-{"version":3,"file":"mod.d.ts","sources":["../mod.tsx"],"names":[],"mappings":"AAEA,OAAO,iBAAS,IAAI;EAAS,MAAM,MAAM;CAAE,GAAG,OAAO"}
+{"version":3,"file":"mod.d.ts","names":[],"sources":["../mod.tsx"],"mappings":"AAEA,OAAO,iBAAS,IAAI,OAAO;EAAE;AAAa"}
 
 == /helper.js ==
 export function helper(name) {
@@ -36,7 +36,7 @@ export function helper(name) {
 //# sourceMappingURL=helper.js.map
 
 == /helper.js.map ==
-{"version":3,"file":"helper.js","sources":["./helper.ts"],"names":[],"mappings":"AAAA,OAAO,SAAS,OAAO,IAAY;EACjC,OAAO,CAAC,MAAM,EAAE,MAAM;AACxB"}
+{"version":3,"file":"helper.js","names":[],"sources":["./helper.ts"],"mappings":"AAAA,OAAO,SAAS,OAAO,MAAsB;EAC3C,OAAO,SAAS;AAClB"}
 
 == /helper.ts ==
 export function helper(name: string): string {
@@ -55,12 +55,12 @@ export function helper(name: string): string {
 == /mod.js ==
 import { helper } from "./helper.js";
 export function App(props) {
-  return /*#__PURE__*/ React.createElement("div", null, helper(props.name));
+  return /* @__PURE__ */ React.createElement("div", null, helper(props.name));
 }
 //# sourceMappingURL=mod.js.map
 
 == /mod.js.map ==
-{"version":3,"file":"mod.js","sources":["./mod.tsx"],"names":[],"mappings":"AAAA,SAAS,MAAM,sBAAsB;AAErC,OAAO,SAAS,IAAI,KAAuB;EACzC,qBAAO,oBAAC,aAAK,OAAO,MAAM,IAAI;AAChC"}
+{"version":3,"file":"mod.js","names":[],"sources":["./mod.tsx"],"mappings":"AAAA,SAAS,cAAc;AAEvB,OAAO,SAAS,IAAI,OAAkC;EACpD,OAAO,oCAAC,aAAK,OAAO,MAAM,IAAI,CAAO;AACvC"}
 
 == /mod.tsx ==
 import { helper } from "./helper.js";

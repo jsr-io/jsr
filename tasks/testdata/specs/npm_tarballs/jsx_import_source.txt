@@ -23,11 +23,13 @@ export function App(): unknown {
 
 # output
 == /_dist/mod.d.ts ==
-/** @jsxImportSource preact */ /** @jsxImportSourceTypes @types/react */ export declare function App(): unknown;
+/** @jsxImportSource preact */
+/** @jsxImportSourceTypes @types/react */
+export declare function App(): unknown;
 //# sourceMappingURL=mod.d.ts.map
 
 == /_dist/mod.d.ts.map ==
-{"version":3,"file":"mod.d.ts","sources":["../mod.tsx"],"names":[],"mappings":"AAAA,4BAAwC,GACxC,uCAAmD,GAEnD,OAAO,iBAAS,OAAO,OAAO"}
+{"version":3,"file":"mod.d.ts","names":[],"sources":["../mod.tsx"],"mappings":";;AAGA,OAAO,iBAAS"}
 
 == /jsr.json ==
 {
@@ -40,15 +42,15 @@ export function App(): unknown {
 
 == /mod.js ==
 import { jsx as _jsx } from "preact/jsx-runtime";
-/** @jsxImportSource preact */ /** @jsxImportSourceTypes @types/react */ export function App() {
-  return /*#__PURE__*/ _jsx("div", {
-    children: "hello"
-  });
+/** @jsxImportSource preact */
+/** @jsxImportSourceTypes @types/react */
+export function App() {
+  return /* @__PURE__ */ _jsx("div", { children: "hello" });
 }
 //# sourceMappingURL=mod.js.map
 
 == /mod.js.map ==
-{"version":3,"file":"mod.js","sources":["./mod.tsx"],"names":[],"mappings":";AAAA,4BAAwC,GACxC,uCAAmD,GAEnD,OAAO,SAAS;EACd,qBAAO,KAAC;cAAI;;AACd"}
+{"version":3,"file":"mod.js","names":[],"sources":["./mod.tsx"],"mappings":";;;AAGA,OAAO,SAAS,MAAe;EAC7B,OAAO,qBAAC,OAAD,YAAK,QAAU;AACxB"}
 
 == /mod.tsx ==
 /** @jsxImportSource preact */

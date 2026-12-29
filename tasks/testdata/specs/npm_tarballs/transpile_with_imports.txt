@@ -21,14 +21,14 @@ export declare function add(a: number, b: number): number;
 //# sourceMappingURL=bar.d.ts.map
 
 == /_dist/bar.d.ts.map ==
-{"version":3,"file":"bar.d.ts","sources":["../bar.ts"],"names":[],"mappings":"AAAA,OAAO,iBAAS,IAAI,GAAG,MAAM,EAAE,GAAG,MAAM,GAAG,MAAM"}
+{"version":3,"file":"bar.d.ts","names":[],"sources":["../bar.ts"],"mappings":"AAAA,OAAO,iBAAS,IAAI,WAAW"}
 
 == /_dist/foo.d.ts ==
 export { add } from "./bar.js";
 //# sourceMappingURL=foo.d.ts.map
 
 == /_dist/foo.d.ts.map ==
-{"version":3,"file":"foo.d.ts","sources":["../foo.ts"],"names":[],"mappings":"AAAA,SAAS,GAAG,mBAAmB"}
+{"version":3,"file":"foo.d.ts","names":[],"sources":["../foo.ts"],"mappings":"AAAA,SAAS,WAAW"}
 
 == /bar.js ==
 export function add(a, b) {
@@ -37,7 +37,7 @@ export function add(a, b) {
 //# sourceMappingURL=bar.js.map
 
 == /bar.js.map ==
-{"version":3,"file":"bar.js","sources":["./bar.ts"],"names":[],"mappings":"AAAA,OAAO,SAAS,IAAI,CAAS,EAAE,CAAS;EACtC,OAAO,IAAI;AACb"}
+{"version":3,"file":"bar.js","names":[],"sources":["./bar.ts"],"mappings":"AAAA,OAAO,SAAS,IAAI,GAAW,GAAmB;EAChD,OAAO,IAAI;AACb"}
 
 == /bar.ts ==
 export function add(a: number, b: number): number {
@@ -49,7 +49,7 @@ export { add } from "./bar.js";
 //# sourceMappingURL=foo.js.map
 
 == /foo.js.map ==
-{"version":3,"file":"foo.js","sources":["./foo.ts"],"names":[],"mappings":"AAAA,SAAS,GAAG,mBAAmB"}
+{"version":3,"file":"foo.js","names":[],"sources":["./foo.ts"],"mappings":"AAAA,SAAS,WAAW"}
 
 == /foo.ts ==
 export { add } from "./bar.js";

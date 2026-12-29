@@ -9,10 +9,12 @@ use deno_ast::SourceTextInfo;
 use deno_ast::TextChange;
 use deno_ast::TranspileOptions;
 use deno_ast::apply_text_changes;
-use deno_ast::swc::ecma_visit::VisitWith;
+use deno_ast::oxc::allocator::Allocator;
+use deno_ast::oxc::ast_visit::Visit;
 use deno_graph::JsModule;
 use deno_graph::ModuleGraph;
 use deno_graph::ModuleSpecifier;
+use deno_graph::Position;
 use deno_graph::PositionRange;
 use deno_graph::Resolution;
 use deno_graph::analysis::DependencyDescriptor;
@@ -30,6 +32,8 @@ use indexmap::IndexMap;
 use serde::Serialize;
 use sha2::Digest;
 
+use crate::emit::JSX_IMPORT_SOURCE_PRAGMA;
+use crate::emit::rewrite_jsx_import_source_comments;
 use crate::emit::transpile_to_dts;
 use crate::emit::transpile_to_js;
 use crate::import_transform::ImportMetaResolveCollector;
@@ -454,7 +458,8 @@ impl Emitter<'_> {
     js: &JsModule,
     kind: RewriteKind,
   ) -> Result<Vec<u8>, anyhow::Error> {
-    let parsed_source = parse(self.parser, js)?;
+    let allocator = Allocator::default();
+    let parsed_source = parse(&allocator, self.parser, js)?;
     let module_info = ParserModuleAnalyzer::module_info(&parsed_source);
     let rewritten = rewrite_specifiers(
       &parsed_source,
@@ -472,10 +477,31 @@ impl Emitter<'_> {
   ) -> Result<(Vec<u8>, Option<Vec<u8>>), anyhow::Error> {
     match output {
       Output::Js(_) | Output::JsMap(_) => {
-        let parsed_source = parse(self.parser, js)?;
+        let allocator = Allocator::default();
+        let mut parsed_source = parse(&allocator, self.parser, js)?;
+        // Comments are emitted from the source text, and the JSX transform
+        // reads the import source from it, so rewrite the `@jsxImportSource`
+        // pragmas in the text and parse it again if needed.
+        if js.source.text.contains(JSX_IMPORT_SOURCE_PRAGMA)
+          && let Some(text) = rewrite_jsx_import_source_comments(
+            &parsed_source.program().comments,
+            &js.source.text,
+          )
+        {
+          parsed_source = self.parser.parse_program(
+            &allocator,
+            ParseOptions {
+              specifier: &js.specifier,
+              source: text.into(),
+              media_type: js.media_type,
+              scope_analysis: false,
+            },
+          )?;
+        }
         let source_target = self.source_rewrites.get(&js.specifier).unwrap();
         transpile_to_js(
-          &parsed_source,
+          &allocator,
+          &mut parsed_source,
           self.specifier_rewriter(js, source_target),
           source_target,
           self.transpile_options,
@@ -487,7 +513,6 @@ impl Emitter<'_> {
           self.declaration_rewrites.get(&js.specifier).unwrap();
         transpile_to_dts(
           &js.specifier,
-          &js.source.text,
           js.fast_check_module().unwrap(),
           self.specifier_rewriter(js, declaration_target),
           declaration_target,
@@ -499,16 +524,20 @@ impl Emitter<'_> {
   }
 }
 
-fn parse(
+fn parse<'a>(
+  allocator: &'a Allocator,
   parser: &dyn EsParser,
   js: &JsModule,
-) -> Result<ParsedSource, anyhow::Error> {
-  Ok(parser.parse_program(ParseOptions {
-    specifier: &js.specifier,
-    source: js.source.text.clone(),
-    media_type: js.media_type,
-    scope_analysis: false,
-  })?)
+) -> Result<ParsedSource<'a>, anyhow::Error> {
+  Ok(parser.parse_program(
+    allocator,
+    ParseOptions {
+      specifier: &js.specifier,
+      source: js.source.text.clone(),
+      media_type: js.media_type,
+      scope_analysis: false,
+    },
+  )?)
 }
 
 /// Rejects archive paths that could escape the extraction root.
@@ -558,19 +587,11 @@ fn rewrite_specifiers(
   let source_text_info: &SourceTextInfo = parsed_source.text_info_lazy();
   let mut text_changes = vec![];
 
-  let file_start_pos = source_text_info.range().start;
-
   let add_text_change = |text_changes: &mut Vec<TextChange>,
                          new_specifier: String,
                          range: &PositionRange| {
-    let mut start = range
-      .start
-      .as_source_pos(source_text_info)
-      .as_byte_index(file_start_pos);
-    let mut end = range
-      .end
-      .as_source_pos(source_text_info)
-      .as_byte_index(file_start_pos);
+    let mut start = position_to_byte_index(source_text_info, range.start);
+    let mut end = position_to_byte_index(source_text_info, range.end);
 
     let to_be_replaced = &source_text_info.text_str()[start..end];
     if to_be_replaced.starts_with('\'')
@@ -618,12 +639,10 @@ fn rewrite_specifiers(
             parts.first()
             && let Some(new_text) = rewrite_template_prefix(prefix)
           {
-            let start = desc
-              .argument_range
-              .start
-              .as_source_pos(source_text_info)
-              .as_byte_index(file_start_pos)
-              + 1;
+            let start = position_to_byte_index(
+              source_text_info,
+              desc.argument_range.start,
+            ) + 1;
             let end = start + prefix.len();
             if source_text_info.text_str().get(start..end) == Some(prefix) {
               text_changes.push(TextChange {
@@ -655,22 +674,20 @@ fn rewrite_specifiers(
             // Type reference comments in JS are a Deno specific concept, and
             // are thus not relevant for the tarball. We remove them.
 
-            let start_pos = source_text_info.range().start;
-            let start = specifier.range.start.as_source_pos(source_text_info);
-            let start = source_text_info.line_and_column_index(start);
+            let start =
+              position_to_byte_index(source_text_info, specifier.range.start);
+            let line_index = source_text_info.line_index(start);
 
-            let line_start = source_text_info.line_start(start.line_index);
-            let line_end = source_text_info.line_end(start.line_index);
-            let line_text = source_text_info.line_text(start.line_index);
+            let line_start = source_text_info.line_start(line_index);
+            let line_end = source_text_info.line_end(line_index);
 
-            let before = line_text[..start.column_index].to_string();
+            let before = &source_text_info.text_str()[line_start..start];
 
             let index = before.rfind("///").expect("should have ///");
             let comment_start = line_start + index;
             let comment_end = line_end;
 
-            let range = comment_start.as_byte_index(start_pos)
-              ..comment_end.as_byte_index(start_pos);
+            let range = comment_start..comment_end;
 
             text_changes.push(TextChange {
               new_text: "".to_string(),
@@ -715,12 +732,11 @@ fn rewrite_specifiers(
 
   if matches!(kind, RewriteKind::Source) {
     let mut collector = ImportMetaResolveCollector::default();
-    parsed_source.program_ref().visit_with(&mut collector);
+    collector.visit_program(parsed_source.program());
     for (range, specifier) in collector.specifiers {
       if let Some(new_text) = specifier_rewriter.rewrite_unanalyzed(&specifier)
       {
         // the range includes the quotes
-        let range = range.as_byte_range(file_start_pos);
         text_changes.push(TextChange {
           new_text,
           range: range.start + 1..range.end - 1,
@@ -730,6 +746,24 @@ fn rewrite_specifiers(
   }
 
   apply_text_changes(source_text_info.text_str(), text_changes)
+}
+
+/// Converts a deno_graph position (a zero-based line and UTF-16 column) to a
+/// byte index into the text.
+fn position_to_byte_index(
+  text_info: &SourceTextInfo,
+  position: Position,
+) -> usize {
+  let line_start = text_info.line_start(position.line);
+  let line_text = &text_info.text_str()[line_start..];
+  let mut utf16_count = 0;
+  for (byte_index, c) in line_text.char_indices() {
+    if utf16_count >= position.character || c == '\n' {
+      return line_start + byte_index;
+    }
+    utf16_count += c.len_utf16();
+  }
+  text_info.text_str().len()
 }
 
 pub fn create_npm_dependencies<'a>(

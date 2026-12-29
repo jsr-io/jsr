@@ -224,8 +224,7 @@ pub async fn setup_tracing(
 
   let base_filter = EnvFilter::builder()
     .with_default_directive(DEFAULT_LOG_LEVEL_FILTER.into())
-    .from_env_lossy()
-    .add_directive("swc_ecma_codegen=off".parse().unwrap());
+    .from_env_lossy();
   let default_filter_directive = base_filter.to_string();
   let (filter, reload_handle) = reload::Layer::new(base_filter);
   #[cfg(not(target_arch = "wasm32"))]

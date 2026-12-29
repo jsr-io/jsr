@@ -1792,7 +1792,7 @@ mod tests {
     assert_eq!(error.code, "graphError");
     assert_eq!(
       error.message,
-      "failed to build module graph: SyntaxError: Expression expected\n  |\n1 | const invalidTypeScript = ;\n  |                           ~\n    at file:///mod.ts:1:27"
+      "failed to build module graph: SyntaxError: Unexpected token\n  |\n1 | const invalidTypeScript = ;\n  |                           ~\n    at file:///mod.ts:1:27"
     );
   }
 
@@ -1806,7 +1806,7 @@ mod tests {
     assert_eq!(error.code, "graphError");
     assert_eq!(
       error.message,
-      "failed to build module graph: SyntaxError: Expression expected\n  |\n1 | +\n  |  ~\n    at file:///mod.ts:1:2"
+      "failed to build module graph: SyntaxError: Unexpected token\n  |\n1 | +\n  |  ~\n    at file:///mod.ts:1:2"
     );
   }
 
@@ -1828,7 +1828,7 @@ mod tests {
     assert_eq!(error.code, "graphError");
     assert_eq!(
       error.message,
-      "failed to build module graph: SyntaxError: Expression expected\n  |\n1 | const invalidJavaScript = ;\n  |                           ~\n    at file:///other.js:1:27"
+      "failed to build module graph: SyntaxError: Unexpected token\n  |\n1 | const invalidJavaScript = ;\n  |                           ~\n    at file:///other.js:1:27"
     );
   }
 
@@ -1842,7 +1842,7 @@ mod tests {
     assert_eq!(error.code, "graphError");
     assert_eq!(
       error.message,
-      "failed to build module graph: SyntaxError: Unexpected character '�'\n  |\n2 | ��\n  | ~\n    at file:///mod.ts:2:1"
+      "failed to build module graph: SyntaxError: File appears to be binary.\n  |\n2 | ��\n  | ~\n    at file:///mod.ts:2:1"
     );
   }
 
