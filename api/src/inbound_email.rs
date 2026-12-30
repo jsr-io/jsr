@@ -370,20 +370,7 @@ pub async fn ingest(
     let auth_results = ctx
       .trusted_authserv_id
       .and_then(|trusted| email.trusted_auth_results(trusted));
-    let mut auth_headers = email.headers.iter().filter(|header| {
-      header.name.eq_ignore_ascii_case("Authentication-Results")
-    });
-    let first_authserv_id = auth_headers.next().and_then(|header| {
-      strip_comments(&header.value)
-        .split(';')
-        .next()
-        .map(str::trim)
-        .map(str::to_owned)
-    });
     tracing::info!(
-      auth_results_headers =
-        first_authserv_id.is_some() as usize + auth_headers.count(),
-      first_authserv_id,
       spf = auth_results
         .as_deref()
         .and_then(|r| method_result(r, "spf")),
