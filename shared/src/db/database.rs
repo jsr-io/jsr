@@ -639,11 +639,19 @@ impl Database {
       }
     }
 
-    // Transfer tickets, ticket_messages, and audit_logs to service account,
-    // rather than nulling them: a ticket without a creator must have a
-    // reporter email (tickets_reporter_xor), which a deleted user's ticket lacks.
+    // Transfer tickets, ticket_messages, ticket_events, and audit_logs to the
+    // service account, rather than nulling them: a ticket without a creator
+    // must have a reporter email (tickets_reporter_xor), which a deleted user's
+    // ticket lacks.
     query(
       r#"UPDATE ticket_messages SET author = $1 WHERE author = $2"#,
+      &[&service_account_id, &id],
+    )
+    .execute(&tx)
+    .await?;
+
+    query(
+      r#"UPDATE ticket_events SET actor = $1 WHERE actor = $2"#,
       &[&service_account_id, &id],
     )
     .execute(&tx)
@@ -4723,46 +4731,39 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
     Ok(full)
   }
 
-  #[instrument(name = "Database::get_ticket_audit_logs", skip(self), err)]
-  pub async fn get_ticket_audit_logs(
+  #[instrument(name = "Database::get_ticket_events", skip(self), err)]
+  pub async fn get_ticket_events(
     &self,
     ticket_id: Uuid,
-  ) -> Result<Vec<(AuditLog, UserPublic)>> {
-    let mut conn = self.pool.get().await?;
-    let tx = conn.transaction().await?;
-
-    let audit_logs = query(
+  ) -> Result<Vec<(TicketEvent, UserPublic)>> {
+    query(
       concatcp!(
         "SELECT
           ",
-        AUDIT_LOG_SELECT_JOINED,
+        TICKET_EVENT_SELECT_JOINED,
         ",
           ",
         USER_PUBLIC_SELECT_JOINED,
         "
         FROM
-          audit_logs
-        LEFT JOIN
-          users ON audit_logs.actor_id = users.id
+          ticket_events
+        INNER JOIN
+          users ON ticket_events.actor = users.id
         WHERE
-          audit_logs.meta::text LIKE $1
-        ORDER BY audit_logs.created_at DESC"
+          ticket_events.ticket_id = $1
+        ORDER BY ticket_events.created_at ASC"
       ),
-      &[&format!("%\"ticket_id\": \"{}\"%", ticket_id)],
+      &[&ticket_id],
     )
     .map(|r| {
-      let audit_log = AuditLog::from_row_prefixed(r, "audit_log_")?;
+      let event = TicketEvent::from_row_prefixed(r, "event_")?;
 
       let user = UserPublic::from_row_prefixed(r, "user_")?;
 
-      Ok((audit_log, user))
+      Ok((event, user))
     })
-    .fetch_all(&tx)
-    .await?;
-
-    tx.commit().await?;
-
-    Ok(audit_logs)
+    .fetch_all(&self.pool)
+    .await
   }
 
   /// Appends a message written through the web UI by a signed-in account.
@@ -4909,6 +4910,9 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
       return Ok(None);
     }
 
+    ticket_event(&tx, ticket_id, &user_id, TicketEventKind::Claimed, None)
+      .await?;
+
     let full = Self::load_full_ticket(&tx, ticket_id).await?;
 
     tx.commit().await?;
@@ -4949,6 +4953,15 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
       "ticket_id": ticket_id,
       "status": status,
       }),
+    )
+    .await?;
+
+    ticket_event(
+      &tx,
+      ticket_id,
+      staff_id,
+      TicketEventKind::StatusChange,
+      Some(status),
     )
     .await?;
 
@@ -5150,6 +5163,25 @@ async fn insert_inbound_email_message(
 
   Ok(true)
 }
+
+/// Records an entry in a ticket's timeline.
+async fn ticket_event(
+  tx: &Transaction<'_>,
+  ticket_id: Uuid,
+  actor: &Uuid,
+  kind: TicketEventKind,
+  status: Option<TicketStatus>,
+) -> Result<()> {
+  query(
+    r#"INSERT INTO ticket_events (ticket_id, actor, kind, status) VALUES ($1, $2, $3, $4)"#,
+    &[&ticket_id, actor, &kind, &status],
+  )
+  .execute(tx)
+  .await?;
+
+  Ok(())
+}
+
 async fn audit_log(
   tx: &Transaction<'_>,
   actor_id: &Uuid,
