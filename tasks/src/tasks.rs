@@ -349,14 +349,21 @@ pub async fn npm_tarball_build(
     return Ok(());
   };
 
-  let attempts = db
+  let attempts = match db
     .record_npm_tarball_build_failure(
       &job.scope,
       &job.name,
       &job.version,
       NPM_TARBALL_REVISION as i32,
     )
-    .await?;
+    .await
+  {
+    Ok(attempts) => attempts,
+    Err(record_err) => {
+      error!("recording npm tarball build failure: {}", record_err);
+      return Err(err);
+    }
+  };
   if attempts >= MAX_NPM_TARBALL_BUILD_ATTEMPTS {
     error!(
       "npm tarball build for @{}/{}@{} failed after {} attempts, giving up: {}",
