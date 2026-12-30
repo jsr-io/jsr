@@ -1936,10 +1936,8 @@ mod tests {
     dist.remove("shasum");
     dist.remove("integrity");
 
-    let tarball_url = format!(
-      "http://npm.jsr-tests.test/~/{}/@jsr/scope__foo/1.2.3.tgz",
-      NPM_TARBALL_REVISION
-    );
+    let tarball_url =
+      "http://npm.jsr-tests.test/@jsr/scope__foo/-/scope__foo-1.2.3.tgz";
     assert_eq!(
       json,
       serde_json::json!({
@@ -1962,15 +1960,9 @@ mod tests {
       })
     );
 
-    let res_url =
-      format!("~/{}/@jsr/scope__foo/1.2.3.tgz", NPM_TARBALL_REVISION);
+    let res_url = "@jsr/scope__foo/-/scope__foo-1.2.3.tgz";
 
-    let response = t
-      .buckets
-      .npm_bucket
-      .bucket
-      .get_object(res_url.as_str())
-      .await;
+    let response = t.buckets.npm_bucket.bucket.get_object(res_url).await;
     assert_eq!(response.status(), 200);
     assert_eq!(
       response.headers()["content-type"],

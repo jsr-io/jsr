@@ -449,11 +449,20 @@ pub async fn npm_tarball_build(
     )
     .await?;
 
-  cache_purge
-    .purge(shared::s3_paths::npm_version_manifest_purge_urls(
-      &npm_url, &job.scope, &job.name,
-    ))
-    .await;
+  // Since tarballs moved to the npm path layout, a rebuild overwrites the
+  // version's tarball object in place, so the tarball URL must be purged
+  // from the CDN cache along with the manifest.
+  let mut purge_urls = shared::s3_paths::npm_version_manifest_purge_urls(
+    &npm_url, &job.scope, &job.name,
+  );
+  purge_urls.extend(shared::s3_paths::npm_tarball_purge_urls(
+    &npm_url,
+    &job.scope,
+    &job.name,
+    &job.version,
+    NPM_TARBALL_REVISION,
+  ));
+  cache_purge.purge(purge_urls).await;
 
   Ok(())
 }
