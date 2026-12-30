@@ -83,7 +83,7 @@ fn check_ticket_access(
 
   let iam = req.iam();
   let current_user = iam.check_current_user_access()?;
-  let staff = iam.check_staff_access().is_ok();
+  let staff = iam.check_admin_access().is_ok();
   if ticket.creator == Some(current_user.id) || staff {
     return Ok(TicketAccess::User { staff });
   }

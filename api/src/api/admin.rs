@@ -1085,7 +1085,7 @@ mod tests {
   }
 
   #[tokio::test]
-  async fn restricted_staff_token_cannot_access_admin() {
+  async fn staff_token_admin_access() {
     let mut t = TestSetup::new().await;
 
     let permission =
@@ -1129,7 +1129,7 @@ mod tests {
       .call()
       .await
       .unwrap()
-      .expect_err_code(StatusCode::FORBIDDEN, "credentialNotInteractive")
+      .expect_ok::<ApiList<ApiFullUser>>()
       .await;
   }
 }

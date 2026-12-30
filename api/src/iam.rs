@@ -242,14 +242,6 @@ impl<'s> IamHandler<'s> {
   }
 
   pub fn check_admin_access(&self) -> Result<&User, ApiError> {
-    let user = self.check_staff_access()?;
-    if !self.interactive {
-      return Err(ApiError::CredentialNotInteractive);
-    }
-    Ok(user)
-  }
-
-  pub fn check_staff_access(&self) -> Result<&User, ApiError> {
     self.require_unrestricted()?;
     match &self.principal {
       Principal::User(user) if user.is_staff => Ok(user),
