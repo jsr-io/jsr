@@ -9,7 +9,7 @@ codebase and users curious about how the system works.
 jsr.io is composed of four main components:
 
 1. **API** — a Rust backend that handles all business logic, deployed as a
-   Cloudflare Worker, with background tasks on Cloud Run
+   Cloudflare Worker, with background tasks on a second one
 2. **Frontend** — a Fresh (Deno + Preact) server-rendered web application,
    bundled and deployed as a Cloudflare Worker
 3. **Load Balancer** — a Cloudflare Worker that routes requests
@@ -278,8 +278,8 @@ database — they live in R2.
 
 Migrations are in `shared/migrations/` and applied by `registry_api setup`
 (`shared/src/db/migrate.rs`), which the deploy runs from CI before the new
-version serves. CI takes the binary from the API image; a local
-`terraform apply` runs `target/release/registry_api`, so build it first with
+version serves. CI builds `target/release/registry_api` in the `api-setup` job;
+a local `terraform apply` runs the same path, so build it first with
 `cargo build --release -p registry_api`. Its output can hold database values, so
 it goes to the private `<project>-setup-logs` R2 bucket, kept for 30 days. If
 the upload fails, a local apply keeps it in `terraform/api-setup.log`; in CI it
@@ -386,29 +386,24 @@ with a search-only API key directly from the browser for instant results.
 The indices, their settings (searchable attributes, faceting, ranking), and the
 scoped API keys (one write key for the API, search-only keys for the frontend)
 are provisioned declaratively via the Algolia Terraform provider
-(`terraform/
-algolia.tf`). The reindex tools only push documents and inherit
+(`terraform/algolia.tf`). The reindex tools only push documents and inherit
 those settings through the atomic index swap.
 
 ## Infrastructure
 
-Infrastructure is managed with Terraform across two configurations:
-
-- `terraform/` — main infrastructure (the Workers, Hyperdrive, Queues, Cloud
-  Run, Cloud SQL, R2 buckets, secrets)
-- `terraform_infra/` — CI/CD setup (GitHub Actions OIDC, Artifact Registry,
-  service accounts)
+Infrastructure is managed with Terraform in `terraform/` (the Workers,
+Hyperdrive, Queues, Cloud SQL, R2 buckets, Cloudflare DNS, Algolia, Turnstile,
+and GitHub Actions OIDC).
 
 ### Production Deployment
 
 - **API**: Cloudflare Worker (wasm), reaching Cloud SQL through Hyperdrive
 - **API background tasks**: the Tasks Worker, from Cloudflare Queues and Cron
-  Triggers. The Cloud Run services (`registry-api`, `registry-api-tasks`) and
-  the Cloud Tasks queues are still deployed, but the worker no longer uses them.
+  Triggers.
 - **Frontend**: Cloudflare Worker (Fresh build, Workers Assets binding)
 - **Database**: Google Cloud SQL (PostgreSQL, high availability)
 - **Job queues**: Cloudflare Queues (publishing, npm tarball builds, emails)
-- **Analytics**: BigQuery (download metrics)
+- **Analytics**: Cloudflare Workers Analytics Engine (download metrics)
 - **Tracing**: Workers Observability
 - **Email**: Postmark
 - **CDN/Edge**: Cloudflare (Worker + R2 + Cache)

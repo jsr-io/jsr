@@ -68,6 +68,7 @@ macro_rules! sort_by {
 /// new publish for the same version arrives.
 pub const STALE_PUBLISHING_TASK_SECS: i64 = 30 * 60;
 pub const ABANDON_PUBLISHING_TASK_SECS: i64 = 24 * 60 * 60;
+pub const MAX_PUBLISHING_TASK_CRASHES: i32 = 3;
 
 #[derive(Clone)]
 pub struct Database {
@@ -1865,15 +1866,32 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
     &self,
     scope: &ScopeName,
     name: &PackageName,
-  ) -> Result<Vec<PackageVersionForResolution>> {
-    query_as::<PackageVersionForResolution>(
-      r#"SELECT package_versions.version, package_versions.exports
+  ) -> Result<Vec<Version>> {
+    query_scalar(
+      r#"SELECT version
       FROM package_versions
-      WHERE package_versions.scope = $1 AND package_versions.name = $2
-      ORDER BY package_versions.version DESC"#,
+      WHERE scope = $1 AND name = $2
+      ORDER BY version DESC"#,
       &[&scope, &name],
     )
     .fetch_all(&self.pool)
+    .await
+  }
+
+  #[instrument(name = "Database::get_package_version_exports", skip(self), err)]
+  pub async fn get_package_version_exports(
+    &self,
+    scope: &ScopeName,
+    name: &PackageName,
+    version: &Version,
+  ) -> Result<Option<ExportsMap>> {
+    query_scalar(
+      r#"SELECT exports
+      FROM package_versions
+      WHERE scope = $1 AND name = $2 AND version = $3"#,
+      &[&scope, &name, &version],
+    )
+    .fetch_optional(&self.pool)
     .await
   }
 
@@ -3181,12 +3199,19 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
     let task = query_as::<PublishingTask>(
       concatcp!(
         "UPDATE publishing_tasks
-      SET status = $1, error = $2
+      SET status = $1, error = $2,
+        processing_crashes = CASE WHEN $5 THEN 0 ELSE processing_crashes END
       WHERE id = $3 AND status = $4
       RETURNING ",
         PUBLISHING_TASK_SELECT
       ),
-      &[&new_status, &new_error, &id, &prev_status],
+      &[
+        &new_status,
+        &new_error,
+        &id,
+        &prev_status,
+        &staff_id.is_some(),
+      ],
     )
     .fetch_one(&tx)
     .await?;
@@ -3220,6 +3245,7 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
     &self,
     stale_after_seconds: i64,
     abandon_after_seconds: i64,
+    max_crashes: i32,
   ) -> Result<StalePublishingTasks> {
     let mut conn = self.pool.get().await?;
     let tx = conn.transaction().await?;
@@ -3240,8 +3266,26 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
     .fetch_all(&tx)
     .await?;
 
+    let crash_error = PublishingTaskError {
+      code: "internalError".to_string(),
+      message: "the registry repeatedly crashed while processing this publish, which usually means the package is too large to process; please report the problem at https://github.com/jsr-io/jsr/issues".to_string(),
+    };
+    let crashed: Vec<Uuid> = query_scalar(
+      r#"UPDATE publishing_tasks
+      SET status = 'failure', error = $3,
+        processing_crashes = processing_crashes + 1
+      WHERE status = 'processing'
+        AND updated_at < now() - ($1::bigint * interval '1 second')
+        AND processing_crashes + 1 >= $2
+      RETURNING id"#,
+      &[&stale_after_seconds, &max_crashes, &crash_error],
+    )
+    .fetch_all(&tx)
+    .await?;
+
     let claimed = query_scalar(r#"UPDATE publishing_tasks
       SET status = CASE WHEN status = 'processing' THEN 'pending' ELSE status END,
+        processing_crashes = processing_crashes + CASE WHEN status = 'processing' THEN 1 ELSE 0 END,
         updated_at = now()
       WHERE id IN (
         SELECT id FROM publishing_tasks
@@ -3257,7 +3301,11 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
 
     tx.commit().await?;
 
-    Ok(StalePublishingTasks { claimed, abandoned })
+    Ok(StalePublishingTasks {
+      claimed,
+      abandoned,
+      crashed,
+    })
   }
 
   #[cfg(test)]
@@ -5041,6 +5089,7 @@ pub enum CreatePackageResult {
 pub struct StalePublishingTasks {
   pub claimed: Vec<Uuid>,
   pub abandoned: Vec<Uuid>,
+  pub crashed: Vec<Uuid>,
 }
 
 #[derive(Debug)]

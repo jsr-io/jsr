@@ -249,7 +249,13 @@ async function handleFrontendRoute(
   isBot: boolean,
   ctx?: ExecutionCtx,
 ): Promise<Response> {
-  const response = await proxyToBackend(request, env.FRONTEND, undefined, ctx);
+  const response = await proxyToBackend(
+    request,
+    env.FRONTEND,
+    undefined,
+    ctx,
+    true,
+  );
 
   setSecurityHeaders(response, FRONTEND);
   setDebugHeaders(response, {

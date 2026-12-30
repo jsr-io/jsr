@@ -78,7 +78,8 @@ pub fn transpile_to_js(
 /// Emits the declarations of a module, returning the code and, if
 /// `source_maps` is set, its source map.
 pub fn transpile_to_dts(
-  source: &ParsedSource,
+  specifier: &Url,
+  source_text: &str,
   fast_check_module: &FastCheckTypeModule,
   specifier_rewriter: SpecifierRewriter,
   target_specifier: &Url,
@@ -95,9 +96,8 @@ pub fn transpile_to_dts(
     remove_comments: false,
   };
 
-  let file_name =
-    relative_import_specifier(target_specifier, source.specifier());
-  let source_map = SourceMap::single(file_name, source.text().to_string());
+  let file_name = relative_import_specifier(target_specifier, specifier);
+  let source_map = SourceMap::single(file_name, source_text.to_string());
 
   let comments = dts.comments.as_single_threaded();
   rewrite_jsx_import_source_comments(&comments);

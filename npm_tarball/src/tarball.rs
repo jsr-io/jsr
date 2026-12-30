@@ -470,9 +470,9 @@ impl Emitter<'_> {
     js: &JsModule,
     output: &Output,
   ) -> Result<(Vec<u8>, Option<Vec<u8>>), anyhow::Error> {
-    let parsed_source = parse(self.parser, js)?;
     match output {
       Output::Js(_) | Output::JsMap(_) => {
+        let parsed_source = parse(self.parser, js)?;
         let source_target = self.source_rewrites.get(&js.specifier).unwrap();
         transpile_to_js(
           &parsed_source,
@@ -486,7 +486,8 @@ impl Emitter<'_> {
         let declaration_target =
           self.declaration_rewrites.get(&js.specifier).unwrap();
         transpile_to_dts(
-          &parsed_source,
+          &js.specifier,
+          &js.source.text,
           js.fast_check_module().unwrap(),
           self.specifier_rewriter(js, declaration_target),
           declaration_target,
