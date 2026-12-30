@@ -38,6 +38,7 @@ use shared::PublishQueue;
 use shared::RegistryUrl;
 use shared::db::ABANDON_PUBLISHING_TASK_SECS;
 use shared::db::Database;
+use shared::db::MAX_NPM_TARBALL_BUILD_ATTEMPTS;
 use shared::db::MAX_PUBLISHING_TASK_CRASHES;
 use shared::db::STALE_PUBLISHING_TASK_SECS;
 use shared::emails;
@@ -335,6 +336,39 @@ pub struct NpmTarballBuildJob {
 )]
 pub async fn npm_tarball_build(
   job: NpmTarballBuildJob,
+  db: &Database,
+  buckets: Buckets,
+  registry_url: Url,
+  npm_url: Url,
+  cache_purge: CachePurge,
+) -> TaskResult<()> {
+  let Err(err) =
+    build_npm_tarball(&job, db, buckets, registry_url, npm_url, cache_purge)
+      .await
+  else {
+    return Ok(());
+  };
+
+  let attempts = db
+    .record_npm_tarball_build_failure(
+      &job.scope,
+      &job.name,
+      &job.version,
+      NPM_TARBALL_REVISION as i32,
+    )
+    .await?;
+  if attempts >= MAX_NPM_TARBALL_BUILD_ATTEMPTS {
+    error!(
+      "npm tarball build for @{}/{}@{} failed after {} attempts, giving up: {}",
+      job.scope, job.name, job.version, attempts, err
+    );
+    return Ok(());
+  }
+  Err(err)
+}
+
+async fn build_npm_tarball(
+  job: &NpmTarballBuildJob,
   db: &Database,
   buckets: Buckets,
   registry_url: Url,
