@@ -3879,7 +3879,7 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
         FROM npm_tarballs
         WHERE npm_tarballs.scope = package_versions.scope AND npm_tarballs.name = package_versions.name AND npm_tarballs.version = package_versions.version AND npm_tarballs.revision = $1
       )
-      ORDER BY created_at ASC
+      ORDER BY random()
       LIMIT 1000
       "#, &[&current_revision])
       .map(|r| {
