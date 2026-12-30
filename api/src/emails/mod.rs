@@ -3,12 +3,10 @@ use std::borrow::Cow;
 use std::sync::OnceLock;
 
 use handlebars::Handlebars;
-use handlebars::RenderError;
-use postmark::Query;
-use postmark::reqwest::PostmarkClient;
 use serde::Serialize;
 
-use crate::ids::ScopeName;
+pub use shared::emails::*;
+use shared::ids::ScopeName;
 
 const BASE_TXT: &str = "base.txt";
 const BASE_HTML: &str = "base.html";
@@ -20,6 +18,10 @@ const SUPPORT_TICKET_CREATED_TXT: &str = "support_ticket_created.txt";
 const SUPPORT_TICKET_CREATED_HTML: &str = "support_ticket_created.html";
 const SUPPORT_TICKET_MESSAGE_TXT: &str = "support_ticket_message.txt";
 const SUPPORT_TICKET_MESSAGE_HTML: &str = "support_ticket_message.html";
+const SUPPORT_TICKET_AUTO_REPLY_TXT: &str = "support_ticket_auto_reply.txt";
+const SUPPORT_TICKET_AUTO_REPLY_HTML: &str = "support_ticket_auto_reply.html";
+const SUPPORT_TICKET_OUTREACH_TXT: &str = "support_ticket_outreach.txt";
+const SUPPORT_TICKET_OUTREACH_HTML: &str = "support_ticket_outreach.html";
 
 #[derive(Debug, Serialize)]
 #[serde(untagged)]
@@ -44,6 +46,7 @@ pub enum EmailArgs<'a> {
   SupportTicketCreated {
     name: Cow<'a, str>,
     ticket_id: Cow<'a, str>,
+    ticket_number: Cow<'a, str>,
     registry_url: Cow<'a, str>,
     registry_name: Cow<'a, str>,
     support_email: Cow<'a, str>,
@@ -51,6 +54,32 @@ pub enum EmailArgs<'a> {
   SupportTicketMessage {
     name: Cow<'a, str>,
     ticket_id: Cow<'a, str>,
+    ticket_number: Cow<'a, str>,
+    content: Cow<'a, str>,
+    registry_url: Cow<'a, str>,
+    registry_name: Cow<'a, str>,
+    support_email: Cow<'a, str>,
+  },
+  /// Sent back to whoever emailed support, acknowledging that their mail opened
+  /// a ticket and handing them the link that binds it to an account.
+  SupportTicketAutoReply {
+    /// The display name from the sender's `From` header, if it had one.
+    name: Option<Cow<'a, str>>,
+    ticket_number: Cow<'a, str>,
+    original_subject: Cow<'a, str>,
+    claim_url: Cow<'a, str>,
+    registry_url: Cow<'a, str>,
+    registry_name: Cow<'a, str>,
+    support_email: Cow<'a, str>,
+  },
+  /// Sent to a user when staff open a ticket addressed to them. Unlike the
+  /// other ticket emails it is not a reply to anything, so it introduces the
+  /// conversation rather than announcing a new message on it.
+  SupportTicketOutreach {
+    name: Cow<'a, str>,
+    ticket_id: Cow<'a, str>,
+    ticket_number: Cow<'a, str>,
+    subject: Cow<'a, str>,
     content: Cow<'a, str>,
     registry_url: Cow<'a, str>,
     registry_name: Cow<'a, str>,
@@ -59,7 +88,33 @@ pub enum EmailArgs<'a> {
 }
 
 impl EmailArgs<'_> {
-  pub fn subject(&self) -> String {
+  fn text_template_filename(&self) -> &'static str {
+    match self {
+      EmailArgs::ScopeInvite { .. } => SCOPE_INVITE_TXT,
+      EmailArgs::PersonalAccessToken { .. } => PERSONAL_ACCESS_TOKEN_TXT,
+      EmailArgs::SupportTicketCreated { .. } => SUPPORT_TICKET_CREATED_TXT,
+      EmailArgs::SupportTicketMessage { .. } => SUPPORT_TICKET_MESSAGE_TXT,
+      EmailArgs::SupportTicketAutoReply { .. } => SUPPORT_TICKET_AUTO_REPLY_TXT,
+      EmailArgs::SupportTicketOutreach { .. } => SUPPORT_TICKET_OUTREACH_TXT,
+    }
+  }
+
+  fn html_template_filename(&self) -> &'static str {
+    match self {
+      EmailArgs::ScopeInvite { .. } => SCOPE_INVITE_HTML,
+      EmailArgs::PersonalAccessToken { .. } => PERSONAL_ACCESS_TOKEN_HTML,
+      EmailArgs::SupportTicketCreated { .. } => SUPPORT_TICKET_CREATED_HTML,
+      EmailArgs::SupportTicketMessage { .. } => SUPPORT_TICKET_MESSAGE_HTML,
+      EmailArgs::SupportTicketAutoReply { .. } => {
+        SUPPORT_TICKET_AUTO_REPLY_HTML
+      }
+      EmailArgs::SupportTicketOutreach { .. } => SUPPORT_TICKET_OUTREACH_HTML,
+    }
+  }
+}
+
+impl Email for EmailArgs<'_> {
+  fn subject(&self) -> String {
     match self {
       EmailArgs::ScopeInvite {
         scope,
@@ -71,29 +126,44 @@ impl EmailArgs<'_> {
       EmailArgs::PersonalAccessToken { registry_name, .. } => {
         format!("A new personal access token was created on {registry_name}")
       }
-      EmailArgs::SupportTicketCreated { ticket_id, .. }
-      | EmailArgs::SupportTicketMessage { ticket_id, .. } => {
-        format!("Support request {ticket_id}")
+      // The ticket number goes in the subject of every ticket email so that a
+      // reply which arrives with no usable threading headers can still be
+      // matched back to its ticket. See `api/src/api/hooks.rs`.
+      EmailArgs::SupportTicketCreated { ticket_number, .. }
+      | EmailArgs::SupportTicketMessage { ticket_number, .. } => {
+        format!("[{ticket_number}] Support request")
+      }
+      EmailArgs::SupportTicketAutoReply {
+        ticket_number,
+        original_subject,
+        ..
+      } => {
+        // Keep the reporter's own subject so the exchange still reads as one
+        // thread in their mail client, without stacking up `Re:` prefixes.
+        let subject = original_subject
+          .trim()
+          .strip_prefix("Re:")
+          .unwrap_or(original_subject)
+          .trim();
+        format!("[{ticket_number}] Re: {subject}")
+      }
+      EmailArgs::SupportTicketOutreach {
+        ticket_number,
+        subject,
+        ..
+      } => {
+        format!("[{ticket_number}] {}", subject.trim())
       }
     }
   }
 
-  pub fn text_template_filename(&self) -> &'static str {
-    match self {
-      EmailArgs::ScopeInvite { .. } => SCOPE_INVITE_TXT,
-      EmailArgs::PersonalAccessToken { .. } => PERSONAL_ACCESS_TOKEN_TXT,
-      EmailArgs::SupportTicketCreated { .. } => SUPPORT_TICKET_CREATED_TXT,
-      EmailArgs::SupportTicketMessage { .. } => SUPPORT_TICKET_MESSAGE_TXT,
-    }
-  }
-
-  pub fn html_template_filename(&self) -> &'static str {
-    match self {
-      EmailArgs::ScopeInvite { .. } => SCOPE_INVITE_HTML,
-      EmailArgs::PersonalAccessToken { .. } => PERSONAL_ACCESS_TOKEN_HTML,
-      EmailArgs::SupportTicketCreated { .. } => SUPPORT_TICKET_CREATED_HTML,
-      EmailArgs::SupportTicketMessage { .. } => SUPPORT_TICKET_MESSAGE_HTML,
-    }
+  fn render(&self) -> Result<EmailContent, anyhow::Error> {
+    static TEMPLATE_ENGINE: OnceLock<Handlebars<'static>> = OnceLock::new();
+    let hbs = TEMPLATE_ENGINE.get_or_init(|| init_handlebars().unwrap());
+    Ok(EmailContent {
+      text: hbs.render(self.text_template_filename(), self)?,
+      html: hbs.render(self.html_template_filename(), self)?,
+    })
   }
 }
 
@@ -141,76 +211,24 @@ fn init_handlebars()
     SUPPORT_TICKET_MESSAGE_HTML,
     include_str!("./templates/support_ticket_message.html.hbs"),
   )?;
+  t.register_template_string(
+    SUPPORT_TICKET_AUTO_REPLY_TXT,
+    include_str!("./templates/support_ticket_auto_reply.txt.hbs"),
+  )?;
+  t.register_template_string(
+    SUPPORT_TICKET_AUTO_REPLY_HTML,
+    include_str!("./templates/support_ticket_auto_reply.html.hbs"),
+  )?;
+  t.register_template_string(
+    SUPPORT_TICKET_OUTREACH_TXT,
+    include_str!("./templates/support_ticket_outreach.txt.hbs"),
+  )?;
+  t.register_template_string(
+    SUPPORT_TICKET_OUTREACH_HTML,
+    include_str!("./templates/support_ticket_outreach.html.hbs"),
+  )?;
 
   t.set_strict_mode(true);
 
   Ok(t)
-}
-
-#[derive(Debug)]
-pub struct EmailContent {
-  pub text: String,
-  pub html: String,
-}
-
-pub fn email_content(args: EmailArgs) -> Result<EmailContent, RenderError> {
-  static TEMPLATE_ENGINE: OnceLock<Handlebars<'static>> = OnceLock::new();
-  let hbs = TEMPLATE_ENGINE.get_or_init(|| init_handlebars().unwrap());
-
-  let text_filename = args.text_template_filename();
-  let html_filename = args.html_template_filename();
-
-  let text = hbs.render(text_filename, &args)?;
-  let html = hbs.render(html_filename, &args)?;
-
-  Ok(EmailContent { text, html })
-}
-
-#[derive(Debug)]
-pub struct EmailSender {
-  postmark: PostmarkClient,
-  pub from: String,
-  pub from_name: String,
-}
-
-impl EmailSender {
-  pub fn new(
-    postmark: PostmarkClient,
-    from: String,
-    from_name: String,
-  ) -> Self {
-    Self {
-      postmark,
-      from,
-      from_name,
-    }
-  }
-
-  pub async fn send(
-    &self,
-    to: String,
-    args: EmailArgs<'_>,
-  ) -> Result<(), anyhow::Error> {
-    let subject = args.subject();
-    let content = email_content(args)?;
-    let req = postmark::api::email::SendEmailRequest::builder()
-      .from(format!("{} <{}>", self.from_name, self.from))
-      .to(to)
-      .subject(subject)
-      .body(postmark::api::Body::HtmlAndText {
-        html: content.html,
-        text: content.text,
-      })
-      .build();
-    let resp = req.execute(&self.postmark).await?;
-    if resp.error_code != 0 {
-      Err(anyhow::anyhow!(
-        "Postmark error {}: {}",
-        resp.error_code,
-        resp.message
-      ))
-    } else {
-      Ok(())
-    }
-  }
 }

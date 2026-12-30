@@ -1,14 +1,18 @@
 // Copyright 2024 the JSR authors. All rights reserved. MIT license.
 use std::borrow::Cow;
 
-use crate::db::*;
-use crate::docs::GeneratedDocsContent;
-use crate::ids::PackageName;
-use crate::ids::PackagePath;
-use crate::ids::ScopeDescription;
-use crate::ids::ScopeName;
-use crate::ids::Version;
 use crate::provenance::ProvenanceBundle;
+
+use shared::docs::GeneratedDocsContent;
+use shared::ids::PackageName;
+use shared::ids::PackagePath;
+use shared::ids::ScopeDescription;
+use shared::ids::ScopeName;
+use shared::ids::Version;
+use shared::models::*;
+
+pub use shared::api::*;
+
 use chrono::DateTime;
 use chrono::Utc;
 use serde::Deserialize;
@@ -168,8 +172,9 @@ pub struct ApiFullUser {
   pub gitlab_id: Option<i64>,
   pub is_blocked: bool,
   pub is_staff: bool,
+  pub deletion_hold: bool,
   pub scope_usage: i32,
-  pub scope_limit: i32,
+  pub scope_limit: Option<i32>,
   pub invite_count: u64,
   pub newer_ticket_messages_count: u64,
 }
@@ -187,6 +192,7 @@ impl From<User> for ApiFullUser {
       gitlab_id: user.gitlab_id,
       is_blocked: user.is_blocked,
       is_staff: user.is_staff,
+      deletion_hold: user.deletion_hold,
       scope_usage: user.scope_usage as i32,
       scope_limit: user.scope_limit,
       invite_count: user.invite_count as u64,
@@ -346,106 +352,6 @@ impl From<(ScopeInvite, UserPublic, UserPublic)> for ApiScopeInvite {
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ApiPackageScore {
-  pub has_readme: bool,
-  pub has_readme_examples: bool,
-  pub all_entrypoints_docs: bool,
-  pub percentage_documented_symbols: f32,
-  pub all_fast_check: bool,
-  pub has_provenance: bool,
-
-  // package wide
-  pub has_description: bool,
-  pub at_least_one_runtime_compatible: bool,
-  pub multiple_runtimes_compatible: bool,
-
-  pub total: u32,
-}
-
-impl ApiPackageScore {
-  pub const MAX_SCORE: u32 = 17;
-
-  pub fn score_percentage(&self) -> u32 {
-    u32::min((self.total * 100) / Self::MAX_SCORE, 100)
-  }
-}
-
-impl From<(&PackageVersionMeta, &Package)> for ApiPackageScore {
-  fn from((meta, package): (&PackageVersionMeta, &Package)) -> Self {
-    let mut score = 0;
-
-    if meta.has_readme {
-      score += 2;
-    }
-
-    if meta.has_readme_examples {
-      score += 1;
-    }
-
-    if meta.all_entrypoints_docs {
-      score += 1;
-    }
-
-    if meta.has_provenance {
-      score += 1;
-    }
-
-    // You only need to document 80% of your symbols to get all the points.
-    score += ((meta.percentage_documented_symbols / 0.8).min(1.0) * 5.0).floor()
-      as u32;
-
-    if meta.all_fast_check {
-      score += 5;
-    }
-
-    // package wide
-
-    if !package.description.is_empty() {
-      score += 1;
-    }
-
-    let mut compatible_runtimes_count = 0;
-    if package.runtime_compat.deno.is_some_and(|compat| compat) {
-      compatible_runtimes_count += 1;
-    }
-    if package.runtime_compat.bun.is_some_and(|compat| compat) {
-      compatible_runtimes_count += 1;
-    }
-    if package.runtime_compat.node.is_some_and(|compat| compat) {
-      compatible_runtimes_count += 1;
-    }
-    if package.runtime_compat.browser.is_some_and(|compat| compat) {
-      compatible_runtimes_count += 1;
-    }
-    if package.runtime_compat.workerd.is_some_and(|compat| compat) {
-      compatible_runtimes_count += 1;
-    }
-
-    if compatible_runtimes_count >= 1 {
-      score += 1;
-    }
-
-    if compatible_runtimes_count >= 2 {
-      score += 1;
-    }
-
-    Self {
-      has_readme: meta.has_readme,
-      has_readme_examples: meta.has_readme_examples,
-      all_entrypoints_docs: meta.all_entrypoints_docs,
-      percentage_documented_symbols: meta.percentage_documented_symbols,
-      all_fast_check: meta.all_fast_check,
-      has_provenance: meta.has_provenance,
-      has_description: !package.description.is_empty(),
-      at_least_one_runtime_compatible: compatible_runtimes_count >= 1,
-      multiple_runtimes_compatible: compatible_runtimes_count >= 2,
-      total: score,
-    }
-  }
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct ApiPackage {
   pub scope: ScopeName,
   pub name: PackageName,
@@ -462,6 +368,9 @@ pub struct ApiPackage {
   pub when_featured: Option<DateTime<Utc>>,
   pub is_archived: bool,
   pub readme_source: ApiReadmeSource,
+  /// Symbols documented by the latest version, or `None` for packages whose
+  /// latest version predates the count being recorded.
+  pub symbol_count: Option<u32>,
 }
 
 impl From<PackageWithGitHubRepoAndMeta> for ApiPackage {
@@ -485,6 +394,12 @@ impl From<PackageWithGitHubRepoAndMeta> for ApiPackage {
         .latest_version
         .as_ref()
         .map(|_| score.score_percentage()),
+      // a package with no published version has no docs to count symbols in
+      symbol_count: if package.latest_version.is_some() {
+        meta.symbol_count
+      } else {
+        None
+      },
       latest_version: package.latest_version,
       when_featured: package.when_featured,
       is_archived: package.is_archived,
@@ -629,6 +544,9 @@ pub struct ApiPackageVersion {
   pub readme_path: Option<PackagePath>,
   pub updated_at: DateTime<Utc>,
   pub created_at: DateTime<Utc>,
+  /// Symbols documented by this specific version, or `None` for versions
+  /// published before the count was recorded.
+  pub symbol_count: Option<u32>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -684,6 +602,7 @@ impl From<PackageVersion> for ApiPackageVersion {
       readme_path: value.readme_path,
       updated_at: value.updated_at,
       created_at: value.created_at,
+      symbol_count: value.meta.symbol_count,
     }
   }
 }
@@ -702,6 +621,7 @@ impl From<PackageVersionWithNewerVersionsCount> for ApiPackageVersion {
       readme_path: value.readme_path,
       updated_at: value.updated_at,
       created_at: value.created_at,
+      symbol_count: value.meta.symbol_count,
     }
   }
 }
@@ -724,8 +644,24 @@ pub struct ApiSourceDirEntry {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "kind")]
 pub enum ApiSource {
-  Dir { entries: Vec<ApiSourceDirEntry> },
-  File { size: usize, view: Option<String> },
+  Dir {
+    entries: Vec<ApiSourceDirEntry>,
+  },
+  File {
+    size: usize,
+    content: Option<String>,
+    links: Vec<ApiSourceLink>,
+    /// Rendered HTML, present for markdown files.
+    rendered: Option<String>,
+    truncated: bool,
+  },
+}
+
+#[derive(Debug, Serialize, Deserialize, Eq, PartialEq)]
+pub struct ApiSourceLink {
+  pub start: usize,
+  pub end: usize,
+  pub href: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -780,6 +716,7 @@ impl From<(PackageVersion, Option<UserPublic>)> for ApiPackageVersionWithUser {
 pub struct ApiAdminUpdateUserRequest {
   pub is_staff: Option<bool>,
   pub is_blocked: Option<bool>,
+  pub deletion_hold: Option<bool>,
   pub scope_limit: Option<i32>,
 }
 
@@ -802,15 +739,51 @@ pub enum ApiUpdateScopeRequest {
   Description(Option<String>),
 }
 
-// `ApiStats`, `ApiStatsPackage`, `ApiStatsPackageVersion`, and `ApiMetrics` now
-// live in the shared, wasm-safe `jsr_types` crate so the workers-rs front serves
-// byte-identical JSON for the ported `GET /api/stats` and `GET /api/metrics`
-// endpoints. Re-exported here so existing `crate::api::types::*` paths keep
-// working.
-pub use jsr_types::api::ApiMetrics;
-pub use jsr_types::api::ApiStats;
-pub use jsr_types::api::ApiStatsPackage;
-pub use jsr_types::api::ApiStatsPackageVersion;
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApiStats {
+  pub newest: Vec<ApiStatsPackage>,
+  pub updated: Vec<ApiStatsPackageVersion>,
+  pub featured: Vec<ApiStatsPackage>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApiStatsPackage {
+  pub scope: ScopeName,
+  pub name: PackageName,
+  pub description: String,
+}
+
+impl From<StatsPackage> for ApiStatsPackage {
+  fn from(p: StatsPackage) -> Self {
+    Self {
+      scope: p.scope,
+      name: p.name,
+      description: p.description,
+    }
+  }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApiStatsPackageVersion {
+  pub scope: ScopeName,
+  pub package: PackageName,
+  pub version: Version,
+  pub description: String,
+}
+
+impl From<StatsPackageVersion> for ApiStatsPackageVersion {
+  fn from(v: StatsPackageVersion) -> Self {
+    Self {
+      scope: v.scope,
+      package: v.name,
+      version: v.version,
+      description: v.description,
+    }
+  }
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -877,11 +850,13 @@ impl From<DependencyKind> for ApiDependencyKind {
 }
 
 #[derive(Debug, Serialize, Deserialize, Eq, PartialEq, Hash)]
+#[serde(rename_all = "camelCase")]
 pub struct ApiDependency {
   pub kind: ApiDependencyKind,
   pub name: String,
   pub constraint: String,
   pub path: String,
+  pub fallback_url: Option<String>,
 }
 
 impl From<PackageVersionDependency> for ApiDependency {
@@ -891,6 +866,7 @@ impl From<PackageVersionDependency> for ApiDependency {
       name: dep.dependency_name,
       constraint: dep.dependency_constraint,
       path: dep.dependency_path,
+      fallback_url: dep.dependency_fallback_url,
     }
   }
 }
@@ -1048,12 +1024,80 @@ pub struct ApiPackageDownloadsRecentVersion {
   pub downloads: Vec<ApiDownloadDataPoint>,
 }
 
+/// Who wrote a ticket message, or opened the ticket. A ticket that arrived by
+/// email has only an address behind it until somebody claims it.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", tag = "kind")]
+pub enum ApiTicketActor {
+  User {
+    user: ApiUser,
+  },
+  #[serde(rename_all = "camelCase")]
+  Email {
+    name: Option<String>,
+    email: String,
+    /// Whether the sending domain passed SPF and DKIM. False means the address
+    /// is unproven and should be treated as such in the UI.
+    email_verified: bool,
+  },
+  /// JSR itself — the automatic acknowledgement sent when a ticket is opened by
+  /// email.
+  System,
+}
+
+impl
+  From<(
+    Option<UserPublic>,
+    Option<String>,
+    Option<String>,
+    Option<bool>,
+  )> for ApiTicketActor
+{
+  fn from(
+    (user, email, name, email_verified): (
+      Option<UserPublic>,
+      Option<String>,
+      Option<String>,
+      Option<bool>,
+    ),
+  ) -> Self {
+    match (user, email) {
+      (Some(user), _) => ApiTicketActor::User { user: user.into() },
+      (None, Some(email)) => ApiTicketActor::Email {
+        name,
+        email,
+        email_verified: email_verified.unwrap_or(false),
+      },
+      (None, None) => ApiTicketActor::System,
+    }
+  }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApiTicketAttachment {
+  pub id: Uuid,
+  pub filename: String,
+  pub content_type: String,
+  pub size_bytes: i32,
+}
+
+impl From<TicketAttachment> for ApiTicketAttachment {
+  fn from(value: TicketAttachment) -> Self {
+    Self {
+      id: value.id,
+      filename: value.filename,
+      content_type: value.content_type,
+      size_bytes: value.size_bytes,
+    }
+  }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", tag = "kind")]
 pub enum ApiTicketMessageOrAuditLog {
   Message {
-    message: TicketMessage,
-    user: UserPublic,
+    message: ApiTicketMessage,
   },
   #[serde(rename_all = "camelCase")]
   AuditLog {
@@ -1066,27 +1110,42 @@ pub enum ApiTicketMessageOrAuditLog {
 #[serde(rename_all = "camelCase")]
 pub struct ApiTicketOverview {
   pub id: Uuid,
+  pub ticket_number: String,
   pub kind: TicketKind,
-  pub creator: ApiUser,
+  pub reporter: ApiTicketActor,
+  /// The email subject an email-opened ticket arrived with. Null for tickets
+  /// opened through the web UI, whose title comes from `kind` and `meta`.
+  pub subject: Option<String>,
   pub meta: serde_json::Value,
-  pub closed: bool,
+  pub status: TicketStatus,
   pub events: Vec<ApiTicketMessageOrAuditLog>,
   pub updated_at: DateTime<Utc>,
   pub created_at: DateTime<Utc>,
 }
 
-impl From<(Ticket, User, Vec<ApiTicketMessageOrAuditLog>)>
-  for ApiTicketOverview
-{
-  fn from(
-    (value, user, events): (Ticket, User, Vec<ApiTicketMessageOrAuditLog>),
+impl ApiTicketOverview {
+  /// Builds the response for a particular viewer. See
+  /// [`ApiTicket::for_viewer`] for why this is not a `From` impl; the events
+  /// passed in must already have been filtered for that viewer.
+  pub fn new(
+    value: Ticket,
+    user: Option<User>,
+    events: Vec<ApiTicketMessageOrAuditLog>,
   ) -> Self {
     Self {
       id: value.id,
+      ticket_number: value.ticket_number,
       kind: value.kind,
-      creator: user.into(),
+      reporter: (
+        user.map(UserPublic::from),
+        value.reporter_email,
+        value.reporter_name,
+        Some(true),
+      )
+        .into(),
+      subject: value.subject,
       meta: value.meta,
-      closed: value.closed,
+      status: value.status,
       events,
       updated_at: value.updated_at,
       created_at: value.created_at,
@@ -1098,26 +1157,45 @@ impl From<(Ticket, User, Vec<ApiTicketMessageOrAuditLog>)>
 #[serde(rename_all = "camelCase")]
 pub struct ApiTicket {
   pub id: Uuid,
+  pub ticket_number: String,
   pub kind: TicketKind,
-  pub creator: ApiUser,
+  pub reporter: ApiTicketActor,
+  pub subject: Option<String>,
   pub meta: serde_json::Value,
-  pub closed: bool,
+  pub status: TicketStatus,
   pub messages: Vec<ApiTicketMessage>,
   pub updated_at: DateTime<Utc>,
   pub created_at: DateTime<Utc>,
 }
 
-impl From<(Ticket, User, Vec<(TicketMessage, UserPublic)>)> for ApiTicket {
-  fn from(
-    (value, user, messages): (Ticket, User, Vec<(TicketMessage, UserPublic)>),
-  ) -> Self {
+impl ApiTicket {
+  /// Builds the response for a particular viewer.
+  ///
+  /// Deliberately not a `From` impl. Staff notes live in the same message list
+  /// as the conversation, so every path that returns a ticket has to decide
+  /// whether the person reading is allowed to see them — and a conversion that
+  /// could be reached by `.into()` is one that will eventually be reached
+  /// without that decision being made.
+  pub fn for_viewer(full: FullTicket, viewer_is_staff: bool) -> Self {
+    let (value, user, messages) = full;
+    let messages = messages
+      .into_iter()
+      .filter(|(message, ..)| viewer_is_staff || !message.internal);
     Self {
       id: value.id,
+      ticket_number: value.ticket_number,
       kind: value.kind,
-      creator: user.into(),
+      reporter: (
+        user.map(UserPublic::from),
+        value.reporter_email,
+        value.reporter_name,
+        Some(true),
+      )
+        .into(),
+      subject: value.subject,
       meta: value.meta,
-      closed: value.closed,
-      messages: messages.into_iter().map(|message| message.into()).collect(),
+      status: value.status,
+      messages: messages.map(|message| message.into()).collect(),
       updated_at: value.updated_at,
       created_at: value.created_at,
     }
@@ -1127,17 +1205,33 @@ impl From<(Ticket, User, Vec<(TicketMessage, UserPublic)>)> for ApiTicket {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ApiTicketMessage {
-  pub author: ApiUser,
+  pub id: Uuid,
+  pub author: ApiTicketActor,
+  pub direction: TicketMessageDirection,
+  /// A note staff wrote to each other. Only ever present for a staff viewer —
+  /// see [`ApiTicket::for_viewer`].
+  pub internal: bool,
   pub message: String,
+  pub attachments: Vec<ApiTicketAttachment>,
   pub updated_at: DateTime<Utc>,
   pub created_at: DateTime<Utc>,
 }
 
-impl From<(TicketMessage, UserPublic)> for ApiTicketMessage {
-  fn from((value, user): (TicketMessage, UserPublic)) -> Self {
+impl From<FullTicketMessage> for ApiTicketMessage {
+  fn from((value, user, attachments): FullTicketMessage) -> Self {
     Self {
-      author: user.into(),
+      id: value.id,
+      author: (
+        user,
+        value.author_email,
+        value.author_name,
+        value.author_email_verified,
+      )
+        .into(),
+      direction: value.direction,
+      internal: value.internal,
       message: value.message,
+      attachments: attachments.into_iter().map(Into::into).collect(),
       updated_at: value.updated_at,
       created_at: value.created_at,
     }
@@ -1147,7 +1241,19 @@ impl From<(TicketMessage, UserPublic)> for ApiTicketMessage {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ApiAdminUpdateTicketRequest {
-  pub closed: Option<bool>,
+  pub status: Option<TicketStatus>,
+}
+
+/// Opens a `staff_outreach` ticket addressed to a user.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApiAdminNewOutreachTicketRequest {
+  pub subject: String,
+  pub message: String,
+  /// Structured context for what the conversation is about, such as the scope
+  /// or package it concerns. Shown on the ticket page.
+  #[serde(default)]
+  pub meta: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

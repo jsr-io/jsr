@@ -1,10 +1,13 @@
 // Copyright 2024 the JSR authors. All rights reserved. MIT license.
 import { HttpError, RouteConfig } from "fresh";
-import type { SourceDirEntry } from "../../utils/api_types.ts";
+import type { SourceDirEntry, SourceLink } from "../../utils/api_types.ts";
 import { define } from "../../util.ts";
 import { packageDataWithSource } from "../../utils/data.ts";
 import { PackageNav, Params } from "./(_components)/PackageNav.tsx";
 import { PackageHeader } from "./(_components)/PackageHeader.tsx";
+import TbAlertTriangle from "tb-icons/TbAlertTriangle";
+import TbCheck from "tb-icons/TbCheck";
+import TbCopy from "tb-icons/TbCopy";
 import TbFileOff from "tb-icons/TbFileOff";
 import TbFolder from "tb-icons/TbFolder";
 import TbFolderOpen from "tb-icons/TbFolderOpen";
@@ -12,6 +15,10 @@ import TbSourceCode from "tb-icons/TbSourceCode";
 import { ListDisplay } from "../../components/List.tsx";
 import { scopeIAM } from "../../utils/iam.ts";
 import { format as formatBytes } from "@std/fmt/bytes";
+import {
+  highlightSourceLines,
+  sourceLanguage,
+} from "../../utils/source_highlight.ts";
 
 export default define.page<typeof handler>(function PackagePage(
   { data, params, state },
@@ -20,6 +27,17 @@ export default define.page<typeof handler>(function PackagePage(
 
   const sourceRoot =
     `/@${params.scope}/${params.package}/${data.selectedVersion.version}`;
+
+  const rendered =
+    (data.source?.source.kind === "file" && data.source.source.rendered) ||
+    null;
+  const showPreview = rendered !== null && !data.showCode;
+  const truncatedSize =
+    data.source?.source.kind === "file" && data.source.source.truncated
+      ? data.source.source.size
+      : null;
+  const selfPath = sourceRoot +
+    (data.sourcePath === "/" ? "" : data.sourcePath);
 
   return (
     <div class="mb-20">
@@ -47,6 +65,8 @@ export default define.page<typeof handler>(function PackagePage(
         versionCount={data.package.versionCount}
         dependencyCount={data.package.dependencyCount}
         dependentCount={data.package.dependentCount}
+        symbolCount={data.selectedVersion?.symbolCount ??
+          data.package.symbolCount}
         iam={iam}
         params={params as unknown as Params}
         latestVersion={data.package.latestVersion}
@@ -100,7 +120,45 @@ export default define.page<typeof handler>(function PackagePage(
                 );
               })}
             </div>
+            {rendered !== null && (
+              <div class="ml-auto flex items-center rounded-md ring-1 ring-jsr-cyan-100 dark:ring-jsr-cyan-900 overflow-hidden text-sm">
+                <a
+                  href={selfPath}
+                  class={`px-2.5 py-0.5 ${
+                    showPreview
+                      ? "bg-jsr-cyan-100 dark:bg-jsr-cyan-900 font-semibold"
+                      : "hover:bg-jsr-cyan-100/50 dark:hover:bg-jsr-cyan-900/50"
+                  }`}
+                >
+                  Preview
+                </a>
+                <a
+                  href={`${selfPath}?code`}
+                  class={`px-2.5 py-0.5 ${
+                    showPreview
+                      ? "hover:bg-jsr-cyan-100/50 dark:hover:bg-jsr-cyan-900/50"
+                      : "bg-jsr-cyan-100 dark:bg-jsr-cyan-900 font-semibold"
+                  }`}
+                >
+                  Code
+                </a>
+              </div>
+            )}
           </nav>
+
+          {truncatedSize !== null && (
+            <div
+              role="note"
+              class="flex items-center gap-2 px-5 py-2.5 text-sm bg-jsr-yellow-50 dark:bg-jsr-yellow-950 border-b border-jsr-yellow-200 dark:border-jsr-yellow-800 text-jsr-yellow-900 dark:text-jsr-yellow-100"
+            >
+              <TbAlertTriangle class="size-4 shrink-0" aria-hidden="true" />
+              <span>
+                This file is{" "}
+                {formatBytes(truncatedSize)}, too large to display in full. Only
+                the beginning is shown.
+              </span>
+            </div>
+          )}
 
           {data.source
             ? (
@@ -118,17 +176,23 @@ export default define.page<typeof handler>(function PackagePage(
                   </ListDisplay>
                 )
                 : (
-                  data.source.source.view
+                  showPreview
                     ? (
-                      <div class="ddoc">
+                      <div class="ddoc px-5 py-4">
                         <div
-                          class="markdown ddoc-full children:!bg-transparent"
+                          class="markdown"
                           // deno-lint-ignore react-no-danger
-                          dangerouslySetInnerHTML={{
-                            __html: data.source.source.view,
-                          }}
+                          dangerouslySetInnerHTML={{ __html: rendered }}
                         />
                       </div>
+                    )
+                    : typeof data.source.source.content === "string"
+                    ? (
+                      <SourceCode
+                        content={data.source.source.content}
+                        path={data.sourcePath}
+                        links={data.source.source.links ?? []}
+                      />
                     )
                     : (
                       <div class="flex items-center gap-2 px-5 py-4 text-secondary">
@@ -152,6 +216,47 @@ export default define.page<typeof handler>(function PackagePage(
     </div>
   );
 });
+
+function SourceCode(
+  { content, path, links }: {
+    content: string;
+    path: string;
+    links: SourceLink[];
+  },
+) {
+  const lines = highlightSourceLines(content, sourceLanguage(path), links);
+  let numbers = "";
+  let code = "";
+  for (let i = 0; i < lines.length; i++) {
+    const n = i + 1;
+    numbers += `<a href="#L${n}" class="no_color">${n}</a>`;
+    code += `<span id="L${n}">${lines[i]}</span>`;
+  }
+  const html =
+    `<div class="lineNumbers">${numbers}</div><div class="grow overflow-x-auto"><div class="w-max lineNumbersHighlight">${code}</div></div>`;
+
+  const codeElement = (
+    <code
+      class="flex! gap-2"
+      // deno-lint-ignore react-no-danger
+      dangerouslySetInnerHTML={{ __html: html }}
+    />
+  );
+
+  return (
+    <div class="ddoc">
+      <div class="markdown ddoc-full children:!bg-transparent">
+        <pre class="highlight">
+          {codeElement}
+          <button type="button" class="copyButton" data-copy={content}>
+            <TbCopy class="copy size-[15px]" aria-hidden="true" />
+            <TbCheck class="check size-[15px]" aria-hidden="true" />
+          </button>
+        </pre>
+      </div>
+    </div>
+  );
+}
 
 function DirEntry({ entry }: { entry: SourceDirEntry }) {
   return (
@@ -235,6 +340,7 @@ export const handler = define.handlers({
         source,
         sourcePath,
         member: scopeMember,
+        showCode: ctx.url.searchParams.has("code"),
       },
       headers: { ...(ctx.params.version ? { "X-Robots-Tag": "noindex" } : {}) },
     };

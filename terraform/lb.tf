@@ -15,15 +15,13 @@ resource "cloudflare_workers_script" "jsr_lb" {
     logs = {
       enabled            = true
       invocation_logs    = false
-      head_sampling_rate = 0.01
-      persist            = false
-      destinations       = [var.cloudflare_otlp_logs_destination]
+      head_sampling_rate = 1
+      persist            = true
     }
     traces = {
       enabled            = true
-      head_sampling_rate = 0.01
-      persist            = false
-      destinations       = [var.cloudflare_otlp_traces_destination]
+      head_sampling_rate = 1
+      persist            = true
     }
   }
 
@@ -53,12 +51,9 @@ resource "cloudflare_workers_script" "jsr_lb" {
       name = "NPM_DOMAIN"
       text = local.npm_domain
       }, {
-      # Cloud Run service URLs aren't secret; keep as plain_text so the
-      # current value is visible from the worker's bindings page (needed
-      # to verify the LB is pointing at a live Cloud Run revision).
-      type = "plain_text"
-      name = "REGISTRY_API_URL"
-      text = google_cloud_run_v2_service.registry_api.uri
+      type    = "service"
+      name    = "API"
+      service = cloudflare_worker.jsr_api.name
       }, {
       # Service binding to the frontend Worker. Terraform uploads new
       # versions via `cloudflare_worker_version.jsr_frontend` and
@@ -71,7 +66,10 @@ resource "cloudflare_workers_script" "jsr_lb" {
     }
   ]
 
-  depends_on = [cloudflare_workers_deployment.jsr_frontend]
+  depends_on = [
+    cloudflare_workers_deployment.jsr_frontend,
+    cloudflare_workers_deployment.jsr_api,
+  ]
 
   lifecycle {
     create_before_destroy = true
@@ -79,7 +77,7 @@ resource "cloudflare_workers_script" "jsr_lb" {
 }
 
 resource "cloudflare_workers_route" "jsr_root" {
-  zone_id = var.cloudflare_zone_id
+  zone_id = cloudflare_zone.default.id
   pattern = "${var.domain_name}/*"
   script  = cloudflare_workers_script.jsr_lb.script_name
 
@@ -87,7 +85,7 @@ resource "cloudflare_workers_route" "jsr_root" {
 }
 
 resource "cloudflare_workers_route" "jsr_api" {
-  zone_id = var.cloudflare_zone_id
+  zone_id = cloudflare_zone.default.id
   pattern = "${local.api_domain}/*"
   script  = cloudflare_workers_script.jsr_lb.script_name
 
@@ -95,7 +93,7 @@ resource "cloudflare_workers_route" "jsr_api" {
 }
 
 resource "cloudflare_workers_route" "jsr_npm" {
-  zone_id = var.cloudflare_zone_id
+  zone_id = cloudflare_zone.default.id
   pattern = "${local.npm_domain}/*"
   script  = cloudflare_workers_script.jsr_lb.script_name
 

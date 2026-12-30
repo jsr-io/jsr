@@ -7,14 +7,15 @@
 // rather than a regular module-level setter.
 import server from "./_fresh/server.js";
 import { setWorkerEnv } from "./utils/worker_env.ts";
+import { withAuthCacheHeaders } from "./utils/auth_cache.ts";
 
 interface Fetcher {
   fetch: typeof fetch;
 }
 
 export default {
-  fetch(request: Request, env: { ASSETS: Fetcher; LB: Fetcher }) {
-    setWorkerEnv({ assets: env.ASSETS, lb: env.LB });
-    return server.fetch(request);
+  async fetch(request: Request, env: { ASSETS: Fetcher; API: Fetcher }) {
+    setWorkerEnv({ assets: env.ASSETS, api: env.API });
+    return withAuthCacheHeaders(request, await server.fetch(request));
   },
 };

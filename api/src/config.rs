@@ -3,8 +3,6 @@ use clap::ArgAction;
 use clap::Parser;
 use url::Url;
 
-use crate::gcp::MetadataStrategy;
-
 #[derive(Parser)]
 pub struct Config {
   #[clap(long = "port", env = "PORT", default_value = "8001")]
@@ -45,12 +43,13 @@ pub struct Config {
   pub npm_bucket: String,
 
   #[clap(
-    long = "metadata_strategy",
-    env = "METADATA_STRATEGY",
-    default_value = "testing"
+    long = "ticket_attachments_bucket",
+    env = "TICKET_ATTACHMENTS_BUCKET",
+    default_value = "ticket-attachments"
   )]
-  /// The strategy to use to retrieve metadata from the GCP environment.
-  pub metadata_strategy: MetadataStrategy,
+  /// The name of the S3 bucket where files attached to support ticket emails
+  /// are stored.
+  pub ticket_attachments_bucket: String,
 
   #[clap(
     long = "database_url",
@@ -124,40 +123,25 @@ pub struct Config {
   pub npm_url: Url,
 
   #[clap(
-    long = "api",
-    default_missing_value("true"),
-    default_value("true"),
-    num_args(0..=1),
-    require_equals(true),
-    action = ArgAction::Set,
+    long = "fallback_registry_url",
+    env = "FALLBACK_REGISTRY_URL",
+    value_parser = parse_base_url
   )]
-  /// Enable serving the /api/* routes on the server, which enable users to make
-  /// API calls to the service. This also enables the /login, /login/callback,
-  /// and /logout routes.
-  pub api: bool,
+  /// The base URL of a fallback registry to use when resolving JSR dependencies
+  /// that are not available locally. This allows self-hosted instances to
+  /// depend on packages from jsr.io or other instances.
+  pub fallback_registry_url: Option<Url>,
 
   #[clap(
-    long = "tasks",
-    default_missing_value("true"),
-    default_value("true"),
-    num_args(0..=1),
-    require_equals(true),
-    action = ArgAction::Set,
+    long = "tasks_url",
+    env = "TASKS_URL",
+    default_value = "http://127.0.0.1:8002/",
+    value_parser = parse_base_url
   )]
-  /// Enable serving the /tasks/* routes on the server, which trigger async
-  /// background task processing.
-  pub tasks: bool,
-
-  #[clap(long = "publish_queue_id", env = "PUBLISH_QUEUE_ID")]
-  /// The ID of the publish queue.
-  pub publish_queue_id: Option<String>,
-
-  #[clap(
-    long = "npm_tarball_build_queue_id",
-    env = "NPM_TARBALL_BUILD_QUEUE_ID"
-  )]
-  /// The ID of the npm tarball build queue.
-  pub npm_tarball_build_queue_id: Option<String>,
+  /// The base URL of the tasks service, which serves the `/tasks/*` routes.
+  /// The api calls it for work that runs in the task handlers: publishing when
+  /// no publish queue is configured, and admin re-analysis.
+  pub tasks_url: Url,
 
   #[clap(long = "cloudflare_account_id", env = "CLOUDFLARE_ACCOUNT_ID")]
   /// The Cloudflare account ID for Analytics Engine.
@@ -173,13 +157,6 @@ pub struct Config {
   /// mutated. Cache purge is skipped if unset.
   pub cloudflare_zone_id: Option<String>,
 
-  #[clap(
-    long = "cloudflare_analytics_dataset",
-    env = "CLOUDFLARE_ANALYTICS_DATASET"
-  )]
-  /// The Cloudflare Analytics Engine dataset name for download tracking.
-  pub cloudflare_analytics_dataset: Option<String>,
-
   #[clap(long = "turnstile_secret_key", env = "TURNSTILE_SECRET_KEY")]
   /// The Cloudflare Turnstile secret key, used to verify the captcha response
   /// submitted with the login form. Must be paired with the frontend's
@@ -189,6 +166,25 @@ pub struct Config {
   #[clap(long = "postmark_token", env = "POSTMARK_TOKEN")]
   /// The Postmark token to use to send emails.
   pub postmark_token: Option<String>,
+
+  #[clap(
+    long = "postmark_webhook_password",
+    env = "POSTMARK_WEBHOOK_PASSWORD"
+  )]
+  /// The password Postmark authenticates with when delivering inbound email to
+  /// the support ticket webhook. Inbound handling is disabled if unset.
+  pub postmark_webhook_password: Option<String>,
+
+  #[clap(
+    long = "inbound_trusted_authserv_id",
+    env = "INBOUND_TRUSTED_AUTHSERV_ID"
+  )]
+  /// The `authserv-id` of the mail server that receives support mail before it
+  /// is forwarded to Postmark, e.g. `mx.google.com`. Its
+  /// `Authentication-Results` header is then trusted for SPF and DKIM, which a
+  /// forwarding hop otherwise destroys. Only Postmark's own check is used if
+  /// unset.
+  pub inbound_trusted_authserv_id: Option<String>,
 
   #[clap(long = "email_from", env = "EMAIL_FROM")]
   /// The email address to send emails from.
@@ -202,6 +198,12 @@ pub struct Config {
   /// The size of the database connection pool.
   pub database_pool_size: u32,
 
+  #[clap(long = "service_account_token", env = "SERVICE_ACCOUNT_TOKEN")]
+  /// A static bearer token for the system service account
+  /// (00000000-0000-0000-0000-000000000000). When set, a token with this
+  /// value's hash is upserted into the database on startup.
+  pub service_account_token: Option<String>,
+
   #[clap(long = "db_client_cert", env = "DB_CLIENT_CERT")]
   /// PEM client certificate presented when connecting to the database over
   /// TLS. Required once the DB enforces `TRUSTED_CLIENT_CERTIFICATE_REQUIRED`;
@@ -211,6 +213,40 @@ pub struct Config {
   #[clap(long = "db_client_key", env = "DB_CLIENT_KEY")]
   /// PEM private key matching `db_client_cert`.
   pub db_client_key: Option<String>,
+
+  #[clap(long = "setup", default_value_t = true, action = ArgAction::Set)]
+  /// Migrate the database and upsert the service account token on startup.
+  /// Off on the worker, which builds the app for every request: deploys run
+  /// `registry_api setup` once instead.
+  pub setup: bool,
+}
+
+/// The configuration of `registry_api setup`, which migrates the database
+/// and upserts the service account token, then exits. Takes the database
+/// settings of [`Config`], plus the server's CA, and nothing else, so it can
+/// run without the service's other configuration.
+#[derive(Parser)]
+pub struct SetupConfig {
+  #[clap(
+    long = "database_url",
+    env = "DATABASE_URL",
+    default_value = "postgres://user:password@localhost/registry"
+  )]
+  pub database_url: String,
+
+  #[clap(long = "service_account_token", env = "SERVICE_ACCOUNT_TOKEN")]
+  pub service_account_token: Option<String>,
+
+  #[clap(long = "db_client_cert", env = "DB_CLIENT_CERT")]
+  pub db_client_cert: Option<String>,
+
+  #[clap(long = "db_client_key", env = "DB_CLIENT_KEY")]
+  pub db_client_key: Option<String>,
+
+  #[clap(long = "db_server_ca", env = "DB_SERVER_CA")]
+  /// PEM certificate authority of the database server. Set when connecting
+  /// over a network that isn't trusted, as deploys do.
+  pub db_server_ca: Option<String>,
 }
 
 impl std::fmt::Debug for Config {
@@ -219,7 +255,6 @@ impl std::fmt::Debug for Config {
       .field("port", &self.port)
       .field("publishing_bucket", &self.publishing_bucket)
       .field("modules_bucket", &self.modules_bucket)
-      .field("metadata_strategy", &self.metadata_strategy)
       .field("database_url", &"***")
       .field("github_client_id", &self.github_client_id)
       .field("github_client_secret", &"***")
@@ -227,13 +262,7 @@ impl std::fmt::Debug for Config {
       .field("otlp_headers", &self.otlp_headers.as_ref().map(|_| "***"))
       .field("deployment_environment", &self.deployment_environment)
       .field("registry_url", &self.registry_url)
-      .field("api", &self.api)
-      .field("tasks", &self.tasks)
-      .field("publish_queue_id", &self.publish_queue_id)
-      .field(
-        "npm_tarball_build_queue_id",
-        &self.npm_tarball_build_queue_id,
-      )
+      .field("tasks_url", &self.tasks_url)
       .field(
         "turnstile_secret_key",
         &self.turnstile_secret_key.as_ref().map(|_| "***"),
@@ -242,13 +271,40 @@ impl std::fmt::Debug for Config {
         "postmark_token",
         &self.postmark_token.as_ref().map(|_| "***"),
       )
+      .field(
+        "postmark_webhook_password",
+        &self.postmark_webhook_password.as_ref().map(|_| "***"),
+      )
+      .field(
+        "inbound_trusted_authserv_id",
+        &self.inbound_trusted_authserv_id,
+      )
       .field("email_from", &self.email_from)
       .field("email_from_name", &self.email_from_name)
+      .field(
+        "service_account_token",
+        &self.service_account_token.as_ref().map(|_| "***"),
+      )
       .field(
         "db_client_cert",
         &self.db_client_cert.as_ref().map(|_| "***"),
       )
       .field("db_client_key", &self.db_client_key.as_ref().map(|_| "***"))
+      .field("setup", &self.setup)
       .finish()
+  }
+}
+
+/// Parse a base URL, normalizing it to end with a trailing slash. Every
+/// consumer of a base URL assumes one: `Url::join` treats a base without a
+/// trailing slash as a file and drops its last path segment, and the frontend
+/// builds links by direct concatenation — so a subpath-hosted registry
+/// (`https://mirror.corp/jsr`) would otherwise silently query and link the
+/// wrong URLs. Normalizing once at ingestion keeps all consumers in agreement.
+fn parse_base_url(s: &str) -> Result<Url, url::ParseError> {
+  if s.ends_with('/') {
+    Url::parse(s)
+  } else {
+    Url::parse(&format!("{s}/"))
   }
 }
