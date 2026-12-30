@@ -4236,18 +4236,17 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
     &self,
     id: Uuid,
     claim_secs: i64,
-  ) -> Result<bool> {
-    let claimed = query_scalar::<Uuid>(
+  ) -> Result<Option<DateTime<Utc>>> {
+    query_scalar(
       r#"UPDATE email_deliveries
         SET claimed_until = now() + make_interval(secs => $2::double precision)
         WHERE id = $1 AND sent_at IS NULL AND abandoned_at IS NULL
           AND (claimed_until IS NULL OR claimed_until < now())
-        RETURNING id"#,
+        RETURNING claimed_until"#,
       &[&id, &(claim_secs as f64)],
     )
     .fetch_optional(&self.pool)
-    .await?;
-    Ok(claimed.is_some())
+    .await
   }
 
   #[instrument(
@@ -4260,6 +4259,7 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
       r#"SELECT EXISTS (
           SELECT 1 FROM email_deliveries this, email_deliveries other
           WHERE this.id = $1 AND other.id <> this.id
+            AND this.sent_at IS NULL AND this.abandoned_at IS NULL
             AND other.sent_at IS NULL AND other.abandoned_at IS NULL
             AND other.message_id IS NOT NULL
             AND (other.message_id = this.in_reply_to
@@ -4274,12 +4274,17 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
   pub async fn release_email_delivery(
     &self,
     id: Uuid,
+    claim: DateTime<Utc>,
     reason: &str,
+    retry_after_secs: i64,
   ) -> Result<()> {
     query(
-      r#"UPDATE email_deliveries SET claimed_until = NULL, last_error = $2
-        WHERE id = $1"#,
-      &[&id, &reason],
+      r#"UPDATE email_deliveries
+        SET claimed_until = now() + make_interval(secs => $4::double precision),
+            last_error = $3
+        WHERE id = $1 AND claimed_until = $2
+          AND sent_at IS NULL AND abandoned_at IS NULL"#,
+      &[&id, &claim, &reason, &(retry_after_secs as f64)],
     )
     .execute(&self.pool)
     .await?;
@@ -4350,6 +4355,7 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
   pub async fn record_email_delivery_failure(
     &self,
     id: Uuid,
+    claim: Option<DateTime<Utc>>,
     error: &str,
     max_attempts: i32,
   ) -> Result<bool> {
@@ -4358,8 +4364,9 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
               claimed_until = NULL,
               last_error = $2,
               abandoned_at = CASE WHEN attempts + 1 >= $3 THEN now() ELSE NULL END
-          WHERE id = $1
-          RETURNING abandoned_at IS NOT NULL as "abandoned""#, &[&id, &error, &max_attempts])
+          WHERE id = $1 AND sent_at IS NULL AND abandoned_at IS NULL
+            AND ($4::timestamptz IS NULL OR claimed_until = $4)
+          RETURNING abandoned_at IS NOT NULL as "abandoned""#, &[&id, &error, &max_attempts, &claim])
     .fetch_optional(&self.pool)
     .await?;
 
@@ -4380,6 +4387,8 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
         WHERE sent_at IS NULL
           AND abandoned_at IS NULL
           AND created_at < now() - make_interval(secs => $1::double precision)
+          AND updated_at < now() - make_interval(secs => $1::double precision)
+          AND (claimed_until IS NULL OR claimed_until < now())
         ORDER BY created_at
         LIMIT $2"#,
       &[&(older_than_secs as f64), &limit],

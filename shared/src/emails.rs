@@ -300,11 +300,11 @@ pub async fn deliver(
     return Ok(false);
   }
 
-  if !db.claim_email_delivery(id, EMAIL_CLAIM_SECS).await? {
+  let Some(claim) = db.claim_email_delivery(id, EMAIL_CLAIM_SECS).await? else {
     // Already sent or abandoned, or another attempt holds it. The queue
     // redelivering a task it has already run must not produce a second email.
     return Ok(db.get_pending_email_delivery(id).await?.is_none());
-  }
+  };
   let Some(delivery) = db.get_pending_email_delivery(id).await? else {
     return Ok(true);
   };
@@ -318,6 +318,7 @@ pub async fn deliver(
     let abandoned = db
       .record_email_delivery_failure(
         id,
+        Some(claim),
         "no email sender is configured on this service",
         MAX_EMAIL_ATTEMPTS,
       )
@@ -357,7 +358,8 @@ pub async fn deliver(
       Ok(true)
     }
     Err(err) if err.kind == SendErrorKind::Throttled => {
-      db.release_email_delivery(id, &err.message).await?;
+      db.release_email_delivery(id, claim, &err.message, EMAIL_CLAIM_SECS)
+        .await?;
       tracing::warn!(delivery_id = %id, "email delivery throttled, will retry: {}", err.message);
       Ok(false)
     }
@@ -365,6 +367,7 @@ pub async fn deliver(
       let abandoned = db
         .record_email_delivery_failure(
           id,
+          Some(claim),
           &err.message,
           if err.kind == SendErrorKind::Permanent {
             0

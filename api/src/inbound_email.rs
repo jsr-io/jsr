@@ -248,7 +248,7 @@ impl InboundEmail {
         result.result == "pass"
           && result
             .property("header.from")
-            .is_none_or(|domain| domain.eq_ignore_ascii_case(from_domain))
+            .is_some_and(|domain| domain.eq_ignore_ascii_case(from_domain))
       })
   }
 
@@ -1136,6 +1136,12 @@ mod test {
     );
     assert!(!other_domain.is_verified(TRUSTED));
 
+    let no_domain = email(
+      &[("Authentication-Results", "mx.cloudflare.net; dmarc=pass")],
+      "hi",
+    );
+    assert!(!no_domain.is_verified(TRUSTED));
+
     let mixed = email(
       &[(
         "Authentication-Results",
@@ -1276,7 +1282,7 @@ mod test {
     let email = email(
       &[(
         "Authentication-Results",
-        "mx.cloudflare.net 1; dkim=pass; spf=pass; dmarc=pass",
+        "mx.cloudflare.net 1; dkim=pass; spf=pass; dmarc=pass header.from=example.com",
       )],
       "hi",
     );
@@ -1380,7 +1386,7 @@ mod integration {
     headers: &[(&str, &str)],
   ) -> String {
     format!(
-      "Authentication-Results: {TEST_TRUSTED_AUTHSERV_ID}; dmarc=pass\r\n{}",
+      "Authentication-Results: {TEST_TRUSTED_AUTHSERV_ID}; dmarc=pass header.from=example.com\r\n{}",
       unverified_inbound(message_id, subject, headers)
     )
   }
@@ -1964,14 +1970,19 @@ mod integration {
       .await
       .unwrap();
 
-    assert!(db.claim_email_delivery(first, 300).await.unwrap());
-    assert!(!db.claim_email_delivery(first, 300).await.unwrap());
-    db.release_email_delivery(first, "E_RATE_LIMIT_EXCEEDED: slow down")
-      .await
-      .unwrap();
+    let claim = db.claim_email_delivery(first, 300).await.unwrap().unwrap();
+    assert!(db.claim_email_delivery(first, 300).await.unwrap().is_none());
+    db.release_email_delivery(
+      first,
+      claim,
+      "E_RATE_LIMIT_EXCEEDED: slow down",
+      0,
+    )
+    .await
+    .unwrap();
     let released = db.get_pending_email_delivery(first).await.unwrap().unwrap();
     assert_eq!(released.attempts, 0);
-    assert!(db.claim_email_delivery(first, 300).await.unwrap());
+    assert!(db.claim_email_delivery(first, 300).await.unwrap().is_some());
 
     db.mark_email_delivery_sent(first, Some("<one@example.net>"))
       .await
@@ -1979,10 +1990,50 @@ mod integration {
     db.mark_email_delivery_sent(first, Some("<two@example.net>"))
       .await
       .unwrap();
-    assert!(!db.claim_email_delivery(first, 300).await.unwrap());
+    assert!(db.claim_email_delivery(first, 300).await.unwrap().is_none());
 
     let reply = db.get_pending_email_delivery(reply).await.unwrap().unwrap();
     assert_eq!(reply.in_reply_to.as_deref(), Some("<one@example.net>"));
+  }
+
+  #[tokio::test]
+  async fn a_throttled_delivery_is_left_alone_until_it_may_retry() {
+    let t = TestSetup::new().await;
+    let db = t.ephemeral_database.database.as_ref().unwrap();
+
+    let id = db
+      .enqueue_email(threaded_delivery("<first@jsr.io>", None))
+      .await
+      .unwrap();
+    let claim = db.claim_email_delivery(id, 300).await.unwrap().unwrap();
+    assert!(
+      db.list_stale_email_deliveries(0, 10)
+        .await
+        .unwrap()
+        .is_empty()
+    );
+
+    db.release_email_delivery(id, claim, "E_DAILY_LIMIT_EXCEEDED: wait", 300)
+      .await
+      .unwrap();
+    assert!(
+      db.list_stale_email_deliveries(0, 10)
+        .await
+        .unwrap()
+        .is_empty()
+    );
+    assert!(db.claim_email_delivery(id, 300).await.unwrap().is_none());
+
+    // A late failure from the earlier attempt must not touch the row now.
+    assert!(
+      !db
+        .record_email_delivery_failure(id, Some(claim), "late", 0)
+        .await
+        .unwrap()
+    );
+    let pending = db.get_pending_email_delivery(id).await.unwrap().unwrap();
+    assert_eq!(pending.attempts, 0);
+    assert!(pending.abandoned_at.is_none());
   }
 
   #[tokio::test]
@@ -2006,14 +2057,14 @@ mod integration {
 
     // Below the limit it stays retryable.
     let abandoned = db
-      .record_email_delivery_failure(id, "boom", 3)
+      .record_email_delivery_failure(id, None, "boom", 3)
       .await
       .unwrap();
     assert!(!abandoned);
     assert!(db.get_pending_email_delivery(id).await.unwrap().is_some());
 
     let abandoned = db
-      .record_email_delivery_failure(id, "boom", 3)
+      .record_email_delivery_failure(id, None, "boom", 3)
       .await
       .unwrap();
     assert!(!abandoned);
@@ -2021,7 +2072,7 @@ mod integration {
     // The third failure hits the limit and takes it out of the queue for good,
     // rather than retrying an undeliverable address forever.
     let abandoned = db
-      .record_email_delivery_failure(id, "boom", 3)
+      .record_email_delivery_failure(id, None, "boom", 3)
       .await
       .unwrap();
     assert!(abandoned);
@@ -2318,8 +2369,9 @@ mod integration {
   async fn sender_verification_is_recorded_on_the_message() {
     let mut t = TestSetup::new().await;
 
-    let results =
-      format!("{TEST_TRUSTED_AUTHSERV_ID}; spf=pass; dkim=pass; dmarc=pass");
+    let results = format!(
+      "{TEST_TRUSTED_AUTHSERV_ID}; spf=pass; dkim=pass; dmarc=pass header.from=example.com"
+    );
     let verified = format!(
       "Authentication-Results: {results}\r\n{}",
       unverified_inbound("<a@example.com>", "Help", &[])
