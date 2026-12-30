@@ -208,6 +208,9 @@ jobs:
     permissions:
       contents: read
       id-token: write
+    env:
+      AWS_ACCESS_KEY_ID: ${{ secrets.TF_STATE_R2_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.TF_STATE_R2_SECRET_ACCESS_KEY }}
     steps:
       - name: Clone repository
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -264,6 +267,14 @@ jobs:
           TF_VAR_cloudflare_api_token: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           TF_VAR_e2e_bypass_token: ${{ secrets.E2E_BYPASS_TOKEN }}
 
+      - name: Back up terraform state
+        run: |
+          cd terraform
+          terraform state pull > "$RUNNER_TEMP/state.tfstate"
+          aws s3 cp "$RUNNER_TEMP/state.tfstate" "s3://deno-registry3-staging-terraform/backups/$(date -u +%Y%m%dT%H%M%SZ)-$GITHUB_SHA.tfstate" --endpoint-url https://c3f1be9953433bc0c6fcf7df942a5fea.r2.cloudflarestorage.com
+        env:
+          AWS_DEFAULT_REGION: auto
+
       - name: terraform apply
         run: deno task tf:staging:apply
 
@@ -294,6 +305,9 @@ jobs:
     permissions:
       contents: read
       id-token: write
+    env:
+      AWS_ACCESS_KEY_ID: ${{ secrets.TF_STATE_R2_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.TF_STATE_R2_SECRET_ACCESS_KEY }}
     steps:
       - name: Clone repository
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -349,6 +363,14 @@ jobs:
           TF_VAR_algolia_admin_api_key: ${{ secrets.ALGOLIA_ADMIN_API_KEY }}
           TF_VAR_cloudflare_api_token: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           TF_VAR_e2e_bypass_token: ${{ secrets.E2E_BYPASS_TOKEN }}
+
+      - name: Back up terraform state
+        run: |
+          cd terraform
+          terraform state pull > "$RUNNER_TEMP/state.tfstate"
+          aws s3 cp "$RUNNER_TEMP/state.tfstate" "s3://deno-registry3-prod-terraform/backups/$(date -u +%Y%m%dT%H%M%SZ)-$GITHUB_SHA.tfstate" --endpoint-url https://c3f1be9953433bc0c6fcf7df942a5fea.r2.cloudflarestorage.com
+        env:
+          AWS_DEFAULT_REGION: auto
 
       - name: terraform apply
         run: deno task tf:prod:apply

@@ -1,10 +1,19 @@
 // Copyright 2024 the JSR authors. All rights reserved. MIT license.
 terraform {
   required_version = ">= 1.17.1"
-  backend "gcs" {
-    # gsutil mb -p deno-registry3-staging -l us-central1 -b on gs://deno-registry3-staging-terraform
-    bucket = "${var.gcp_project}-terraform"
-    prefix = "terraform/state"
+  backend "s3" {
+    # wrangler r2 bucket create deno-registry3-staging-terraform
+    bucket                      = "${var.gcp_project}-terraform"
+    key                         = "terraform/state/default.tfstate"
+    region                      = "auto"
+    endpoints                   = { s3 = "https://c3f1be9953433bc0c6fcf7df942a5fea.r2.cloudflarestorage.com" }
+    use_lockfile                = true
+    use_path_style              = true
+    skip_credentials_validation = true
+    skip_metadata_api_check     = true
+    skip_region_validation      = true
+    skip_requesting_account_id  = true
+    skip_s3_checksum            = true
   }
   required_providers {
     google = {
