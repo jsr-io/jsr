@@ -167,8 +167,8 @@ impl InboundEmail {
     self.header("Message-ID").filter(|id| !id.is_empty())
   }
 
-  /// Whether the sending domain passed both SPF and DKIM, according to the
-  /// trusted mail server.
+  /// Whether the sender's domain passed DMARC, according to the trusted mail
+  /// server.
   ///
   /// Unverified mail still opens a ticket — a misconfigured sender with a real
   /// problem should not be silently dropped — but the flag is recorded and
@@ -179,27 +179,24 @@ impl InboundEmail {
     else {
       return false;
     };
-    method_result(&results, "spf").as_deref() == Some("pass")
-      && method_result(&results, "dkim").as_deref() == Some("pass")
+    method_result(&results, "dmarc").as_deref() == Some("pass")
   }
 
   /// The `Authentication-Results` written by the trusted server, if it is
   /// present.
   ///
-  /// Only the first matching header is considered. Each server that handles a
-  /// message prepends its own headers, so the trusted server's results sit above
+  /// Only the first header is considered. Each server that handles a message
+  /// prepends its own headers, so the trusted server's results sit above
   /// anything the sender put in the message themselves — including a header
-  /// forged to carry the trusted server's name. Taking any but the first would
+  /// forged to carry the trusted server's name. Looking past the first would
   /// let a sender award themselves a pass.
   fn trusted_auth_results(&self, trusted_authserv_id: &str) -> Option<String> {
     self
       .headers
       .iter()
-      .filter(|header| {
-        header.name.eq_ignore_ascii_case("Authentication-Results")
-      })
+      .find(|header| header.name.eq_ignore_ascii_case("Authentication-Results"))
       .map(|header| strip_comments(&header.value))
-      .find(|value| {
+      .filter(|value| {
         // The authserv-id is everything before the first `;`, optionally
         // followed by the version the server speaks.
         value
@@ -369,6 +366,22 @@ pub async fn ingest(
       std::mem::take(&mut email.attachments),
     )
     .await?;
+
+    let auth_results = ctx
+      .trusted_authserv_id
+      .and_then(|trusted| email.trusted_auth_results(trusted));
+    tracing::info!(
+      spf = auth_results
+        .as_deref()
+        .and_then(|r| method_result(r, "spf")),
+      dkim = auth_results
+        .as_deref()
+        .and_then(|r| method_result(r, "dkim")),
+      dmarc = auth_results
+        .as_deref()
+        .and_then(|r| method_result(r, "dmarc")),
+      "inbound email authentication results"
+    );
 
     let message = NewTicketEmailMessage {
       id: message_id,
@@ -581,7 +594,8 @@ mod test {
     let raw = concat!(
       "Authentication-Results: mx.cloudflare.net;\r\n",
       "\tspf=pass smtp.mailfrom=example.com;\r\n",
-      "\tdkim=pass header.d=example.com\r\n",
+      "\tdkim=pass header.d=example.com;\r\n",
+      "\tdmarc=pass header.from=example.com\r\n",
       "From: \"Some One\" <someone@example.com>\r\n",
       "To: help@jsr.io\r\n",
       "Subject: Help\r\n",
@@ -685,24 +699,33 @@ mod test {
   const TRUSTED: Option<&str> = Some("mx.cloudflare.net");
 
   #[test]
-  fn verification_requires_both_spf_and_dkim() {
-    let both = email(
+  fn verification_requires_dmarc_to_pass() {
+    let passed = email(
       &[(
         "Authentication-Results",
         "mx.cloudflare.net; spf=pass (sender is permitted) smtp.mailfrom=leo@example.org; dkim=pass header.i=@example.org; dmarc=pass header.from=example.org",
       )],
       "hi",
     );
-    assert!(both.is_verified(TRUSTED));
+    assert!(passed.is_verified(TRUSTED));
 
-    let spf_only = email(
+    let no_dmarc = email(
       &[(
         "Authentication-Results",
-        "mx.cloudflare.net; spf=pass; dkim=fail",
+        "mx.cloudflare.net; spf=pass; dkim=pass",
       )],
       "hi",
     );
-    assert!(!spf_only.is_verified(TRUSTED));
+    assert!(!no_dmarc.is_verified(TRUSTED));
+
+    let failed = email(
+      &[(
+        "Authentication-Results",
+        "mx.cloudflare.net; spf=pass; dkim=pass; dmarc=fail",
+      )],
+      "hi",
+    );
+    assert!(!failed.is_verified(TRUSTED));
 
     let neither = email(&[], "hi");
     assert!(!neither.is_verified(TRUSTED));
@@ -722,12 +745,21 @@ mod test {
         ),
         (
           "Authentication-Results",
-          "mx.cloudflare.net; dkim=pass; spf=pass smtp.mailfrom=someone@example.org",
+          "mx.cloudflare.net; dkim=pass; spf=pass smtp.mailfrom=someone@example.org; dmarc=pass",
         ),
       ],
       "hi",
     );
     assert!(!forged.is_verified(TRUSTED));
+
+    let first_from_elsewhere = email(
+      &[
+        ("Authentication-Results", "mx.attacker.example; dmarc=fail"),
+        ("Authentication-Results", "mx.cloudflare.net; dmarc=pass"),
+      ],
+      "hi",
+    );
+    assert!(!first_from_elsewhere.is_verified(TRUSTED));
   }
 
   #[test]
@@ -735,7 +767,7 @@ mod test {
     let elsewhere = email(
       &[(
         "Authentication-Results",
-        "mx.attacker.example; dkim=pass; spf=pass",
+        "mx.attacker.example; dkim=pass; spf=pass; dmarc=pass",
       )],
       "hi",
     );
@@ -745,7 +777,7 @@ mod test {
     let trusted_header = email(
       &[(
         "Authentication-Results",
-        "mx.cloudflare.net; dkim=pass; spf=pass",
+        "mx.cloudflare.net; dkim=pass; spf=pass; dmarc=pass",
       )],
       "hi",
     );
@@ -777,7 +809,7 @@ mod test {
     let email = email(
       &[(
         "Authentication-Results",
-        "mx.cloudflare.net 1; dkim=pass; spf=pass",
+        "mx.cloudflare.net 1; dkim=pass; spf=pass; dmarc=pass",
       )],
       "hi",
     );
