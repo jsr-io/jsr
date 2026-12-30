@@ -45,10 +45,15 @@ function copyDocs(): Plugin {
 // remember where the original file is so esbuild can pick it up later.
 function wasmExternal(): Plugin & { wasmSources: Map<string, string> } {
   const wasmSources = new Map<string, string>();
+  const DEV_PREFIX = "\0jsr-wasm:";
+  let isBuild = false;
   return {
     name: "jsr-wasm-external",
     enforce: "pre",
     wasmSources,
+    configResolved(config) {
+      isBuild = config.command === "build";
+    },
     async resolveId(id, importer) {
       if (!id.endsWith(".wasm")) return;
       if (importer) {
@@ -56,9 +61,15 @@ function wasmExternal(): Plugin & { wasmSources: Map<string, string> } {
         try {
           await Deno.stat(abs);
           wasmSources.set(id, abs);
+          if (!isBuild) return DEV_PREFIX + abs;
         } catch { /* leave for later resolution */ }
       }
       return { id, external: true };
+    },
+    load(id) {
+      if (!id.startsWith(DEV_PREFIX)) return;
+      const path = JSON.stringify(id.slice(DEV_PREFIX.length));
+      return `export default await WebAssembly.compile(Deno.readFileSync(${path}));`;
     },
   };
 }

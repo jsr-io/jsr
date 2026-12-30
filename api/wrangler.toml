@@ -7,6 +7,43 @@ compatibility_flags = ["nodejs_compat"]
 [observability.traces]
 enabled = true
 
+[build]
+command = "../tools/build-worker.sh"
+watch_dir = ["src", "../shared/src"]
+
+[vars]
+S3_REGION = "auto"
+S3_ENDPOINT = "http://127.0.0.1:9000"
+S3_ACCESS_KEY = "unused"
+S3_SECRET_KEY = "unused"
+REGISTRY_URL = "http://jsr.test"
+NPM_URL = "http://npm.jsr.test"
+
+[[hyperdrive]]
+binding = "HYPERDRIVE"
+id = "00000000000000000000000000000000"
+localConnectionString = "postgres://user:password@127.0.0.1:5432/registry"
+
+[[r2_buckets]]
+binding = "R2_publishing"
+bucket_name = "publishing"
+
+[[r2_buckets]]
+binding = "R2_modules"
+bucket_name = "modules"
+
+[[r2_buckets]]
+binding = "R2_docs"
+bucket_name = "docs"
+
+[[r2_buckets]]
+binding = "R2_npm"
+bucket_name = "npm"
+
+[[r2_buckets]]
+binding = "R2_ticket_attachments"
+bucket_name = "ticket-attachments"
+
 # The tasks worker, see ../tasks/wrangler.toml.
 [[services]]
 binding = "TASKS"
@@ -22,56 +59,3 @@ queue = "local-publish"
 [[queues.producers]]
 binding = "EMAIL_QUEUE"
 queue = "local-email"
-
-[build]
-command = "../tools/build-worker.sh"
-
-# `deno task smoke:worker`: every binding is local.
-[env.smoke.vars]
-GITHUB_CLIENT_ID = "xxx"
-GITHUB_CLIENT_SECRET = "xxx"
-GITLAB_CLIENT_ID = "xxx"
-GITLAB_CLIENT_SECRET = "xxx"
-S3_REGION = "us-east-1"
-S3_ENDPOINT = "http://127.0.0.1:9000"
-S3_ACCESS_KEY = "minioadmin"
-S3_SECRET_KEY = "minioadmin"
-REGISTRY_URL = "http://jsr.test"
-NPM_URL = "http://npm.jsr.test"
-
-[[env.smoke.queues.producers]]
-binding = "PUBLISH_QUEUE"
-queue = "smoke-publish"
-
-[[env.smoke.queues.producers]]
-binding = "EMAIL_QUEUE"
-queue = "smoke-email"
-
-[[env.smoke.hyperdrive]]
-binding = "HYPERDRIVE"
-id = "00000000000000000000000000000000"
-localConnectionString = "postgres://user:password@127.0.0.1:5432/registry_worker_smoke"
-
-[[env.smoke.r2_buckets]]
-binding = "R2_publishing"
-bucket_name = "publishing"
-
-[[env.smoke.r2_buckets]]
-binding = "R2_modules"
-bucket_name = "modules"
-
-[[env.smoke.r2_buckets]]
-binding = "R2_docs"
-bucket_name = "docs"
-
-[[env.smoke.r2_buckets]]
-binding = "R2_npm"
-bucket_name = "npm"
-
-[[env.smoke.r2_buckets]]
-binding = "R2_ticket_attachments"
-bucket_name = "ticket-attachments"
-
-[[env.smoke.services]]
-binding = "TASKS"
-service = "jsr-api-tasks-smoke"

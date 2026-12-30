@@ -1,98 +1,82 @@
 #!/usr/bin/env -S deno run -A
 // Copyright 2024 the JSR authors. All rights reserved. MIT license.
 
-import {
-  blue,
-  bold,
-  brightBlue,
-  cyan,
-  dim,
-  green,
-  magenta,
-  red,
-  yellow,
-} from "@std/fmt/colors";
+import { blue, bold, dim, green, magenta, red, yellow } from "@std/fmt/colors";
+import { parse } from "@std/dotenv";
 import { TextLineStream } from "@std/streams";
+import { killTree, WRANGLER } from "./wrangler.ts";
 
 const CLEAR_LINE = "\x1b[2K";
 
-function getBinDir(): string {
-  const os = Deno.build.os;
-  const arch = Deno.build.arch;
-  if (os === "darwin" && arch === "aarch64") return "darwin-arm64";
-  if (os === "darwin" && arch === "x86_64") return "darwin-amd64";
-  if (os === "linux" && arch === "x86_64") return "linux-amd64";
-  throw new Error(`Unsupported platform: ${os}-${arch}`);
-}
-
 interface ProcessDef {
   name: string;
-  cmd: string | URL;
+  cmd: string;
   args?: string[];
   cwd?: string;
   env?: Record<string, string>;
+  after?: string;
   color: (s: string) => string;
 }
 
+function databaseUrl(rootDir: string): string | undefined {
+  let url: string | undefined;
+  for (const file of [".env", ".env.local"]) {
+    try {
+      const env = parse(Deno.readTextFileSync(`${rootDir}/api/${file}`));
+      url = env.DATABASE_URL ?? url;
+    } catch {
+      continue;
+    }
+  }
+  return Deno.env.get("DATABASE_URL") ?? url;
+}
+
 function getProcessDefs(noDockerPostgres: boolean): ProcessDef[] {
-  const binDir = new URL(import.meta.resolve(`./bin/${getBinDir()}`)).pathname;
   const rootDir = new URL(import.meta.resolve(`../`)).pathname.slice(0, -1);
 
   const defs: ProcessDef[] = [];
 
-  if (Deno.build.os === "linux") {
-    if (!noDockerPostgres) {
-      defs.push({
-        name: "postgres",
-        cmd: "docker",
-        args: ["compose", "up", "postgres"],
-        color: yellow,
-      });
-    }
+  if (Deno.build.os === "linux" && !noDockerPostgres) {
     defs.push({
-      name: "jaeger",
+      name: "postgres",
       cmd: "docker",
-      args: ["compose", "up", "jaeger"],
-      color: cyan,
-    });
-  } else {
-    defs.push({
-      name: "jaeger",
-      cmd: `${binDir}/jaeger-all-in-one`,
-      color: cyan,
+      args: ["compose", "up", "postgres"],
+      color: yellow,
     });
   }
 
   defs.push({
-    name: "minio",
-    cmd: `${binDir}/minio`,
-    args: ["server", "--quiet", ".minio"],
-    cwd: rootDir,
-    color: brightBlue,
-  });
-
-  defs.push({
-    name: "lb",
-    cmd: Deno.execPath(),
-    args: ["run", "-A", "--watch", "local.ts"],
-    cwd: `${rootDir}/lb`,
-    color: red,
-  });
-
-  defs.push({
-    name: "api",
+    name: "setup",
     cmd: "cargo",
-    args: ["run"],
+    args: ["run", "--", "setup"],
     cwd: `${rootDir}/api`,
-    color: magenta,
+    color: blue,
   });
 
+  const wranglerEnv: Record<string, string> = { JSR_WORKER_DEV_BUILD: "1" };
+  const url = databaseUrl(rootDir);
+  if (url) {
+    wranglerEnv.CLOUDFLARE_HYPERDRIVE_LOCAL_CONNECTION_STRING_HYPERDRIVE = url;
+  }
+  const [wrangler, ...wranglerArgs] = WRANGLER;
   defs.push({
-    name: "tasks",
-    cmd: "cargo",
-    args: ["run"],
-    cwd: `${rootDir}/tasks`,
-    color: blue,
+    name: "workers",
+    cmd: wrangler,
+    args: [
+      ...wranglerArgs,
+      "dev",
+      "--config=../lb/wrangler.toml",
+      "--config=wrangler.toml",
+      "--config=../tasks/wrangler.toml",
+      "--ip=0.0.0.0",
+      "--port=80",
+      "--persist-to=../.wrangler/state",
+      "--show-interactive-dev-session=false",
+    ],
+    cwd: `${rootDir}/api`,
+    env: wranglerEnv,
+    after: "setup",
+    color: magenta,
   });
 
   defs.push({
@@ -100,7 +84,6 @@ function getProcessDefs(noDockerPostgres: boolean): ProcessDef[] {
     cmd: Deno.execPath(),
     args: ["task", "dev"],
     cwd: `${rootDir}/frontend`,
-    env: { OLTP_ENDPOINT: "http://localhost:4318" },
     color: green,
   });
 
@@ -110,7 +93,6 @@ function getProcessDefs(noDockerPostgres: boolean): ProcessDef[] {
 interface ManagedProcess {
   def: ProcessDef;
   child: Deno.ChildProcess;
-  abortController: AbortController;
 }
 
 class DevRunner {
@@ -132,8 +114,16 @@ class DevRunner {
     const defs = getProcessDefs(this.#noDockerPostgres);
     this.#maxNameLen = Math.max(...defs.map((d) => d.name.length));
 
-    for (let i = 0; i < defs.length; i++) {
-      this.#spawn(defs[i]);
+    for (const def of defs) {
+      if (!def.after) this.#spawn(def);
+    }
+    for (const def of defs) {
+      const after = def.after && this.#processes.get(def.after);
+      if (after) {
+        after.child.status.then(() => {
+          if (!this.#shuttingDown) this.#spawn(def);
+        });
+      }
     }
 
     this.#renderPrompt();
@@ -141,17 +131,15 @@ class DevRunner {
   }
 
   #spawn(def: ProcessDef) {
-    const abortController = new AbortController();
     const child = new Deno.Command(def.cmd, {
       args: def.args,
       cwd: def.cwd,
       env: def.env ? { ...Deno.env.toObject(), ...def.env } : undefined,
       stdout: "piped",
       stderr: "piped",
-      signal: abortController.signal,
     }).spawn();
 
-    const proc: ManagedProcess = { def, child, abortController };
+    const proc: ManagedProcess = { def, child };
     this.#processes.set(def.name, proc);
 
     this.#pipeStream(proc, child.stdout, false);
@@ -370,12 +358,7 @@ class DevRunner {
   async #stopProcess(name: string) {
     const proc = this.#processes.get(name);
     if (!proc) return;
-    try {
-      proc.abortController.abort();
-      await proc.child.status;
-    } catch {
-      // already exited
-    }
+    await killTree(proc.child);
     this.#processes.delete(name);
   }
 
@@ -577,6 +560,64 @@ async function runSetup(noDockerPostgres: boolean) {
         return "ok";
       }
       console.log("  cargo not found. Install from https://rustup.rs");
+      return "fail";
+    },
+  });
+
+  steps.push({
+    name: "Check wasm32-unknown-emscripten target",
+    fn: async () => {
+      const installed = await checkCommand("rustup", [
+        "target",
+        "list",
+        "--installed",
+      ]);
+      if (installed?.split("\n").includes("wasm32-unknown-emscripten")) {
+        console.log("  target installed");
+        return "ok";
+      }
+      const added = await checkCommand("rustup", [
+        "target",
+        "add",
+        "wasm32-unknown-emscripten",
+      ]);
+      if (added !== null) {
+        console.log("  target added");
+        return "ok";
+      }
+      console.log(
+        "  failed. Run: rustup target add wasm32-unknown-emscripten",
+      );
+      return "fail";
+    },
+  });
+
+  steps.push({
+    name: "Check worker-build",
+    fn: async () => {
+      const ver = await checkCommand("worker-build", ["--version"]);
+      if (ver) {
+        console.log(`  ${ver}`);
+        return "ok";
+      }
+      console.log(
+        "  worker-build not found. Run: cargo install worker-build@0.9.0 --locked",
+      );
+      return "fail";
+    },
+  });
+
+  steps.push({
+    name: "Check Node.js",
+    fn: async () => {
+      const ver = await checkCommand("npx", ["--version"]);
+      if (ver) {
+        console.log(`  npx ${ver}`);
+        return "ok";
+      }
+      console.log(
+        "  npx not found. wrangler needs Node.js: https://nodejs.org",
+      );
       return "fail";
     },
   });
