@@ -94,6 +94,22 @@ Deno.test("explicitly versioned non-files views keep their pin", () => {
   ]);
 });
 
+Deno.test("latest alias links out unversioned from non-files views", () => {
+  const hrefs = navHrefs(baseProps({
+    currentTab: "Index",
+    params: { scope: "std", package: "internal", version: "latest" },
+  }));
+  assertEquals(hrefs, [
+    "/@std/internal",
+    "/@std/internal/doc",
+    "/@std/internal/latest",
+    "/@std/internal/versions",
+    "/@std/internal/dependencies",
+    "/@std/internal/dependents",
+    "/@std/internal/score",
+  ]);
+});
+
 Deno.test("unversioned views link out unversioned", () => {
   const hrefs = navHrefs(baseProps({ currentTab: "Index" }));
   assertEquals(hrefs, [

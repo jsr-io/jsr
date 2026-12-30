@@ -50,12 +50,17 @@ export function PackageNav({
   // `/@std/internal/0.225.1`). When that pinned version is the latest one,
   // link back out without the version so the canonical unversioned URLs are
   // preserved instead of turning into version-specific ones. Older versions
-  // keep their pin, as do explicitly versioned views on other tabs.
+  // keep their pin, as do explicitly versioned views on other tabs. The
+  // `latest` alias is never a real pin, so it links out unversioned from
+  // every tab.
   const isLatestFilesView = currentTab === "Files" &&
     params.version !== undefined &&
     (params.version === latestVersion || params.version === "latest");
+  const isLatestAlias = params.version === "latest";
   const versionedBase = `${base}${
-    params.version && !isLatestFilesView ? `@${params.version}` : ""
+    params.version && !isLatestFilesView && !isLatestAlias
+      ? `@${params.version}`
+      : ""
   }`;
 
   return (
