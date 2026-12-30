@@ -837,6 +837,7 @@ pub struct EmailDelivery {
   pub message_id: Option<String>,
   pub in_reply_to: Option<String>,
   pub reference_ids: Vec<String>,
+  pub auto_submitted: Option<String>,
   pub attempts: i32,
   pub sent_at: Option<DateTime<Utc>>,
   pub abandoned_at: Option<DateTime<Utc>>,
@@ -854,6 +855,7 @@ pub struct NewEmailDelivery {
   pub message_id: Option<String>,
   pub in_reply_to: Option<String>,
   pub reference_ids: Vec<String>,
+  pub auto_submitted: Option<String>,
 }
 
 /// A file that arrived attached to an inbound email, already uploaded to the
@@ -903,8 +905,9 @@ pub struct NewEmailTicket {
   /// Secret handed to the reporter in the auto-reply so they can reach the
   /// ticket on the web without an account.
   pub claim_token: Uuid,
+  pub recipient: Option<String>,
   pub message: NewTicketEmailMessage,
-  pub auto_reply: NewTicketSystemMessage,
+  pub auto_reply: Option<NewTicketSystemMessage>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

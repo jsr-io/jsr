@@ -115,6 +115,13 @@ impl EmailArgs<'_> {
 }
 
 impl Email for EmailArgs<'_> {
+  fn auto_submitted(&self) -> Option<&'static str> {
+    match self {
+      EmailArgs::SupportTicketAutoReply { .. } => Some("auto-replied"),
+      _ => None,
+    }
+  }
+
   fn subject(&self) -> String {
     match self {
       EmailArgs::ScopeInvite {

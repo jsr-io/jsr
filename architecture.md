@@ -303,12 +303,14 @@ the fallback for clients that drop those headers.
 message a no-op rather than a duplicate.
 
 Whether a sender's address is proven is recorded per message and shown in the
-UI. Email Routing checks SPF and DKIM when it receives a message and records
-the results in an `Authentication-Results` header. That header is read only from
-the server named by `INBOUND_TRUSTED_AUTHSERV_ID`, and only the first such
-header, because each hop prepends its own and anyone can put a forged
+UI. Email Routing checks SPF, DKIM and DMARC when it receives a message and
+records the results in an `Authentication-Results` header. A sender counts as
+verified when DMARC passed for the single address in `From`. That header is read
+only from the server named by `INBOUND_TRUSTED_AUTHSERV_ID`, and only the first
+such header, because each hop prepends its own and anyone can put a forged
 `Authentication-Results` in the mail they send. Unset the variable and every
-sender is recorded as unverified.
+sender is recorded as unverified. Only verified senders get the automatic
+acknowledgement, and never for bounces or other automated mail.
 
 A reply usually quotes the conversation so far; the quoted history is cut off
 before the message is stored.
@@ -317,11 +319,11 @@ before the message is stored.
 
 Email is never sent inline in a request. Sending is rendered at the point of the
 action and written to `email_deliveries`, then handed to a queue whose messages
-run `/tasks/send_email`; that handler sends through the worker's `EMAIL`
-binding to Cloudflare Email Sending. A transient failure therefore retries out
-of band instead of failing the request that caused the mail — an admin ticket
-reply is saved once and delivered independently, rather than returning 500 with
-the reply already committed.
+run `/tasks/send_email`; that handler sends through the worker's `EMAIL` binding
+to Cloudflare Email Sending. A transient failure therefore retries out of band
+instead of failing the request that caused the mail — an admin ticket reply is
+saved once and delivered independently, rather than returning 500 with the reply
+already committed.
 
 The delivery row is committed before the queue is told about it, so a failed
 hand-off leaves a row nothing would pick up. `/tasks/sweep_pending_emails`, run
@@ -329,11 +331,13 @@ every five minutes by a cron trigger, re-drives those. Re-driving is safe: a row
 that has already been sent is skipped. A delivery that keeps failing is
 abandoned after eight attempts and kept with its last error rather than deleted;
 one Email Sending refuses outright, such as a suppressed recipient, is abandoned
-at once.
+at once. Hitting a rate or daily limit does not count as an attempt.
 
 Email Sending chooses each email's `Message-ID`. A ticket email is queued under
 one of our own, recorded on the message it announces; when the send succeeds the
 real one replaces it there and in any delivery still waiting that refers to it.
+A delivery that refers to one not yet sent waits for it, and each attempt claims
+its row first so two attempts never send the same email.
 
 There is no sender natively, so local development and tests send nothing.
 

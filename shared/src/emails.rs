@@ -4,6 +4,9 @@ use tracing::instrument;
 pub trait Email {
   fn subject(&self) -> String;
   fn render(&self) -> Result<EmailContent, anyhow::Error>;
+  fn auto_submitted(&self) -> Option<&'static str> {
+    None
+  }
 }
 
 #[derive(Debug)]
@@ -56,27 +59,45 @@ impl SendEmail {
     _text: &str,
     _html: &str,
     _headers: &[(&str, String)],
-  ) -> Result<String, SendEmailError> {
+  ) -> Result<Option<String>, SendEmailError> {
     match self.0 {}
   }
 }
 
+const MAX_HEADER_VALUE_BYTES: usize = 2048;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SendErrorKind {
+  Transient,
+  Permanent,
+  Throttled,
+}
+
 #[derive(Debug)]
 pub struct SendError {
-  pub permanent: bool,
+  pub kind: SendErrorKind,
   pub message: String,
 }
 
 impl From<SendEmailError> for SendError {
   fn from(err: SendEmailError) -> Self {
-    let permanent = matches!(
-      err.code.as_deref(),
+    let kind = match err.code.as_deref() {
+      Some("E_RATE_LIMIT_EXCEEDED" | "E_DAILY_LIMIT_EXCEEDED") => {
+        SendErrorKind::Throttled
+      }
       Some(
-        "E_RECIPIENT_SUPPRESSED" | "E_VALIDATION_ERROR" | "E_CONTENT_TOO_LARGE"
-      )
-    );
+        "E_RECIPIENT_SUPPRESSED"
+        | "E_RECIPIENT_NOT_ALLOWED"
+        | "E_RECIPIENT_PLAN_RESTRICTED"
+        | "E_VALIDATION_ERROR"
+        | "E_CONTENT_TOO_LARGE"
+        | "TypeError",
+      ) => SendErrorKind::Permanent,
+      Some(code) if code.starts_with("E_HEADER") => SendErrorKind::Permanent,
+      _ => SendErrorKind::Transient,
+    };
     SendError {
-      permanent,
+      kind,
       message: match err.code {
         Some(code) => format!("{code}: {}", err.message),
         None => err.message,
@@ -114,15 +135,19 @@ impl EmailSender {
     text: &str,
     html: &str,
     thread: Option<&EmailThread<'_>>,
-  ) -> Result<String, SendError> {
+    auto_submitted: Option<&str>,
+  ) -> Result<Option<String>, SendError> {
     let mut headers = Vec::new();
     if let Some(thread) = thread {
       if let Some(in_reply_to) = &thread.in_reply_to {
         headers.push(("In-Reply-To", in_reply_to.clone()));
       }
       if !thread.references.is_empty() {
-        headers.push(("References", thread.references.join(" ")));
+        headers.push(("References", references_header(&thread.references)));
       }
+    }
+    if let Some(auto_submitted) = auto_submitted {
+      headers.push(("Auto-Submitted", auto_submitted.to_owned()));
     }
 
     let message_id = self
@@ -137,22 +162,47 @@ impl EmailSender {
       )
       .await?;
 
-    let message_id = message_id.trim();
-    Ok(if message_id.starts_with('<') {
-      message_id.to_owned()
-    } else {
-      format!("<{message_id}>")
-    })
+    Ok(message_id.map(|message_id| {
+      if message_id.starts_with('<') {
+        message_id
+      } else {
+        format!("<{message_id}>")
+      }
+    }))
   }
 }
 
-/// The queue that drives `/tasks/send_email`. `None` outside the worker, where deliveries are sent inline instead (see [`enqueue`]).
+fn references_header(references: &[String]) -> String {
+  let all = references.join(" ");
+  if all.len() <= MAX_HEADER_VALUE_BYTES {
+    return all;
+  }
+  let Some((root, rest)) = references.split_first() else {
+    return all;
+  };
+  let mut len = root.len();
+  let mut kept = Vec::new();
+  for id in rest.iter().rev() {
+    if len + 1 + id.len() > MAX_HEADER_VALUE_BYTES {
+      break;
+    }
+    len += 1 + id.len();
+    kept.push(id.as_str());
+  }
+  kept.push(root);
+  kept.reverse();
+  kept.join(" ")
+}
+
+/// The queue that drives `/tasks/send_email`. `None` when the worker has no queue binding, where deliveries are sent inline instead (see [`enqueue`]).
 pub struct EmailQueue(pub Option<crate::queue::Queue>);
 
 /// How many times a delivery is attempted before it is abandoned. The queue
 /// does its own retrying on top of this; the count here is the backstop that
 /// stops a permanently undeliverable address being retried forever.
 pub const MAX_EMAIL_ATTEMPTS: i32 = 8;
+
+const EMAIL_CLAIM_SECS: i64 = 300;
 
 /// Queues an email for delivery.
 ///
@@ -162,8 +212,7 @@ pub const MAX_EMAIL_ATTEMPTS: i32 = 8;
 /// from the nudge are logged and swallowed for that reason — the caller's own
 /// request must not fail because of an email.
 ///
-/// With no queue configured (local development, tests) the delivery is sent
-/// inline so behaviour matches production as closely as it can without one.
+/// With no queue binding the delivery is sent inline instead.
 #[instrument(name = "emails::enqueue", skip_all, err, fields(delivery_id))]
 pub async fn enqueue<T: Email>(
   db: &crate::db::Database,
@@ -194,6 +243,7 @@ pub async fn enqueue<T: Email>(
       message_id,
       in_reply_to,
       reference_ids,
+      auto_submitted: args.auto_submitted().map(str::to_owned),
     })
     .await?;
 
@@ -242,9 +292,20 @@ pub async fn deliver(
   email_sender: Option<&EmailSender>,
   id: uuid::Uuid,
 ) -> Result<bool, anyhow::Error> {
+  if db.email_delivery_awaits_unsent(id).await? {
+    tracing::info!(
+      delivery_id = %id,
+      "email delivery waits for an earlier email in its thread"
+    );
+    return Ok(false);
+  }
+
+  if !db.claim_email_delivery(id, EMAIL_CLAIM_SECS).await? {
+    // Already sent or abandoned, or another attempt holds it. The queue
+    // redelivering a task it has already run must not produce a second email.
+    return Ok(db.get_pending_email_delivery(id).await?.is_none());
+  }
   let Some(delivery) = db.get_pending_email_delivery(id).await? else {
-    // Already sent or abandoned. The queue redelivering a task it has already
-    // run must not produce a second email.
     return Ok(true);
   };
 
@@ -286,19 +347,30 @@ pub async fn deliver(
       &delivery.body_text,
       &delivery.body_html,
       thread.as_ref(),
+      delivery.auto_submitted.as_deref(),
     )
     .await
   {
     Ok(sent_message_id) => {
-      db.mark_email_delivery_sent(id, &sent_message_id).await?;
+      db.mark_email_delivery_sent(id, sent_message_id.as_deref())
+        .await?;
       Ok(true)
+    }
+    Err(err) if err.kind == SendErrorKind::Throttled => {
+      db.release_email_delivery(id, &err.message).await?;
+      tracing::warn!(delivery_id = %id, "email delivery throttled, will retry: {}", err.message);
+      Ok(false)
     }
     Err(err) => {
       let abandoned = db
         .record_email_delivery_failure(
           id,
           &err.message,
-          if err.permanent { 0 } else { MAX_EMAIL_ATTEMPTS },
+          if err.kind == SendErrorKind::Permanent {
+            0
+          } else {
+            MAX_EMAIL_ATTEMPTS
+          },
         )
         .await?;
       if abandoned {
@@ -313,5 +385,60 @@ pub async fn deliver(
       }
       Ok(abandoned)
     }
+  }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod test {
+  use super::*;
+
+  fn kind(code: Option<&str>) -> SendErrorKind {
+    SendError::from(SendEmailError {
+      code: code.map(str::to_owned),
+      message: "boom".to_owned(),
+    })
+    .kind
+  }
+
+  #[test]
+  fn send_errors_are_classified() {
+    for code in ["E_RATE_LIMIT_EXCEEDED", "E_DAILY_LIMIT_EXCEEDED"] {
+      assert_eq!(kind(Some(code)), SendErrorKind::Throttled, "{code}");
+    }
+    for code in [
+      "E_RECIPIENT_SUPPRESSED",
+      "E_RECIPIENT_NOT_ALLOWED",
+      "E_RECIPIENT_PLAN_RESTRICTED",
+      "E_VALIDATION_ERROR",
+      "E_CONTENT_TOO_LARGE",
+      "E_HEADER_VALUE_TOO_LONG",
+      "E_HEADERS_TOO_LARGE",
+      "TypeError",
+    ] {
+      assert_eq!(kind(Some(code)), SendErrorKind::Permanent, "{code}");
+    }
+    for code in [
+      Some("E_INTERNAL_SERVER_ERROR"),
+      Some("E_DELIVERY_FAILED"),
+      None,
+    ] {
+      assert_eq!(kind(code), SendErrorKind::Transient, "{code:?}");
+    }
+  }
+
+  #[test]
+  fn references_keep_the_root_and_the_newest_ids() {
+    let short = vec!["<a@jsr.io>".to_owned(), "<b@jsr.io>".to_owned()];
+    assert_eq!(references_header(&short), "<a@jsr.io> <b@jsr.io>");
+
+    let long: Vec<String> = (0..200)
+      .map(|i| format!("<{i:04}-{}@jsr.io>", "x".repeat(20)))
+      .collect();
+    let header = references_header(&long);
+    assert!(header.len() <= MAX_HEADER_VALUE_BYTES);
+    let ids: Vec<&str> = header.split(' ').collect();
+    assert_eq!(ids.first().copied(), Some(long[0].as_str()));
+    assert_eq!(ids.last().copied(), Some(long[199].as_str()));
+    assert_eq!(ids[1], long[200 - (ids.len() - 1)]);
   }
 }

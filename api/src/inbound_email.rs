@@ -42,6 +42,8 @@ const MAX_ATTACHMENTS_PER_MESSAGE: usize = 20;
 /// without bound. Anything longer is truncated with a marker.
 const MAX_BODY_BYTES: usize = 256 * 1024;
 
+const MAX_MESSAGE_ID_BYTES: usize = 255;
+
 pub struct InboundContext<'a> {
   pub db: &'a Database,
   pub buckets: &'a Buckets,
@@ -49,6 +51,11 @@ pub struct InboundContext<'a> {
   pub email_sender: Option<&'a EmailSender>,
   pub email_queue: &'a EmailQueue,
   pub trusted_authserv_id: Option<&'a str>,
+}
+
+pub struct Envelope<'a> {
+  pub from: &'a str,
+  pub to: &'a str,
 }
 
 #[derive(Debug)]
@@ -62,8 +69,10 @@ pub enum InboundError {
 #[derive(Debug)]
 struct InboundEmail {
   from: InboundAddress,
+  single_from: bool,
   subject: Option<String>,
   text_body: Option<String>,
+  truncated: bool,
   headers: Vec<InboundHeader>,
   attachments: Vec<InboundAttachment>,
 }
@@ -87,27 +96,69 @@ struct InboundAttachment {
   content_type: String,
 }
 
+fn without_nul(value: &str) -> String {
+  value.replace('\0', "")
+}
+
+fn truncate_on_char_boundary(text: &mut String, max: usize) -> bool {
+  if text.len() <= max {
+    return false;
+  }
+  let mut end = max;
+  while !text.is_char_boundary(end) {
+    end -= 1;
+  }
+  text.truncate(end);
+  true
+}
+
 impl InboundEmail {
   fn parse(raw: &[u8]) -> Option<Self> {
     let message = mail_parser::MessageParser::default().parse(raw)?;
 
-    let sender = message.from()?.first()?;
+    let mut from_headers = message.all_from();
+    let from_header = from_headers.next()?;
+    let single_from = from_headers.next().is_none()
+      && !from_header.has_groups()
+      && from_header.mailboxes().count() == 1;
+    let sender = from_header.first()?;
     let from = InboundAddress {
-      email: sender.address()?.to_owned(),
-      name: sender.name().map(str::to_owned),
+      email: without_nul(sender.address()?),
+      name: sender.name().map(without_nul),
     };
+    if from.email.is_empty() {
+      return None;
+    }
 
     let headers = message
       .headers()
       .iter()
       .map(|header| InboundHeader {
-        name: header.raw_name().to_owned(),
+        name: without_nul(header.raw_name()),
         value: String::from_utf8_lossy(header.raw_value())
-          .split_whitespace()
+          .split(|c: char| c.is_whitespace() || c == '\0')
+          .filter(|part| !part.is_empty())
           .collect::<Vec<_>>()
           .join(" "),
       })
       .collect();
+
+    let mut text = String::new();
+    let mut truncated = false;
+    for part in message.text_bodies() {
+      let part = part.trim();
+      if part.is_empty() {
+        continue;
+      }
+      if !text.is_empty() {
+        text.push_str("\n\n");
+      }
+      text.push_str(&without_nul(part));
+      if truncate_on_char_boundary(&mut text, MAX_BODY_BYTES) {
+        truncated = true;
+        break;
+      }
+    }
 
     let parts = message.attachments();
     if parts.len() > MAX_ATTACHMENTS_PER_MESSAGE {
@@ -119,7 +170,11 @@ impl InboundEmail {
     }
     let mut attachments = Vec::new();
     for part in parts.take(MAX_ATTACHMENTS_PER_MESSAGE) {
-      let name = part.attachment_name().unwrap_or("attachment").to_owned();
+      let name = part
+        .attachment_name()
+        .map(without_nul)
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "attachment".to_owned());
       let size = part.decoded_len();
       if size > MAX_ATTACHMENT_BYTES {
         tracing::warn!(
@@ -139,14 +194,16 @@ impl InboundEmail {
       attachments.push(InboundAttachment {
         name,
         content: Bytes::from(part.decoded().into_owned()),
-        content_type,
+        content_type: without_nul(&content_type),
       });
     }
 
     Some(InboundEmail {
       from,
-      subject: message.subject().map(str::to_owned),
-      text_body: message.body_text(0).map(Cow::into_owned),
+      single_from,
+      subject: message.subject().map(without_nul),
+      text_body: (!text.is_empty()).then_some(text),
+      truncated,
       headers,
       attachments,
     })
@@ -174,12 +231,25 @@ impl InboundEmail {
   /// problem should not be silently dropped — but the flag is recorded and
   /// surfaced so nobody treats the address as proven.
   fn is_verified(&self, trusted_authserv_id: Option<&str>) -> bool {
+    if !self.single_from {
+      return false;
+    }
     let Some(results) = trusted_authserv_id
       .and_then(|trusted| self.trusted_auth_results(trusted))
     else {
       return false;
     };
-    method_result(&results, "dmarc").as_deref() == Some("pass")
+    let Some(from_domain) = domain_of(&self.from.email) else {
+      return false;
+    };
+    let mut dmarc = results.methods_named("dmarc").peekable();
+    dmarc.peek().is_some()
+      && dmarc.all(|result| {
+        result.result == "pass"
+          && result
+            .property("header.from")
+            .is_none_or(|domain| domain.eq_ignore_ascii_case(from_domain))
+      })
   }
 
   /// The `Authentication-Results` written by the trusted server, if it is
@@ -190,20 +260,19 @@ impl InboundEmail {
   /// anything the sender put in the message themselves — including a header
   /// forged to carry the trusted server's name. Looking past the first would
   /// let a sender award themselves a pass.
-  fn trusted_auth_results(&self, trusted_authserv_id: &str) -> Option<String> {
+  fn trusted_auth_results(
+    &self,
+    trusted_authserv_id: &str,
+  ) -> Option<AuthResults> {
     self
       .headers
       .iter()
       .find(|header| header.name.eq_ignore_ascii_case("Authentication-Results"))
-      .map(|header| strip_comments(&header.value))
-      .filter(|value| {
-        // The authserv-id is everything before the first `;`, optionally
-        // followed by the version the server speaks.
-        value
-          .split(';')
-          .next()
-          .and_then(|id| id.split_whitespace().next())
-          .is_some_and(|id| id.eq_ignore_ascii_case(trusted_authserv_id))
+      .and_then(|header| AuthResults::parse(&header.value))
+      .filter(|results| {
+        results
+          .authserv_id
+          .eq_ignore_ascii_case(trusted_authserv_id)
       })
   }
 
@@ -231,100 +300,291 @@ impl InboundEmail {
     let full = self.text_body.as_deref().unwrap_or_default().trim();
 
     let is_reply = !self.referenced_message_ids().is_empty();
-    let body = is_reply
+    let stripped = is_reply
       .then_some(full)
       .map(strip_quoted_history)
-      .filter(|stripped| !stripped.is_empty())
-      .unwrap_or(full);
+      .filter(|stripped| !stripped.is_empty() && stripped.len() < full.len());
 
-    if body.len() <= MAX_BODY_BYTES {
-      return body.to_owned();
+    match stripped {
+      Some(body) => body.to_owned(),
+      None if self.truncated => format!("{full}\n\n[message truncated]"),
+      None => full.to_owned(),
     }
+  }
 
-    // Cut on a character boundary so the result stays valid UTF-8.
-    let mut end = MAX_BODY_BYTES;
-    while !body.is_char_boundary(end) {
-      end -= 1;
+  fn is_automated(&self, envelope_from: &str) -> bool {
+    let envelope_from = envelope_from.trim();
+    if envelope_from.is_empty() || envelope_from == "<>" {
+      return true;
     }
-    format!("{}\n\n[message truncated]", &body[..end])
+    let first_token = |name: &str| {
+      self.header(name).map(|value| {
+        value
+          .split([';', ' '])
+          .next()
+          .unwrap_or_default()
+          .to_ascii_lowercase()
+      })
+    };
+    if first_token("Auto-Submitted").is_some_and(|value| value != "no") {
+      return true;
+    }
+    if first_token("Precedence").is_some_and(|value| {
+      matches!(value.as_str(), "bulk" | "junk" | "list" | "auto_reply")
+    }) {
+      return true;
+    }
+    first_token("Content-Type").is_some_and(|value| value == "multipart/report")
   }
 }
+
+fn is_valid_message_id(id: &str) -> bool {
+  let Some(inner) = id.strip_prefix('<').and_then(|id| id.strip_suffix('>'))
+  else {
+    return false;
+  };
+  let Some((left, right)) = inner.split_once('@') else {
+    return false;
+  };
+  id.len() <= MAX_MESSAGE_ID_BYTES
+    && !left.is_empty()
+    && !right.is_empty()
+    && inner
+      .bytes()
+      .all(|b| b.is_ascii_graphic() && !matches!(b, b'<' | b'>'))
+}
+
+fn domain_of(address: &str) -> Option<&str> {
+  address
+    .trim()
+    .trim_start_matches('<')
+    .trim_end_matches('>')
+    .rsplit_once('@')
+    .map(|(_, domain)| domain)
+    .filter(|domain| !domain.is_empty())
+}
+
+static ATTRIBUTION_DETAIL_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+  regex::Regex::new(r"@|\d{1,2}:\d{2}|(?:^|\D)(?:19|20)\d{2}(?:\D|$)").unwrap()
+});
 
 fn strip_quoted_history(body: &str) -> &str {
   let lines: Vec<&str> = body.lines().collect();
   let is_blank = |line: &str| line.trim().is_empty();
   let is_quoted = |line: &str| line.trim_start().starts_with('>');
 
-  let Some(quote_start) = (0..lines.len()).find(|&i| {
-    is_quoted(lines[i])
-      && lines[i..]
-        .iter()
-        .all(|line| is_blank(line) || is_quoted(line))
-  }) else {
+  let mut block_start = lines.len();
+  while block_start > 0
+    && (is_blank(lines[block_start - 1]) || is_quoted(lines[block_start - 1]))
+  {
+    block_start -= 1;
+  }
+  let Some(quote_start) =
+    (block_start..lines.len()).find(|&i| is_quoted(lines[i]))
+  else {
     return body;
   };
 
-  let mut attribution_end = quote_start;
-  while attribution_end > 0 && is_blank(lines[attribution_end - 1]) {
-    attribution_end -= 1;
+  let mut cut = quote_start;
+  if block_start > 0 {
+    let last = block_start - 1;
+    let line = lines[last].trim();
+    let wrapped =
+      line.starts_with('<') && last > 0 && !is_blank(lines[last - 1]);
+    let first = if wrapped { last - 1 } else { last };
+    let attribution = lines[first..=last].join(" ");
+    if line.ends_with([':', '：'])
+      && ATTRIBUTION_DETAIL_RE.is_match(&attribution)
+    {
+      cut = first;
+    }
   }
-  let mut attribution_start = attribution_end;
-  while attribution_start > 0 && !is_blank(lines[attribution_start - 1]) {
-    attribution_start -= 1;
-  }
-  let attribution = &lines[attribution_start..attribution_end];
-  let names_a_date_or_address = attribution
-    .iter()
-    .any(|line| line.contains('@') || line.chars().any(char::is_numeric));
-  let is_attribution = (1..=3).contains(&attribution.len())
-    && attribution
-      .last()
-      .is_some_and(|line| line.trim_end().ends_with([':', '：']))
-    && names_a_date_or_address;
 
-  let cut = if is_attribution {
-    attribution_start
-  } else {
-    quote_start
-  };
   let offset = lines[cut].as_ptr() as usize - body.as_ptr() as usize;
   body[..offset].trim_end()
 }
 
-/// Removes RFC 5322 comments — parenthesised, possibly nested — from a header
-/// value.
-///
-/// `Authentication-Results` carries human-readable comments that routinely
-/// contain both `;` and text like `spf=pass`, so anything that reads the header
-/// by splitting or searching has to drop them first or be misled by them.
-fn strip_comments(value: &str) -> String {
-  let mut out = String::with_capacity(value.len());
-  let mut depth = 0usize;
-  for c in value.chars() {
-    match c {
-      '(' => depth += 1,
-      ')' => depth = depth.saturating_sub(1),
-      _ if depth == 0 => out.push(c),
-      _ => {}
-    }
-  }
-  out
+#[derive(Debug)]
+struct AuthResults {
+  authserv_id: String,
+  methods: Vec<AuthMethodResult>,
 }
 
-/// The result recorded for one authentication method in an
-/// `Authentication-Results` value, e.g. `pass` from `spf=pass`.
-///
-/// Expects a value that has already been through [`strip_comments`]. Matches the
-/// method name exactly, so `dkim` does not also match `dkim-atps`.
-fn method_result(value: &str, method: &str) -> Option<String> {
-  // The first segment is the authserv-id, never a method.
-  value.split(';').skip(1).find_map(|segment| {
-    let token = segment.split_whitespace().next()?;
-    let (name, result) = token.split_once('=')?;
-    name
-      .eq_ignore_ascii_case(method)
-      .then(|| result.to_ascii_lowercase())
-  })
+#[derive(Debug)]
+struct AuthMethodResult {
+  method: String,
+  result: String,
+  properties: Vec<(String, String)>,
+}
+
+impl AuthResults {
+  fn parse(value: &str) -> Option<Self> {
+    let mut lexer = AuthResultsLexer {
+      chars: value.chars().peekable(),
+    };
+
+    lexer.skip_cfws()?;
+    let authserv_id = lexer.value()?;
+    lexer.skip_cfws()?;
+    if lexer.peek().is_some_and(|c| c.is_ascii_digit()) {
+      lexer.value()?;
+      lexer.skip_cfws()?;
+    }
+
+    let mut methods = Vec::new();
+    loop {
+      match lexer.peek() {
+        None => break,
+        Some(';') => {
+          lexer.next();
+        }
+        Some(_) => return None,
+      }
+      lexer.skip_cfws()?;
+      if lexer.peek().is_none() {
+        break;
+      }
+
+      let method = lexer.key()?.to_ascii_lowercase();
+      lexer.skip_cfws()?;
+      if lexer.peek() != Some('=') {
+        if method == "none" && methods.is_empty() {
+          continue;
+        }
+        return None;
+      }
+      lexer.next();
+      lexer.skip_cfws()?;
+      let result = lexer.value()?.to_ascii_lowercase();
+      lexer.skip_cfws()?;
+
+      let mut properties = Vec::new();
+      while lexer.peek().is_some_and(|c| c != ';') {
+        let key = lexer.key()?.to_ascii_lowercase();
+        lexer.skip_cfws()?;
+        if lexer.next() != Some('=') {
+          return None;
+        }
+        lexer.skip_cfws()?;
+        let value = lexer.value()?;
+        lexer.skip_cfws()?;
+        properties.push((key, value));
+      }
+
+      methods.push(AuthMethodResult {
+        method,
+        result,
+        properties,
+      });
+    }
+
+    Some(AuthResults {
+      authserv_id,
+      methods,
+    })
+  }
+
+  fn method(&self, name: &'static str) -> Option<&str> {
+    self.methods_named(name).next().map(|m| m.result.as_str())
+  }
+
+  fn methods_named(
+    &self,
+    name: &'static str,
+  ) -> impl Iterator<Item = &AuthMethodResult> {
+    self
+      .methods
+      .iter()
+      .filter(move |m| m.method.split('/').next().unwrap_or_default() == name)
+  }
+}
+
+impl AuthMethodResult {
+  fn property(&self, key: &str) -> Option<&str> {
+    self
+      .properties
+      .iter()
+      .find(|(k, _)| k == key)
+      .map(|(_, v)| v.as_str())
+  }
+}
+
+struct AuthResultsLexer<'a> {
+  chars: std::iter::Peekable<std::str::Chars<'a>>,
+}
+
+impl AuthResultsLexer<'_> {
+  fn peek(&mut self) -> Option<char> {
+    self.chars.peek().copied()
+  }
+
+  fn next(&mut self) -> Option<char> {
+    self.chars.next()
+  }
+
+  fn skip_cfws(&mut self) -> Option<()> {
+    loop {
+      match self.peek() {
+        Some(c) if c.is_whitespace() => {
+          self.next();
+        }
+        Some('(') => {
+          self.next();
+          let mut depth = 1usize;
+          while depth > 0 {
+            match self.next()? {
+              '\\' => {
+                self.next()?;
+              }
+              '(' => depth += 1,
+              ')' => depth -= 1,
+              _ => {}
+            }
+          }
+        }
+        _ => return Some(()),
+      }
+    }
+  }
+
+  fn key(&mut self) -> Option<String> {
+    let mut out = String::new();
+    while let Some(c) = self.peek() {
+      if c.is_whitespace() || matches!(c, ';' | '=' | '(' | ')' | '"') {
+        break;
+      }
+      out.push(c);
+      self.next();
+    }
+    (!out.is_empty()).then_some(out)
+  }
+
+  fn value(&mut self) -> Option<String> {
+    let mut out = String::new();
+    let mut any = false;
+    while let Some(c) = self.peek() {
+      match c {
+        '"' => {
+          self.next();
+          loop {
+            match self.next()? {
+              '\\' => out.push(self.next()?),
+              '"' => break,
+              c => out.push(c),
+            }
+          }
+          any = true;
+        }
+        c if c.is_whitespace() || matches!(c, ';' | '(' | ')') => break,
+        c => {
+          out.push(c);
+          self.next();
+          any = true;
+        }
+      }
+    }
+    any.then_some(out)
+  }
 }
 
 /// Matches the ticket number JSR puts in the subject of every ticket email.
@@ -334,9 +594,12 @@ static TICKET_NUMBER_RE: LazyLock<regex::Regex> =
 #[instrument(name = "inbound_email::ingest", skip_all, fields(ticket_id))]
 pub async fn ingest(
   ctx: InboundContext<'_>,
-  raw: &[u8],
+  envelope: Envelope<'_>,
+  raw: Vec<u8>,
 ) -> Result<(), InboundError> {
-  let Some(mut email) = InboundEmail::parse(raw) else {
+  let parsed = InboundEmail::parse(&raw);
+  drop(raw);
+  let Some(mut email) = parsed else {
     tracing::warn!("rejecting inbound email that could not be read");
     return Err(InboundError::Rejected("message could not be read"));
   };
@@ -348,6 +611,12 @@ pub async fn ingest(
     tracing::warn!("rejecting inbound email with no Message-ID header");
     return Err(InboundError::Rejected("message has no Message-ID header"));
   };
+  if !is_valid_message_id(&email_message_id) {
+    tracing::warn!("rejecting inbound email with an invalid Message-ID header");
+    return Err(InboundError::Rejected(
+      "message has an invalid Message-ID header",
+    ));
+  }
 
   async {
     let ticket_id = resolve_ticket(ctx.db, &email).await?;
@@ -371,15 +640,10 @@ pub async fn ingest(
       .trusted_authserv_id
       .and_then(|trusted| email.trusted_auth_results(trusted));
     tracing::info!(
-      spf = auth_results
-        .as_deref()
-        .and_then(|r| method_result(r, "spf")),
-      dkim = auth_results
-        .as_deref()
-        .and_then(|r| method_result(r, "dkim")),
-      dmarc = auth_results
-        .as_deref()
-        .and_then(|r| method_result(r, "dmarc")),
+      spf = auth_results.as_ref().and_then(|r| r.method("spf")),
+      dkim = auth_results.as_ref().and_then(|r| r.method("dkim")),
+      dmarc = auth_results.as_ref().and_then(|r| r.method("dmarc")),
+      single_from = email.single_from,
       "inbound email authentication results"
     );
 
@@ -404,7 +668,7 @@ pub async fn ingest(
           tracing::info!("ignoring already-ingested inbound email");
         }
       }
-      None => open_ticket(&ctx, message, &email).await?,
+      None => open_ticket(&ctx, &envelope, message, &email).await?,
     }
 
     Ok(())
@@ -439,9 +703,32 @@ async fn resolve_ticket(
   Ok(db.find_ticket_by_number(ticket_number.as_str()).await?)
 }
 
+fn should_auto_reply(
+  ctx: &InboundContext<'_>,
+  envelope: &Envelope<'_>,
+  message: &NewTicketEmailMessage,
+  email: &InboundEmail,
+) -> bool {
+  if !message.author_email_verified || email.is_automated(envelope.from) {
+    return false;
+  }
+  let Some(sender_domain) = domain_of(&message.author_email) else {
+    return false;
+  };
+  let own_domains = [
+    ctx.registry_url.host_str(),
+    ctx.email_sender.and_then(|sender| domain_of(&sender.from)),
+  ];
+  !own_domains
+    .into_iter()
+    .flatten()
+    .any(|own| own.eq_ignore_ascii_case(sender_domain))
+}
+
 /// Opens a new ticket for an email that matched nothing, and acknowledges it.
 async fn open_ticket(
   ctx: &InboundContext<'_>,
+  envelope: &Envelope<'_>,
   message: NewTicketEmailMessage,
   email: &InboundEmail,
 ) -> Result<(), ApiError> {
@@ -455,17 +742,25 @@ async fn open_ticket(
   let domain = ctx.registry_url.host_str().unwrap_or("jsr.io");
   let auto_reply_email_message_id = format!("<{}@{}>", Uuid::new_v4(), domain);
 
+  let send_auto_reply = should_auto_reply(ctx, envelope, &message, email);
+  if !send_auto_reply {
+    tracing::info!("not acknowledging inbound email");
+  }
+
   let reporter_email = message.author_email.clone();
   let reporter_name = message.author_name.clone();
   let in_reply_to = message.email_message_id.clone();
+  let recipient = Some(without_nul(envelope.to.trim()))
+    .filter(|recipient| !recipient.is_empty());
 
   let new_ticket = NewEmailTicket {
     reporter_email: reporter_email.clone(),
     reporter_name: reporter_name.clone(),
     subject: subject.clone(),
     claim_token,
+    recipient,
     message,
-    auto_reply: NewTicketSystemMessage {
+    auto_reply: send_auto_reply.then(|| NewTicketSystemMessage {
       id: Uuid::new_v4(),
       email_message_id: auto_reply_email_message_id.clone(),
       // The email itself is rendered from a template; the ticket timeline just
@@ -473,7 +768,7 @@ async fn open_ticket(
       message:
         "Automatic reply: we received your email and opened this ticket."
           .to_owned(),
-    },
+    }),
   };
 
   let Some((ticket, ..)) = ctx.db.create_ticket_from_email(new_ticket).await?
@@ -484,6 +779,9 @@ async fn open_ticket(
 
   Span::current().record("ticket_id", field::display(ticket.id));
 
+  if !send_auto_reply {
+    return Ok(());
+  }
   let Some(email_sender) = ctx.email_sender else {
     return Ok(());
   };
@@ -576,8 +874,10 @@ mod test {
         email: "someone@example.com".to_owned(),
         name: Some("Someone".to_owned()),
       },
+      single_from: true,
       subject: Some(subject.to_owned()),
       text_body: Some("body".to_owned()),
+      truncated: false,
       headers: headers
         .iter()
         .map(|(name, value)| InboundHeader {
@@ -703,7 +1003,7 @@ mod test {
     let passed = email(
       &[(
         "Authentication-Results",
-        "mx.cloudflare.net; spf=pass (sender is permitted) smtp.mailfrom=leo@example.org; dkim=pass header.i=@example.org; dmarc=pass header.from=example.org",
+        "mx.cloudflare.net; spf=pass (sender is permitted) smtp.mailfrom=leo@example.com; dkim=pass header.i=@example.com; dmarc=pass header.from=example.com",
       )],
       "hi",
     );
@@ -788,20 +1088,187 @@ mod test {
   fn comments_in_the_header_cannot_fake_a_result() {
     // The parenthesised comment contains both a `;` and the text `spf=pass`,
     // and the real result is a failure.
-    let value = "mx.cloudflare.net; spf=fail (sender is not permitted; tried spf=pass) smtp.mailfrom=a@example.org; dkim=fail";
-    let stripped = strip_comments(value);
-    assert_eq!(method_result(&stripped, "spf").as_deref(), Some("fail"));
-    assert_eq!(method_result(&stripped, "dkim").as_deref(), Some("fail"));
+    let value = "mx.cloudflare.net; spf=fail (sender is not permitted; tried spf=pass) smtp.mailfrom=a@example.org; dkim=fail (a \\) dmarc=pass)";
+    let results = AuthResults::parse(value).unwrap();
+    assert_eq!(results.method("spf"), Some("fail"));
+    assert_eq!(results.method("dkim"), Some("fail"));
+    assert_eq!(results.method("dmarc"), None);
 
     let email = email(&[("Authentication-Results", value)], "hi");
     assert!(!email.is_verified(TRUSTED));
   }
 
   #[test]
+  fn quoted_strings_in_the_header_cannot_fake_a_result() {
+    let value = r#"mx.cloudflare.net; spf=pass smtp.mailfrom="x; dmarc=pass y"@attacker.example; dkim=pass header.i="a\"; dmarc=pass "@example.com; dmarc=fail header.from=example.com"#;
+    let results = AuthResults::parse(value).unwrap();
+    assert_eq!(results.method("dmarc"), Some("fail"));
+    assert_eq!(
+      results.methods[0].property("smtp.mailfrom"),
+      Some("x; dmarc=pass y@attacker.example")
+    );
+
+    let email = email(&[("Authentication-Results", value)], "hi");
+    assert!(!email.is_verified(TRUSTED));
+  }
+
+  #[test]
+  fn a_malformed_header_is_not_trusted() {
+    for value in [
+      "mx.cloudflare.net; dmarc=pass (unterminated",
+      "mx.cloudflare.net; dmarc=pass header.from=\"example.com",
+      "mx.cloudflare.net; dmarc",
+      "mx.cloudflare.net dmarc=pass",
+    ] {
+      let email = email(&[("Authentication-Results", value)], "hi");
+      assert!(!email.is_verified(TRUSTED), "{value:?}");
+    }
+  }
+
+  #[test]
+  fn dmarc_must_pass_for_the_from_domain() {
+    let other_domain = email(
+      &[(
+        "Authentication-Results",
+        "mx.cloudflare.net; dmarc=pass header.from=attacker.example",
+      )],
+      "hi",
+    );
+    assert!(!other_domain.is_verified(TRUSTED));
+
+    let mixed = email(
+      &[(
+        "Authentication-Results",
+        "mx.cloudflare.net; dmarc=pass header.from=example.com; dmarc=fail header.from=example.com",
+      )],
+      "hi",
+    );
+    assert!(!mixed.is_verified(TRUSTED));
+
+    let same_domain = email(
+      &[(
+        "Authentication-Results",
+        "mx.cloudflare.net; dmarc=pass (p=none) header.from=EXAMPLE.com",
+      )],
+      "hi",
+    );
+    assert!(same_domain.is_verified(TRUSTED));
+  }
+
+  #[test]
+  fn only_a_single_from_mailbox_can_be_verified() {
+    let results = "Authentication-Results: mx.cloudflare.net; dmarc=pass header.from=example.com\r\n";
+    let rest = "Message-ID: <a@example.com>\r\n\r\nhi\r\n";
+    for from in [
+      "From: someone@example.com, attacker@evil.example\r\n",
+      "From: someone@example.com\r\nFrom: attacker@evil.example\r\n",
+      "From: group: someone@example.com;\r\n",
+    ] {
+      let raw = format!("{results}{from}{rest}");
+      let email = InboundEmail::parse(raw.as_bytes()).unwrap();
+      assert!(!email.is_verified(TRUSTED), "{from:?}");
+    }
+
+    let raw = format!("{results}From: someone@example.com\r\n{rest}");
+    let email = InboundEmail::parse(raw.as_bytes()).unwrap();
+    assert!(email.is_verified(TRUSTED));
+  }
+
+  #[test]
   fn method_names_are_matched_whole() {
-    let value = strip_comments("mx.cloudflare.net; dkim-atps=pass; dkim=fail");
+    let results =
+      AuthResults::parse("mx.cloudflare.net; dkim-atps=pass; dkim=fail")
+        .unwrap();
     // `dkim-atps` must not be read as `dkim`.
-    assert_eq!(method_result(&value, "dkim").as_deref(), Some("fail"));
+    assert_eq!(results.method("dkim"), Some("fail"));
+  }
+
+  #[test]
+  fn text_after_inline_media_is_kept() {
+    let raw = concat!(
+      "From: someone@example.com\r\n",
+      "Message-ID: <a@example.com>\r\n",
+      "MIME-Version: 1.0\r\n",
+      "Content-Type: multipart/mixed; boundary=\"b\"\r\n",
+      "\r\n",
+      "--b\r\n",
+      "Content-Type: text/plain\r\n",
+      "\r\n",
+      "before\r\n",
+      "--b\r\n",
+      "Content-Type: image/png\r\n",
+      "Content-Disposition: inline; filename=\"shot.png\"\r\n",
+      "Content-Transfer-Encoding: base64\r\n",
+      "\r\n",
+      "aGVsbG8=\r\n",
+      "--b\r\n",
+      "Content-Type: text/plain\r\n",
+      "\r\n",
+      "after\r\n",
+      "--b--\r\n",
+    );
+    let email = InboundEmail::parse(raw.as_bytes()).unwrap();
+    assert_eq!(email.body(), "before\n\nafter");
+  }
+
+  #[test]
+  fn nul_bytes_are_removed() {
+    let raw = "From: \"Some\0One\" <someone@example.com>\r\nSubject: he\0lp\r\nX-Thing: a\0b\r\nMessage-ID: <a@example.com>\r\n\r\nhel\0lo\r\n";
+    let email = InboundEmail::parse(raw.as_bytes()).unwrap();
+    assert_eq!(email.from.name.as_deref(), Some("SomeOne"));
+    assert_eq!(email.subject.as_deref(), Some("help"));
+    assert_eq!(email.header("X-Thing"), Some("a b"));
+    assert_eq!(email.body(), "hello");
+  }
+
+  #[test]
+  fn message_ids_are_validated() {
+    for id in ["<a@example.com>", "<a.b+c@[127.0.0.1]>"] {
+      assert!(is_valid_message_id(id), "{id:?}");
+    }
+    let long = format!("<{}@example.com>", "a".repeat(250));
+    for id in [
+      "a@example.com",
+      "<>",
+      "<a>",
+      "<@example.com>",
+      "<a@>",
+      "<a b@example.com>",
+      "<a<b@example.com>",
+      long.as_str(),
+    ] {
+      assert!(!is_valid_message_id(id), "{id:?}");
+    }
+  }
+
+  #[test]
+  fn automated_mail_is_recognised() {
+    assert!(!email(&[], "hi").is_automated("someone@example.com"));
+    assert!(
+      !email(&[("Auto-Submitted", "no")], "hi")
+        .is_automated("someone@example.com")
+    );
+    assert!(email(&[], "hi").is_automated(""));
+    assert!(email(&[], "hi").is_automated("<>"));
+    for header in [
+      ("Auto-Submitted", "auto-replied"),
+      (
+        "Auto-Submitted",
+        "auto-generated; owner-email=x@example.com",
+      ),
+      ("Precedence", "bulk"),
+      ("Precedence", "List"),
+      ("Precedence", "auto_reply"),
+      (
+        "Content-Type",
+        "multipart/report; report-type=delivery-status",
+      ),
+    ] {
+      assert!(
+        email(&[header], "hi").is_automated("someone@example.com"),
+        "{header:?}"
+      );
+    }
   }
 
   #[test]
@@ -851,6 +1318,15 @@ mod test {
 
     let own_words = "this is what I ran:\n\n> old text";
     assert_eq!(strip_quoted_history(own_words), "this is what I ran:");
+
+    let version = "it fails with this error on deno 2.1:\n> error: boom";
+    assert_eq!(
+      strip_quoted_history(version),
+      "it fails with this error on deno 2.1:"
+    );
+
+    let above = "new text\nOn Mon, 1 Jan 2026 at 10:00, JSR <help@jsr.io> wrote:\n> old text";
+    assert_eq!(strip_quoted_history(above), "new text");
   }
 
   #[test]
@@ -872,9 +1348,12 @@ mod test {
 
   #[test]
   fn oversized_bodies_are_truncated_on_a_char_boundary() {
-    let mut email = email(&[], "hi");
     // Multi-byte characters so a naive byte cut would split one in half.
-    email.text_body = Some("é".repeat(MAX_BODY_BYTES));
+    let raw = format!(
+      "From: someone@example.com\r\nMessage-ID: <a@example.com>\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nx{}\r\n",
+      "é".repeat(MAX_BODY_BYTES)
+    );
+    let email = InboundEmail::parse(raw.as_bytes()).unwrap();
     let body = email.body();
     assert!(body.ends_with("[message truncated]"));
     assert!(body.len() < MAX_BODY_BYTES + 64);
@@ -900,6 +1379,17 @@ mod integration {
     subject: &str,
     headers: &[(&str, &str)],
   ) -> String {
+    format!(
+      "Authentication-Results: {TEST_TRUSTED_AUTHSERV_ID}; dmarc=pass\r\n{}",
+      unverified_inbound(message_id, subject, headers)
+    )
+  }
+
+  fn unverified_inbound(
+    message_id: &str,
+    subject: &str,
+    headers: &[(&str, &str)],
+  ) -> String {
     let mut raw = format!(
       "From: Someone <someone@example.com>\r\nTo: help@jsr.io\r\nSubject: {subject}\r\nMessage-ID: {message_id}\r\n"
     );
@@ -920,7 +1410,11 @@ mod integration {
         email_queue: &EmailQueue(None),
         trusted_authserv_id: Some(TEST_TRUSTED_AUTHSERV_ID),
       },
-      raw.as_bytes(),
+      super::Envelope {
+        from: "someone@example.com",
+        to: "help@jsr.io",
+      },
+      raw.as_bytes().to_vec(),
     )
     .await
   }
@@ -1218,6 +1712,34 @@ mod integration {
       "no deliveries are queued when email is not configured"
     );
     assert_eq!(ticket.messages.len(), 2);
+    assert_eq!(ticket.meta, json!({ "recipient": "help@jsr.io" }));
+  }
+
+  #[tokio::test]
+  async fn unverified_or_automated_email_gets_no_auto_reply() {
+    let mut t = TestSetup::new().await;
+
+    deliver(&t, unverified_inbound("<a@example.com>", "Unverified", &[])).await;
+    deliver(
+      &t,
+      inbound(
+        "<b@example.com>",
+        "Out of office",
+        &[("Auto-Submitted", "auto-replied")],
+      ),
+    )
+    .await;
+
+    for ticket in all_tickets(&mut t).await {
+      assert_eq!(ticket.messages.len(), 1, "{:?}", ticket.subject);
+    }
+  }
+
+  #[tokio::test]
+  async fn email_with_an_invalid_message_id_is_refused() {
+    let t = TestSetup::new().await;
+    let result = try_deliver(&t, &inbound("not-an-id", "Help", &[])).await;
+    assert!(matches!(result, Err(InboundError::Rejected(_))));
   }
 
   #[tokio::test]
@@ -1234,6 +1756,7 @@ mod integration {
         message_id: Some("<x@jsr.io>".to_owned()),
         in_reply_to: None,
         reference_ids: vec![],
+        auto_submitted: None,
       })
       .await
       .unwrap();
@@ -1246,7 +1769,7 @@ mod integration {
       vec![id]
     );
 
-    db.mark_email_delivery_sent(id, "<sent@example.net>")
+    db.mark_email_delivery_sent(id, Some("<sent@example.net>"))
       .await
       .unwrap();
 
@@ -1284,6 +1807,7 @@ mod integration {
         message_id: Some(message_id.to_owned()),
         in_reply_to: references.last().cloned(),
         reference_ids: references,
+        auto_submitted: None,
       }
     };
     let first = db
@@ -1298,7 +1822,7 @@ mod integration {
       .await
       .unwrap();
 
-    db.mark_email_delivery_sent(first, "<sent@example.net>")
+    db.mark_email_delivery_sent(first, Some("<sent@example.net>"))
       .await
       .unwrap();
 
@@ -1344,6 +1868,7 @@ mod integration {
         message_id: None,
         in_reply_to: None,
         reference_ids: vec![],
+        auto_submitted: None,
       })
       .await
       .unwrap();
@@ -1367,6 +1892,99 @@ mod integration {
     );
   }
 
+  fn threaded_delivery(
+    message_id: &str,
+    in_reply_to: Option<&str>,
+  ) -> shared::models::NewEmailDelivery {
+    shared::models::NewEmailDelivery {
+      to_address: "someone@example.com".to_owned(),
+      subject: "subject".to_owned(),
+      body_text: "text".to_owned(),
+      body_html: "<p>html</p>".to_owned(),
+      message_id: Some(message_id.to_owned()),
+      in_reply_to: in_reply_to.map(str::to_owned),
+      reference_ids: in_reply_to.map(str::to_owned).into_iter().collect(),
+      auto_submitted: None,
+    }
+  }
+
+  #[tokio::test]
+  async fn a_reply_waits_for_the_email_it_answers_to_be_sent() {
+    let t = TestSetup::new().await;
+    let db = t.ephemeral_database.database.as_ref().unwrap();
+
+    let first = db
+      .enqueue_email(threaded_delivery("<first@jsr.io>", None))
+      .await
+      .unwrap();
+    let second = db
+      .enqueue_email(threaded_delivery(
+        "<second@jsr.io>",
+        Some("<first@jsr.io>"),
+      ))
+      .await
+      .unwrap();
+
+    assert!(!db.email_delivery_awaits_unsent(first).await.unwrap());
+    assert!(db.email_delivery_awaits_unsent(second).await.unwrap());
+    assert!(!crate::emails::deliver(db, None, second).await.unwrap());
+    let waiting = db
+      .get_pending_email_delivery(second)
+      .await
+      .unwrap()
+      .unwrap();
+    assert_eq!(waiting.attempts, 0);
+
+    db.mark_email_delivery_sent(first, Some("<sent@example.net>"))
+      .await
+      .unwrap();
+    assert!(!db.email_delivery_awaits_unsent(second).await.unwrap());
+    let ready = db
+      .get_pending_email_delivery(second)
+      .await
+      .unwrap()
+      .unwrap();
+    assert_eq!(ready.in_reply_to.as_deref(), Some("<sent@example.net>"));
+  }
+
+  #[tokio::test]
+  async fn a_delivery_is_claimed_and_marked_sent_only_once() {
+    let t = TestSetup::new().await;
+    let db = t.ephemeral_database.database.as_ref().unwrap();
+
+    let first = db
+      .enqueue_email(threaded_delivery("<first@jsr.io>", None))
+      .await
+      .unwrap();
+    let reply = db
+      .enqueue_email(threaded_delivery(
+        "<reply@jsr.io>",
+        Some("<first@jsr.io>"),
+      ))
+      .await
+      .unwrap();
+
+    assert!(db.claim_email_delivery(first, 300).await.unwrap());
+    assert!(!db.claim_email_delivery(first, 300).await.unwrap());
+    db.release_email_delivery(first, "E_RATE_LIMIT_EXCEEDED: slow down")
+      .await
+      .unwrap();
+    let released = db.get_pending_email_delivery(first).await.unwrap().unwrap();
+    assert_eq!(released.attempts, 0);
+    assert!(db.claim_email_delivery(first, 300).await.unwrap());
+
+    db.mark_email_delivery_sent(first, Some("<one@example.net>"))
+      .await
+      .unwrap();
+    db.mark_email_delivery_sent(first, Some("<two@example.net>"))
+      .await
+      .unwrap();
+    assert!(!db.claim_email_delivery(first, 300).await.unwrap());
+
+    let reply = db.get_pending_email_delivery(reply).await.unwrap().unwrap();
+    assert_eq!(reply.in_reply_to.as_deref(), Some("<one@example.net>"));
+  }
+
   #[tokio::test]
   async fn a_delivery_is_abandoned_after_too_many_failures() {
     let t = TestSetup::new().await;
@@ -1381,6 +1999,7 @@ mod integration {
         message_id: None,
         in_reply_to: None,
         reference_ids: vec![],
+        auto_submitted: None,
       })
       .await
       .unwrap();
@@ -1703,10 +2322,10 @@ mod integration {
       format!("{TEST_TRUSTED_AUTHSERV_ID}; spf=pass; dkim=pass; dmarc=pass");
     let verified = format!(
       "Authentication-Results: {results}\r\n{}",
-      inbound("<a@example.com>", "Help", &[])
+      unverified_inbound("<a@example.com>", "Help", &[])
     );
     deliver(&t, verified).await;
-    deliver(&t, inbound("<b@example.com>", "Other", &[])).await;
+    deliver(&t, unverified_inbound("<b@example.com>", "Other", &[])).await;
 
     let mut tickets = all_tickets(&mut t).await;
     tickets.sort_by(|a, b| a.subject.cmp(&b.subject));

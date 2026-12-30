@@ -42,8 +42,8 @@ locals {
 
     "EMAIL_FROM" = "help@${var.domain_name}"
 
-    // Email Routing checks SPF and DKIM before it hands a message to the
-    // worker, and records the results under this name.
+    // Email Routing checks DMARC before it hands a message to the worker, and
+    // records the result under this name.
     "INBOUND_TRUSTED_AUTHSERV_ID" = "mx.cloudflare.net"
     "EMAIL_FROM_NAME"             = var.email_from_name
 

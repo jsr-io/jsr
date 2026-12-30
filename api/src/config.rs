@@ -169,8 +169,8 @@ pub struct Config {
   )]
   /// The `authserv-id` of the mail server that hands inbound mail to the
   /// Worker, `mx.cloudflare.net` for Cloudflare Email Routing. Its
-  /// `Authentication-Results` header is trusted for SPF and DKIM. Every sender
-  /// is recorded as unverified if unset.
+  /// `Authentication-Results` header is trusted for its DMARC result. Every
+  /// sender is recorded as unverified if unset.
   pub inbound_trusted_authserv_id: Option<String>,
 
   #[clap(long = "email_from", env = "EMAIL_FROM")]

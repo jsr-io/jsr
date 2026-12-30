@@ -452,6 +452,19 @@ mod worker {
       .map_err(|e| JsValue::from_str(&format!("config: {e}")))
   }
 
+  async fn read_raw_message(
+    message: &::worker::ForwardableEmailMessage,
+  ) -> ::worker::Result<Vec<u8>> {
+    use futures::StreamExt;
+    let size = (message.raw_size() as usize).min(32 * 1024 * 1024);
+    let mut raw = Vec::with_capacity(size);
+    let mut stream = message.raw_byte_stream();
+    while let Some(chunk) = stream.next().await {
+      raw.extend_from_slice(&chunk?);
+    }
+    Ok(raw)
+  }
+
   #[wasm_bindgen(experimental_tokio = "isolated")]
   pub async fn fetch(
     request: web_sys::Request,
@@ -481,10 +494,11 @@ mod worker {
     let trusted_authserv_id = config.inbound_trusted_authserv_id.clone();
     shared::worker_spans::in_active_span(worker_js::with_background(async {
       let options = build_options(config).await;
-      let raw = message
-        .raw_bytes()
+      let raw = read_raw_message(&message)
         .await
         .map_err(|e| JsValue::from_str(&format!("reading message: {e}")))?;
+      let envelope_from = message.from();
+      let envelope_to = message.to();
 
       let result = inbound_email::ingest(
         InboundContext {
@@ -495,7 +509,11 @@ mod worker {
           email_queue: &EmailQueue(options.email_queue),
           trusted_authserv_id: trusted_authserv_id.as_deref(),
         },
-        &raw,
+        inbound_email::Envelope {
+          from: &envelope_from,
+          to: &envelope_to,
+        },
+        raw,
       )
       .await;
 
