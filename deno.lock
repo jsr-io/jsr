@@ -7,27 +7,39 @@
     "jsr:@deno/graph@0.100": "0.100.1",
     "jsr:@deno/graph@0.86": "0.86.9",
     "jsr:@denosaurs/emoji@0.3": "0.3.1",
+    "jsr:@kt3k/license-checker@3.2.11": "3.2.11",
     "jsr:@matmen/imagescript@^1.3.1": "1.3.1",
     "jsr:@std/assert@*": "1.0.19",
+    "jsr:@std/assert@0.218": "0.218.2",
+    "jsr:@std/async@0.218.0": "0.218.0",
     "jsr:@std/async@^1.0.8": "1.0.9",
+    "jsr:@std/bytes@0.218.0": "0.218.0",
     "jsr:@std/bytes@^1.0.6": "1.0.6",
+    "jsr:@std/cli@0.218.0": "0.218.0",
     "jsr:@std/cli@1": "1.0.28",
+    "jsr:@std/cli@^1.0.32": "1.0.32",
     "jsr:@std/collections@^1.0.9": "1.1.3",
     "jsr:@std/collections@^1.1.3": "1.1.3",
     "jsr:@std/crypto@^1.0.5": "1.0.5",
     "jsr:@std/dotenv@0.225": "0.225.6",
     "jsr:@std/encoding@^1.0.10": "1.0.10",
+    "jsr:@std/fmt@0.218.0": "0.218.0",
     "jsr:@std/fmt@^1.0.3": "1.0.9",
     "jsr:@std/fmt@^1.0.8": "1.0.9",
     "jsr:@std/front-matter@^1.0.5": "1.0.5",
+    "jsr:@std/fs@0.218.0": "0.218.0",
     "jsr:@std/fs@1": "1.0.23",
     "jsr:@std/fs@^1.0.6": "1.0.23",
     "jsr:@std/internal@^1.0.12": "1.0.12",
+    "jsr:@std/io@0.218.0": "0.218.0",
     "jsr:@std/io@0.225": "0.225.3",
+    "jsr:@std/path@0.218": "0.218.0",
+    "jsr:@std/path@0.218.0": "0.218.0",
     "jsr:@std/path@^1.0.8": "1.1.4",
     "jsr:@std/path@^1.1.4": "1.1.4",
     "jsr:@std/semver@^1.0.8": "1.0.8",
     "jsr:@std/streams@^1.0.17": "1.0.17",
+    "jsr:@std/tar@~0.1.10": "0.1.10",
     "jsr:@std/toml@^1.0.1": "1.0.2",
     "jsr:@std/yaml@^1.0.5": "1.0.5",
     "npm:@cloudflare/workers-types@*": "4.20260301.1",
@@ -50,7 +62,7 @@
         "jsr:@deno/graph@0.86",
         "jsr:@std/fmt@^1.0.3",
         "jsr:@std/fs@^1.0.6",
-        "jsr:@std/io",
+        "jsr:@std/io@0.225",
         "jsr:@std/path@^1.0.8"
       ]
     },
@@ -85,8 +97,23 @@
     "@denosaurs/emoji@0.3.1": {
       "integrity": "b0aed5f55dec99e83da7c9637fe0a36d1d6252b7c99deaaa3fc5dea3fcf3da8b"
     },
+    "@kt3k/license-checker@3.2.11": {
+      "integrity": "d38aba76286a01016da593030f1df42f1c787cb3bf4b8a8f65d861d6589a81a5",
+      "dependencies": [
+        "jsr:@std/async@0.218.0",
+        "jsr:@std/bytes@0.218.0",
+        "jsr:@std/cli@0.218.0",
+        "jsr:@std/fmt@0.218.0",
+        "jsr:@std/fs@0.218.0",
+        "jsr:@std/io@0.218.0",
+        "jsr:@std/path@0.218.0"
+      ]
+    },
     "@matmen/imagescript@1.3.1": {
       "integrity": "8b3d4fc6a4597259ede419497c7dce9cc523bfdc0fa25f95a33dfab2135cc59b"
+    },
+    "@std/assert@0.218.2": {
+      "integrity": "7f0a5a1a8cf86607cd6c2c030584096e1ffad27fc9271429a8cb48cfbdee5eaf"
     },
     "@std/assert@1.0.19": {
       "integrity": "eaada96ee120cb980bc47e040f82814d786fe8162ecc53c91d8df60b8755991e",
@@ -94,17 +121,32 @@
         "jsr:@std/internal"
       ]
     },
+    "@std/async@0.218.0": {
+      "integrity": "2c610210ae6b36afd1c1053635ed955b5abaccbe56f47aa964583a6f0994d223"
+    },
     "@std/async@1.0.9": {
       "integrity": "c6472fd0623b3f3daae023cdf7ca5535e1b721dfbf376562c0c12b3fb4867f91"
     },
+    "@std/bytes@0.218.0": {
+      "integrity": "89ab0ee24018ae51d836ca3ef625b2608877b0f673fd2e291d76cd8bf3170405"
+    },
     "@std/bytes@1.0.6": {
       "integrity": "f6ac6adbd8ccd99314045f5703e23af0a68d7f7e58364b47d2c7f408aeb5820a"
+    },
+    "@std/cli@0.218.0": {
+      "integrity": "8d82bea44d7b9209c07966531bb5749490c6097f29237767807375e7010f535a",
+      "dependencies": [
+        "jsr:@std/assert@0.218"
+      ]
     },
     "@std/cli@1.0.28": {
       "integrity": "74ef9b976db59ca6b23a5283469c9072be6276853807a83ec6c7ce412135c70a",
       "dependencies": [
         "jsr:@std/internal"
       ]
+    },
+    "@std/cli@1.0.32": {
+      "integrity": "188b3a100d6202d64e3f5bd3d799c7fa4f6d77f92cc65eb7f641c1fa0aa92a66"
     },
     "@std/collections@1.0.9": {
       "integrity": "4f58104ead08a04a2199374247f07befe50ba01d9cca8cbb23ab9a0419921e71"
@@ -121,6 +163,9 @@
     "@std/encoding@1.0.10": {
       "integrity": "8783c6384a2d13abd5e9e87a7ae0520a30e9f56aeeaa3bdf910a3eaaf5c811a1"
     },
+    "@std/fmt@0.218.0": {
+      "integrity": "6f37406fdc2ea550a62c1e69fa722e09ab605d934a86696bee7e86c84fb34faa"
+    },
     "@std/fmt@1.0.9": {
       "integrity": "2487343e8899fb2be5d0e3d35013e54477ada198854e52dd05ed0422eddcabe0"
     },
@@ -129,6 +174,13 @@
       "dependencies": [
         "jsr:@std/toml",
         "jsr:@std/yaml"
+      ]
+    },
+    "@std/fs@0.218.0": {
+      "integrity": "a9e1b7d55e84f6c5ed959b142a2534f5b000c6bbf5b132ab39970a5c5af3fd21",
+      "dependencies": [
+        "jsr:@std/assert@0.218",
+        "jsr:@std/path@0.218"
       ]
     },
     "@std/fs@1.0.23": {
@@ -141,10 +193,19 @@
     "@std/internal@1.0.12": {
       "integrity": "972a634fd5bc34b242024402972cd5143eac68d8dffaca5eaa4dba30ce17b027"
     },
+    "@std/io@0.218.0": {
+      "integrity": "67b2e7556b7c1e0e26f8750a58ca2c298f326b0dc5bf28c4db253bfde87bf699"
+    },
     "@std/io@0.225.3": {
       "integrity": "27b07b591384d12d7b568f39e61dff966b8230559122df1e9fd11cc068f7ddd1",
       "dependencies": [
-        "jsr:@std/bytes"
+        "jsr:@std/bytes@^1.0.6"
+      ]
+    },
+    "@std/path@0.218.0": {
+      "integrity": "dd555120179d3424e65468767b87322724c4a4d35215766d81ed3bccf700250c",
+      "dependencies": [
+        "jsr:@std/assert@0.218"
       ]
     },
     "@std/path@1.1.4": {
@@ -159,7 +220,13 @@
     "@std/streams@1.0.17": {
       "integrity": "7859f3d9deed83cf4b41f19223d4a67661b3d3819e9fc117698f493bf5992140",
       "dependencies": [
-        "jsr:@std/bytes"
+        "jsr:@std/bytes@^1.0.6"
+      ]
+    },
+    "@std/tar@0.1.10": {
+      "integrity": "6bf907f3a4bc8bfef42973ba132d946756a6161ef6b914a9e1c06debe664db17",
+      "dependencies": [
+        "jsr:@std/streams"
       ]
     },
     "@std/toml@1.0.2": {
@@ -494,6 +561,7 @@
       "jsr:@deno/gfm@0.10",
       "jsr:@std/async@^1.0.8",
       "jsr:@std/bytes@^1.0.6",
+      "jsr:@std/cli@^1.0.32",
       "jsr:@std/collections@^1.1.3",
       "jsr:@std/crypto@^1.0.5",
       "jsr:@std/encoding@^1.0.10",
@@ -502,6 +570,7 @@
       "jsr:@std/path@^1.0.8",
       "jsr:@std/semver@^1.0.8",
       "jsr:@std/streams@^1.0.17",
+      "jsr:@std/tar@~0.1.10",
       "npm:@mdn/browser-compat-data@^7.1.6",
       "npm:algoliasearch@5",
       "npm:github-slugger@2"

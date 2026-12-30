@@ -9,6 +9,8 @@ mod tarball;
 mod tasks;
 
 #[cfg(test)]
+mod perf;
+#[cfg(test)]
 mod test;
 
 use axum::Router;

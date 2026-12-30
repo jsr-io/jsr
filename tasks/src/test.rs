@@ -10,6 +10,7 @@ use shared::db::CreatePublishingTaskResult;
 use shared::external::cloudflare::CachePurge;
 use shared::ids::PackageName;
 use shared::ids::PackagePath;
+use shared::ids::ScopeName;
 use shared::ids::Version;
 use shared::models::NewPublishingTask;
 use shared::models::PublishingTask;
@@ -47,11 +48,31 @@ pub async fn try_process_tarball_setup2(
   version: &Version,
   jsonc: bool,
 ) -> Result<PublishingTask, TaskError> {
-  let scope_name = "scope".try_into().unwrap();
+  let config_file =
+    PackagePath::try_from(format!("/jsr.json{}", if jsonc { "c" } else { "" }))
+      .unwrap();
+  publish_tarball(
+    t,
+    tarball_data,
+    &"scope".try_into().unwrap(),
+    package_name,
+    version,
+    &config_file,
+  )
+  .await
+}
 
+pub async fn publish_tarball(
+  t: &TestSetup,
+  tarball_data: Bytes,
+  scope_name: &ScopeName,
+  package_name: &PackageName,
+  version: &Version,
+  config_file: &PackagePath,
+) -> Result<PublishingTask, TaskError> {
   let res = t
     .db()
-    .create_package(&scope_name, package_name)
+    .create_package(scope_name, package_name)
     .await
     .unwrap();
   assert!(
@@ -63,14 +84,10 @@ pub async fn try_process_tarball_setup2(
     .db()
     .create_publishing_task(NewPublishingTask {
       user_id: Some(t.user1.user.id),
-      package_scope: &scope_name,
+      package_scope: scope_name,
       package_name,
       package_version: version,
-      config_file: &PackagePath::try_from(format!(
-        "/jsr.json{}",
-        if jsonc { "c" } else { "" }
-      ))
-      .unwrap(),
+      config_file,
     })
     .await
     .unwrap()
