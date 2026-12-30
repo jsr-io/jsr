@@ -470,6 +470,7 @@ from_row!(EmailDelivery {
   message_id,
   in_reply_to,
   reference_ids,
+  auto_submitted,
   attempts,
   sent_at,
   abandoned_at,

@@ -4203,15 +4203,15 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
   }
 
   /// Queues an email for delivery. The row is the durable record; actually
-  /// handing it to Postmark happens in `/tasks/send_email`.
+  /// sending it happens in `/tasks/send_email`.
   #[instrument(name = "Database::enqueue_email", skip(self, delivery), err)]
   pub async fn enqueue_email(
     &self,
     delivery: NewEmailDelivery,
   ) -> Result<Uuid> {
-    query_scalar(r#"INSERT INTO email_deliveries (to_address, subject, body_text, body_html, message_id, in_reply_to, reference_ids)
-          VALUES ($1, $2, $3, $4, $5, $6, $7)
-          RETURNING id"#, &[&delivery.to_address, &delivery.subject, &delivery.body_text, &delivery.body_html, &delivery.message_id, &delivery.in_reply_to, &delivery.reference_ids])
+    query_scalar(r#"INSERT INTO email_deliveries (to_address, subject, body_text, body_html, message_id, in_reply_to, reference_ids, auto_submitted)
+          VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+          RETURNING id"#, &[&delivery.to_address, &delivery.subject, &delivery.body_text, &delivery.body_html, &delivery.message_id, &delivery.in_reply_to, &delivery.reference_ids, &delivery.auto_submitted])
     .fetch_one(&self.pool)
     .await
   }
@@ -4224,18 +4224,123 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
     &self,
     id: Uuid,
   ) -> Result<Option<EmailDelivery>> {
-    query_as::<EmailDelivery>(r#"SELECT id, to_address, subject, body_text, body_html, message_id, in_reply_to, reference_ids, attempts, sent_at, abandoned_at, last_error, updated_at, created_at
+    query_as::<EmailDelivery>(r#"SELECT id, to_address, subject, body_text, body_html, message_id, in_reply_to, reference_ids, auto_submitted, attempts, sent_at, abandoned_at, last_error, updated_at, created_at
         FROM email_deliveries
         WHERE id = $1 AND sent_at IS NULL AND abandoned_at IS NULL"#, &[&id])
     .fetch_optional(&self.pool)
     .await
   }
 
-  #[instrument(name = "Database::mark_email_delivery_sent", skip(self), err)]
-  pub async fn mark_email_delivery_sent(&self, id: Uuid) -> Result<()> {
-    query(r#"UPDATE email_deliveries SET sent_at = now(), attempts = attempts + 1 WHERE id = $1"#, &[&id])
+  #[instrument(name = "Database::claim_email_delivery", skip(self), err)]
+  pub async fn claim_email_delivery(
+    &self,
+    id: Uuid,
+    claim_secs: i64,
+  ) -> Result<Option<DateTime<Utc>>> {
+    query_scalar(
+      r#"UPDATE email_deliveries
+        SET claimed_until = now() + make_interval(secs => $2::double precision)
+        WHERE id = $1 AND sent_at IS NULL AND abandoned_at IS NULL
+          AND (claimed_until IS NULL OR claimed_until < now())
+        RETURNING claimed_until"#,
+      &[&id, &(claim_secs as f64)],
+    )
+    .fetch_optional(&self.pool)
+    .await
+  }
+
+  #[instrument(
+    name = "Database::email_delivery_awaits_unsent",
+    skip(self),
+    err
+  )]
+  pub async fn email_delivery_awaits_unsent(&self, id: Uuid) -> Result<bool> {
+    query_scalar(
+      r#"SELECT EXISTS (
+          SELECT 1 FROM email_deliveries this, email_deliveries other
+          WHERE this.id = $1 AND other.id <> this.id
+            AND this.sent_at IS NULL AND this.abandoned_at IS NULL
+            AND other.sent_at IS NULL AND other.abandoned_at IS NULL
+            AND other.message_id IS NOT NULL
+            AND (other.message_id = this.in_reply_to
+              OR other.message_id = ANY(this.reference_ids)))"#,
+      &[&id],
+    )
+    .fetch_one(&self.pool)
+    .await
+  }
+
+  #[instrument(name = "Database::release_email_delivery", skip(self), err)]
+  pub async fn release_email_delivery(
+    &self,
+    id: Uuid,
+    claim: DateTime<Utc>,
+    reason: &str,
+    retry_after_secs: i64,
+  ) -> Result<()> {
+    query(
+      r#"UPDATE email_deliveries
+        SET claimed_until = now() + make_interval(secs => $4::double precision),
+            last_error = $3
+        WHERE id = $1 AND claimed_until = $2
+          AND sent_at IS NULL AND abandoned_at IS NULL"#,
+      &[&id, &claim, &reason, &(retry_after_secs as f64)],
+    )
     .execute(&self.pool)
     .await?;
+    Ok(())
+  }
+
+  #[instrument(name = "Database::mark_email_delivery_sent", skip(self), err)]
+  pub async fn mark_email_delivery_sent(
+    &self,
+    id: Uuid,
+    sent_message_id: Option<&str>,
+  ) -> Result<()> {
+    let mut conn = self.pool.get().await?;
+    let tx = conn.transaction().await?;
+
+    let queued_message_id: Option<Option<String>> = query_scalar(
+      r#"UPDATE email_deliveries
+        SET sent_at = now(), attempts = attempts + 1, claimed_until = NULL
+        WHERE id = $1 AND sent_at IS NULL
+        RETURNING message_id"#,
+      &[&id],
+    )
+    .fetch_optional(&tx)
+    .await?;
+
+    if let (Some(Some(queued_message_id)), Some(sent_message_id)) =
+      (queued_message_id, sent_message_id)
+    {
+      query(
+        r#"UPDATE email_deliveries SET message_id = $2 WHERE id = $1"#,
+        &[&id, &sent_message_id],
+      )
+      .execute(&tx)
+      .await?;
+
+      query(
+        r#"UPDATE ticket_messages SET email_message_id = $2
+          WHERE email_message_id = $1"#,
+        &[&queued_message_id, &sent_message_id],
+      )
+      .execute(&tx)
+      .await?;
+
+      query(
+        r#"UPDATE email_deliveries
+          SET in_reply_to = CASE WHEN in_reply_to = $1 THEN $2 ELSE in_reply_to END,
+              reference_ids = array_replace(reference_ids, $1, $2)
+          WHERE sent_at IS NULL AND abandoned_at IS NULL
+            AND (in_reply_to = $1 OR $1 = ANY(reference_ids))"#,
+        &[&queued_message_id, &sent_message_id],
+      )
+      .execute(&tx)
+      .await?;
+    }
+
+    tx.commit().await?;
     Ok(())
   }
 
@@ -4250,15 +4355,18 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
   pub async fn record_email_delivery_failure(
     &self,
     id: Uuid,
+    claim: Option<DateTime<Utc>>,
     error: &str,
     max_attempts: i32,
   ) -> Result<bool> {
     let abandoned = query_scalar(r#"UPDATE email_deliveries
           SET attempts = attempts + 1,
+              claimed_until = NULL,
               last_error = $2,
               abandoned_at = CASE WHEN attempts + 1 >= $3 THEN now() ELSE NULL END
-          WHERE id = $1
-          RETURNING abandoned_at IS NOT NULL as "abandoned""#, &[&id, &error, &max_attempts])
+          WHERE id = $1 AND sent_at IS NULL AND abandoned_at IS NULL
+            AND ($4::timestamptz IS NULL OR claimed_until = $4)
+          RETURNING abandoned_at IS NOT NULL as "abandoned""#, &[&id, &error, &max_attempts, &claim])
     .fetch_optional(&self.pool)
     .await?;
 
@@ -4279,6 +4387,8 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
         WHERE sent_at IS NULL
           AND abandoned_at IS NULL
           AND created_at < now() - make_interval(secs => $1::double precision)
+          AND updated_at < now() - make_interval(secs => $1::double precision)
+          AND (claimed_until IS NULL OR claimed_until < now())
         ORDER BY created_at
         LIMIT $2"#,
       &[&(older_than_secs as f64), &limit],
@@ -4564,9 +4674,9 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
     let mut conn = self.pool.get().await?;
     let tx = conn.transaction().await?;
 
-    let ticket_id = query_scalar(r#"INSERT INTO tickets (kind, creator, reporter_email, reporter_name, subject, claim_token, status)
-          VALUES ('other', NULL, $1, $2, $3, $4, 'open')
-          RETURNING id"#, &[&new_ticket.reporter_email, &new_ticket.reporter_name, &new_ticket.subject, &new_ticket.claim_token])
+    let ticket_id = query_scalar(r#"INSERT INTO tickets (kind, creator, reporter_email, reporter_name, subject, claim_token, status, meta)
+          VALUES ('other', NULL, $1, $2, $3, $4, 'open', CASE WHEN $5::text IS NULL THEN '{}'::jsonb ELSE jsonb_build_object('recipient', $5::text) END)
+          RETURNING id"#, &[&new_ticket.reporter_email, &new_ticket.reporter_name, &new_ticket.subject, &new_ticket.claim_token, &new_ticket.recipient])
     .fetch_one(&tx)
     .await?;
 
@@ -4576,10 +4686,12 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
       return Ok(None);
     }
 
-    query(r#"INSERT INTO ticket_messages (id, ticket_id, author, direction, message, email_message_id)
-          VALUES ($1, $2, NULL, 'outbound', $3, $4)"#, &[&new_ticket.auto_reply.id, &ticket_id, &new_ticket.auto_reply.message, &new_ticket.auto_reply.email_message_id])
-    .execute(&tx)
-    .await?;
+    if let Some(auto_reply) = &new_ticket.auto_reply {
+      query(r#"INSERT INTO ticket_messages (id, ticket_id, author, direction, message, email_message_id)
+            VALUES ($1, $2, NULL, 'outbound', $3, $4)"#, &[&auto_reply.id, &ticket_id, &auto_reply.message, &auto_reply.email_message_id])
+      .execute(&tx)
+      .await?;
+    }
 
     let full = Self::load_full_ticket(&tx, ticket_id)
       .await?
@@ -5017,8 +5129,8 @@ async fn finalize_package_creation(
 
 /// Writes an inbound email and its attachments onto a ticket.
 ///
-/// Returns `false` if this exact email is already on file. Postmark retries a
-/// webhook until it gets a 2xx, so the same message can arrive more than once;
+/// Returns `false` if this exact email is already on file. A sending server
+/// retries until the message is accepted, so the same one can arrive more than once;
 /// the unique index on `email_message_id` is what makes that harmless, and the
 /// duplicate-key violation is the signal rather than an error worth reporting.
 async fn insert_inbound_email_message(

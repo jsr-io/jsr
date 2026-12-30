@@ -6,14 +6,12 @@
 
 locals {
   api_worker_secrets = {
-    "S3_SECRET_KEY"             = local.r2_secret_access_key
-    "GITHUB_CLIENT_SECRET"      = var.github_client_secret
-    "GITLAB_CLIENT_SECRET"      = var.gitlab_client_secret
-    "TURNSTILE_SECRET_KEY"      = cloudflare_turnstile_widget.login.secret
-    "POSTMARK_TOKEN"            = var.postmark_token
-    "POSTMARK_WEBHOOK_PASSWORD" = var.postmark_webhook_password
-    "ALGOLIA_WRITE_API_KEY"     = algolia_api_key.write.key
-    "CLOUDFLARE_API_TOKEN"      = var.cloudflare_api_token
+    "S3_SECRET_KEY"         = local.r2_secret_access_key
+    "GITHUB_CLIENT_SECRET"  = var.github_client_secret
+    "GITLAB_CLIENT_SECRET"  = var.gitlab_client_secret
+    "TURNSTILE_SECRET_KEY"  = cloudflare_turnstile_widget.login.secret
+    "ALGOLIA_WRITE_API_KEY" = algolia_api_key.write.key
+    "CLOUDFLARE_API_TOKEN"  = var.cloudflare_api_token
   }
 
   api_worker_envs = {
@@ -44,10 +42,9 @@ locals {
 
     "EMAIL_FROM" = "help@${var.domain_name}"
 
-    // Support mail is forwarded from the Google Workspace inbox to Postmark, so
-    // Postmark's own SPF check sees the forwarder rather than the sender. The
-    // Workspace results, recorded before the hop, are trusted instead.
-    "INBOUND_TRUSTED_AUTHSERV_ID" = "mx.google.com"
+    // Email Routing checks DMARC before it hands a message to the worker, and
+    // records the result under this name.
+    "INBOUND_TRUSTED_AUTHSERV_ID" = "mx.cloudflare.net"
     "EMAIL_FROM_NAME"             = var.email_from_name
 
     "CLOUDFLARE_ACCOUNT_ID"        = var.cloudflare_account_id
@@ -72,8 +69,7 @@ locals {
   api_worker_only = {
     api = [
       "GITHUB_CLIENT_ID", "GITHUB_CLIENT_SECRET", "GITLAB_CLIENT_ID",
-      "GITLAB_CLIENT_SECRET", "TURNSTILE_SECRET_KEY", "POSTMARK_WEBHOOK_PASSWORD",
-      "INBOUND_TRUSTED_AUTHSERV_ID",
+      "GITLAB_CLIENT_SECRET", "TURNSTILE_SECRET_KEY", "INBOUND_TRUSTED_AUTHSERV_ID",
     ]
     tasks = ["CLOUDFLARE_ANALYTICS_DATASET", "NPM_TARBALL_BUILD_QUEUE"]
   }
@@ -111,6 +107,10 @@ locals {
         name       = queue.binding
         queue_name = cloudflare_queue.api[name].queue_name
       } if !contains(local.api_worker_only[other], queue.binding)],
+      [{
+        type = "send_email"
+        name = "EMAIL"
+      }],
     )
   }
 }
