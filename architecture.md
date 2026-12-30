@@ -84,8 +84,9 @@ crates:
   through the runtime's `fetch` (`worker_js.rs`).
 
 Natively, `cargo run` in `api/` and in `tasks/` starts each as an HTTP server,
-for local development. Without queues, the API asks the tasks server
-(`TASKS_URL`) to run a task where the worker would queue it.
+which the tests use. Without queues, the API asks the tasks server (`TASKS_URL`)
+to run a task where the worker would queue it. Local development runs the
+Workers instead, see [Local Development](#local-development).
 
 ### Directory Structure
 
@@ -247,7 +248,8 @@ Key files:
 - `headers.ts` — security headers, CORS, CSP
 - `bots.ts` — bot/crawler detection
 - `analytics.ts` — download tracking
-- `local.ts` — local development server (used by `deno task dev`)
+- `dev.ts` — local development entry, which sends frontend requests to the Fresh
+  dev server (used by `deno task dev`)
 
 ## Database
 
@@ -418,11 +420,12 @@ The `deno task dev` command (implemented in `tools/dev.ts`) starts the full
 stack locally:
 
 1. **PostgreSQL** — via Docker or native install
-2. **MinIO** — S3-compatible storage (stands in for R2)
-3. **Jaeger** — distributed tracing UI at `http://localhost:16686`
-4. **Load Balancer** — the Cloudflare Worker running locally via Deno
-5. **API** — the Rust server via `cargo run`
-6. **Frontend** — the Fresh dev server
+2. **Database setup** — `registry_api setup` via `cargo run`, as the deploy does
+3. **Workers** — the LB, API and tasks Workers in one `wrangler dev` session,
+   configured by their `wrangler.toml` files, with local R2 buckets, queues and
+   a Hyperdrive binding to the local database. The API and tasks Workers are
+   built with a faster, unoptimized profile (`JSR_WORKER_DEV_BUILD=1`).
+4. **Frontend** — the Fresh dev server, which the LB forwards page requests to
 
 Local hostnames (`jsr.test`, `api.jsr.test`, `npm.jsr.test`) are configured in
 `/etc/hosts` by `deno task dev setup`.

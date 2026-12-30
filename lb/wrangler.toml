@@ -1,0 +1,22 @@
+# Local development only; staging deploys through terraform.
+name = "jsr-lb"
+main = "dev.ts"
+compatibility_date = "2026-09-02"
+
+[vars]
+ROOT_DOMAIN = "jsr.test"
+API_DOMAIN = "api.jsr.test"
+NPM_DOMAIN = "npm.jsr.test"
+FRONTEND_DEV_URL = "http://localhost:8000"
+
+[[r2_buckets]]
+binding = "MODULES_BUCKET"
+bucket_name = "modules"
+
+[[r2_buckets]]
+binding = "NPM_BUCKET"
+bucket_name = "npm"
+
+[[services]]
+binding = "API"
+service = "jsr-api"
