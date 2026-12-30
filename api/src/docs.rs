@@ -20,7 +20,6 @@ use comrak::nodes::Ast;
 use comrak::nodes::AstNode;
 use comrak::nodes::NodeValue;
 use deno_doc::html::pages::SymbolPage;
-use flate2::read::GzDecoder;
 use shared::docs::DocNodeCacheError;
 use shared::docs::DocsRequest;
 use shared::docs::GeneratedDocs;
@@ -28,6 +27,7 @@ use shared::docs::GeneratedDocsContent;
 use shared::docs::GeneratedDocsOutput;
 use shared::docs::SYMBOL_LISTING_LIMIT;
 use shared::docs::URLRewriter;
+use shared::docs::deserialize_doc_nodes_v2;
 pub use shared::docs::get_docs_info;
 use shared::docs::has_create_export;
 use shared::docs::serialize_doc_nodes;
@@ -370,25 +370,6 @@ static DENO_TYPES: OnceLock<Arc<std::collections::HashSet<Vec<String>>>> =
 static WEB_TYPES: OnceLock<
   Arc<std::collections::HashMap<Vec<String>, String>>,
 > = OnceLock::new();
-
-/// Deserialize doc nodes from gzip-compressed MessagePack (v2 format).
-fn deserialize_doc_nodes_v2(
-  bytes: &[u8],
-) -> Result<ParseOutput, DocNodeCacheError> {
-  let decoder = std::io::BufReader::new(GzDecoder::new(bytes));
-  let stored: shared::docs::StoredDocNodes = rmp_serde::from_read(decoder)
-    .map_err(|e| match e {
-      rmp_serde::decode::Error::InvalidMarkerRead(e)
-      | rmp_serde::decode::Error::InvalidDataRead(e) => {
-        DocNodeCacheError::Decompress(e)
-      }
-      e => DocNodeCacheError::Deserialize(e.to_string()),
-    })?;
-  if stored.version != shared::docs::DOC_NODES_VERSION {
-    return Err(DocNodeCacheError::UnsupportedVersion(stored.version));
-  }
-  Ok(stored.doc_nodes)
-}
 
 /// Deserialize doc nodes from legacy JSON (v1 format), migrating to v2.
 fn deserialize_doc_nodes_v1(

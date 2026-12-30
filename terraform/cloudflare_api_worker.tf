@@ -1,7 +1,8 @@
 // Copyright 2024 the JSR authors. All rights reserved. MIT license.
 
 // The API as an emscripten Worker. The LB and the frontend reach it through
-// service bindings (see lb.tf and cloudflare_frontend.tf).
+// service bindings (see lb.tf and cloudflare_frontend.tf). The background
+// tasks run on a second worker, see cloudflare_api_tasks_worker.tf.
 
 locals {
   api_worker_secrets = {
@@ -13,20 +14,105 @@ locals {
     "POSTMARK_WEBHOOK_PASSWORD" = var.postmark_webhook_password
     "ALGOLIA_WRITE_API_KEY"     = algolia_api_key.write.key
     "CLOUDFLARE_API_TOKEN"      = var.cloudflare_api_token
-    "GCP_SERVICE_ACCOUNT_KEY"   = base64decode(google_service_account_key.registry_api_worker.private_key)
   }
 
-  api_worker_envs = merge({
-    for name, value in local.api_envs : name => value
-    if !contains(concat(
-      keys(local.otlp_envs),
-      keys(local.api_worker_secrets),
-      # The database is reached through Hyperdrive, which does the TLS.
-      ["DATABASE_URL", "DB_CLIENT_CERT", "DB_CLIENT_KEY"],
-    ), name)
-    }, {
-    "METADATA_STRATEGY" = "service_account_key"
-  })
+  api_worker_envs = {
+    "NO_COLOR" = "true"
+
+    "DEPLOYMENT_ENVIRONMENT" = var.production ? "production" : "staging"
+
+    "PUBLISHING_BUCKET" = cloudflare_r2_bucket.publishing.name
+    "MODULES_BUCKET"    = cloudflare_r2_bucket.modules.name
+    "DOCS_BUCKET"       = cloudflare_r2_bucket.docs.name
+    "NPM_BUCKET"        = cloudflare_r2_bucket.npm.name
+
+    "TICKET_ATTACHMENTS_BUCKET" = cloudflare_r2_bucket.ticket_attachments.name
+
+    "S3_REGION"     = "auto"
+    "S3_ENDPOINT"   = "${var.cloudflare_account_id}.r2.cloudflarestorage.com"
+    "S3_ACCESS_KEY" = cloudflare_account_token.buckets_rw.id
+
+    "GITHUB_CLIENT_ID" = var.github_client_id
+    "GITLAB_CLIENT_ID" = var.gitlab_client_id
+
+    "ALGOLIA_APP_ID"         = var.algolia_app_id
+    "ALGOLIA_PACKAGES_INDEX" = algolia_index.packages.name
+    "ALGOLIA_SYMBOLS_INDEX"  = algolia_index.symbols.name
+
+    "REGISTRY_URL" = "https://${var.domain_name}"
+    "NPM_URL"      = "https://${local.npm_domain}"
+
+    "EMAIL_FROM" = "help@${var.domain_name}"
+
+    // Support mail is forwarded from the Google Workspace inbox to Postmark, so
+    // Postmark's own SPF check sees the forwarder rather than the sender. The
+    // Workspace results, recorded before the hop, are trusted instead.
+    "INBOUND_TRUSTED_AUTHSERV_ID" = "mx.google.com"
+    "EMAIL_FROM_NAME"             = var.email_from_name
+
+    "CLOUDFLARE_ACCOUNT_ID"        = var.cloudflare_account_id
+    "CLOUDFLARE_ZONE_ID"           = cloudflare_zone.default.id
+    "CLOUDFLARE_ANALYTICS_DATASET" = local.worker_download_analytics_dataset
+  }
+
+  # The API worker (api/) and the tasks worker (tasks/) are separate builds.
+  api_worker_modules = { for crate in ["api", "tasks"] : crate => [
+    {
+      name         = "index.js"
+      content_file = "${path.module}/../${crate}/build/index.js"
+      content_type = "application/javascript+module"
+    },
+    {
+      name         = "index_bg.wasm"
+      content_file = "${path.module}/../${crate}/build/index_bg.wasm"
+      content_type = "application/wasm"
+    },
+  ] }
+
+  api_worker_only = {
+    api = [
+      "GITHUB_CLIENT_ID", "GITHUB_CLIENT_SECRET", "GITLAB_CLIENT_ID",
+      "GITLAB_CLIENT_SECRET", "TURNSTILE_SECRET_KEY", "POSTMARK_WEBHOOK_PASSWORD",
+      "INBOUND_TRUSTED_AUTHSERV_ID",
+    ]
+    tasks = ["CLOUDFLARE_ANALYTICS_DATASET", "NPM_TARBALL_BUILD_QUEUE"]
+  }
+
+  api_worker_bindings = { for worker, other in { api = "tasks", tasks = "api" } :
+    worker => concat(
+      [for name, value in local.api_worker_envs : {
+        type = "plain_text"
+        name = name
+        text = value
+      } if !contains(local.api_worker_only[other], name)],
+      [for name, value in local.api_worker_secrets : {
+        type = "secret_text"
+        name = name
+        text = value
+      } if !contains(local.api_worker_only[other], name)],
+      [{
+        type = "hyperdrive"
+        name = "HYPERDRIVE"
+        id   = cloudflare_hyperdrive_config.api.id
+      }],
+      [for bucket in [
+        cloudflare_r2_bucket.publishing,
+        cloudflare_r2_bucket.modules,
+        cloudflare_r2_bucket.docs,
+        cloudflare_r2_bucket.npm,
+        cloudflare_r2_bucket.ticket_attachments,
+        ] : {
+        type        = "r2_bucket"
+        name        = "R2_${replace(bucket.name, "-", "_")}"
+        bucket_name = bucket.name
+      }],
+      [for name, queue in local.api_queues : {
+        type       = "queue"
+        name       = queue.binding
+        queue_name = cloudflare_queue.api[name].queue_name
+      } if !contains(local.api_worker_only[other], queue.binding)],
+    )
+  }
 }
 
 resource "cloudflare_worker" "jsr_api" {
@@ -50,6 +136,8 @@ resource "cloudflare_worker" "jsr_api" {
 }
 
 resource "cloudflare_worker_version" "jsr_api" {
+  depends_on = [cloudflare_workers_deployment.jsr_api_tasks]
+
   account_id          = var.cloudflare_account_id
   worker_id           = cloudflare_worker.jsr_api.id
   main_module         = "index.js"
@@ -60,52 +148,21 @@ resource "cloudflare_worker_version" "jsr_api" {
     region = "gcp:us-central1"
   }
 
-  modules = [
+  modules = local.api_worker_modules["api"]
+  bindings = concat(local.api_worker_bindings["api"], [
     {
-      name         = "index.js"
-      content_file = "${path.module}/../api/build/index.js"
-      content_type = "application/javascript+module"
+      # For work the API hands to the tasks worker directly, see
+      # api/src/task_dispatch.rs.
+      type    = "service"
+      name    = "TASKS"
+      service = cloudflare_worker.jsr_api_tasks.name
     },
-    {
-      name         = "index_bg.wasm"
-      content_file = "${path.module}/../api/build/index_bg.wasm"
-      content_type = "application/wasm"
-    },
-  ]
-
-  bindings = concat(
-    [for name, value in local.api_worker_envs : {
-      type = "plain_text"
-      name = name
-      text = value
-    }],
-    [for name, value in local.api_worker_secrets : {
-      type = "secret_text"
-      name = name
-      text = value
-    }],
-    [{
-      type = "hyperdrive"
-      name = "HYPERDRIVE"
-      id   = cloudflare_hyperdrive_config.api.id
-    }],
-    [for bucket in [
-      cloudflare_r2_bucket.publishing,
-      cloudflare_r2_bucket.modules,
-      cloudflare_r2_bucket.docs,
-      cloudflare_r2_bucket.npm,
-      cloudflare_r2_bucket.ticket_attachments,
-      ] : {
-      type        = "r2_bucket"
-      name        = "R2_${replace(bucket.name, "-", "_")}"
-      bucket_name = bucket.name
-    }],
-  )
+  ])
 }
 
 resource "cloudflare_workers_deployment" "jsr_api" {
   # Serve the new version only once the database is migrated.
-  depends_on = [google_cloud_run_v2_job.registry_api_setup]
+  depends_on = [terraform_data.api_setup]
 
   account_id  = var.cloudflare_account_id
   script_name = cloudflare_worker.jsr_api.name
@@ -114,40 +171,6 @@ resource "cloudflare_workers_deployment" "jsr_api" {
     percentage = 100
     version_id = cloudflare_worker_version.jsr_api.id
   }]
-}
-
-resource "google_service_account" "registry_api_worker" {
-  account_id   = "registry-api-worker"
-  display_name = "service account for the registry_api cloudflare worker"
-  project      = var.gcp_project
-}
-
-resource "google_cloud_tasks_queue_iam_member" "worker_publishing_tasks" {
-  name   = google_cloud_tasks_queue.publishing_tasks.id
-  role   = "roles/cloudtasks.enqueuer"
-  member = "serviceAccount:${google_service_account.registry_api_worker.email}"
-}
-
-resource "google_cloud_tasks_queue_iam_member" "worker_npm_tarball_build_tasks" {
-  name   = google_cloud_tasks_queue.npm_tarball_build_tasks.id
-  role   = "roles/cloudtasks.enqueuer"
-  member = "serviceAccount:${google_service_account.registry_api_worker.email}"
-}
-
-resource "google_cloud_tasks_queue_iam_member" "worker_email_delivery" {
-  name   = google_cloud_tasks_queue.email_delivery.id
-  role   = "roles/cloudtasks.enqueuer"
-  member = "serviceAccount:${google_service_account.registry_api_worker.email}"
-}
-
-resource "google_service_account_iam_member" "worker_act_as_task_dispatcher" {
-  service_account_id = google_service_account.task_dispatcher.name
-  role               = "roles/iam.serviceAccountUser"
-  member             = "serviceAccount:${google_service_account.registry_api_worker.email}"
-}
-
-resource "google_service_account_key" "registry_api_worker" {
-  service_account_id = google_service_account.registry_api_worker.name
 }
 
 # Named after their fingerprints, so a certificate left behind in the account
@@ -203,6 +226,7 @@ resource "cloudflare_hyperdrive_config" "api" {
     disabled = true
   }
 
-  # Leaves room under max_connections (150) for the Cloud Run tasks service.
+  # Leaves room under max_connections (150) for database setup, which
+  # connects directly (see api_setup.tf).
   origin_connection_limit = 100
 }

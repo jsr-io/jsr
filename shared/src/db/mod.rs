@@ -13,4 +13,5 @@ mod tls;
 pub use database::*;
 #[cfg(any(test, feature = "testing"))]
 pub use ephemeral_database::EphemeralDatabase;
+pub use migrate::MigrateError;
 pub use query::Error as DbError;

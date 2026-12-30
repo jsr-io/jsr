@@ -1,9 +1,11 @@
 // Copyright 2024 the JSR authors. All rights reserved. MIT license.
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use deno_graph::ModuleGraph;
-use deno_graph::ast::CapturingModuleAnalyzer;
+use deno_graph::ast::EsParser;
 use deno_semver::package::PackageReqReference;
 use jsr_npm_tarball::NpmPackageJsonOptions;
 use jsr_npm_tarball::PackageFiles;
@@ -23,7 +25,7 @@ use shared::s3::BucketWithQueue;
 pub use jsr_npm_tarball::NpmTarball;
 
 pub enum NpmTarballFiles<'a> {
-  WithBytes(&'a HashMap<PackagePath, Vec<u8>>),
+  WithBytes(&'a HashMap<PackagePath, Arc<[u8]>>),
   FromBucket {
     files: &'a HashSet<PackagePath>,
     modules_bucket: &'a BucketWithQueue,
@@ -35,7 +37,7 @@ pub struct NpmTarballOptions<
   Deps: Iterator<Item = &'a (DependencyKind, PackageReqReference)>,
 > {
   pub graph: &'a ModuleGraph,
-  pub analyzer: &'a CapturingModuleAnalyzer,
+  pub parser: &'a dyn EsParser,
   pub registry_url: &'a Url,
   pub scope: &'a ScopeName,
   pub package: &'a PackageName,
@@ -53,7 +55,7 @@ pub async fn create_npm_tarball<'a>(
 ) -> Result<NpmTarball, anyhow::Error> {
   let NpmTarballOptions {
     graph,
-    analyzer,
+    parser,
     registry_url,
     scope,
     package,
@@ -84,7 +86,7 @@ pub async fn create_npm_tarball<'a>(
 
   jsr_npm_tarball::create_npm_tarball(jsr_npm_tarball::NpmTarballOptions {
     graph,
-    parser: &analyzer.as_capturing_parser(),
+    parser,
     package_json: NpmPackageJsonOptions {
       name: &npm_name,
       version: &version.0,
@@ -119,12 +121,12 @@ impl PackageFiles for RegistryFiles<'_> {
     paths.map(|path| &**path)
   }
 
-  async fn read(&self, path: &str) -> Result<Vec<u8>, anyhow::Error> {
+  async fn read(&self, path: &str) -> Result<Cow<'_, [u8]>, anyhow::Error> {
     let path = PackagePath::new(path.to_string())?;
     match &self.files {
       NpmTarballFiles::WithBytes(files) => files
         .get(&path)
-        .cloned()
+        .map(|bytes| Cow::Borrowed(&bytes[..]))
         .ok_or_else(|| anyhow::anyhow!("file missing: {path}")),
       NpmTarballFiles::FromBucket { modules_bucket, .. } => {
         let s3_path = shared::s3_paths::file_path(
@@ -138,7 +140,7 @@ impl PackageFiles for RegistryFiles<'_> {
           .download(s3_path)
           .await?
           .ok_or_else(|| anyhow::anyhow!("file missing on S3: {path}"))?;
-        Ok(bytes.to_vec())
+        Ok(Cow::Owned(Vec::from(bytes)))
       }
     }
   }
@@ -214,7 +216,7 @@ mod tests {
       if specifier.scheme() == "file" {
         files.insert(
           PackagePath::new(specifier.path().to_string()).unwrap(),
-          file.text.as_bytes().to_vec(),
+          std::sync::Arc::<[u8]>::from(file.text.as_bytes()),
         );
       }
     }
@@ -278,7 +280,7 @@ mod tests {
       scope: &scope,
       version: &version,
       graph: &graph,
-      analyzer: &module_analyzer.analyzer,
+      parser: &shared::graph::ModuleParser,
       files: NpmTarballFiles::WithBytes(&files),
       dependencies: deps.iter(),
     })

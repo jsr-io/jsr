@@ -418,8 +418,6 @@ from_row!(PackageVersionForNpmVersionManifest {
   npm_tarball_sha512,
 });
 
-from_row!(PackageVersionForResolution { version, exports });
-
 from_row!(Dependent {
   scope,
   name,

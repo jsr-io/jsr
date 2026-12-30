@@ -54,11 +54,11 @@ use uuid::Uuid;
 /// How many times a publishing task may fail with a retryable error before it
 /// is marked as failed instead of being handed back to the task queue. Without
 /// this bound, a deterministic "retryable" error (e.g. the database rejecting
-/// the version insert, jsr-io/jsr#1505) burns through all of Cloud Tasks'
+/// the version insert, jsr-io/jsr#1505) burns through all of the queue's
 /// retries and then strands the task in `pending` forever, with the client
-/// polling indefinitely. Must be below the queue's `max_attempts` (30, see
-/// terraform/queues.tf) or Cloud Tasks gives up first and the failure is
-/// never recorded.
+/// polling indefinitely. Must be below the queue's `max_retries` (30, see
+/// terraform/cloudflare_queues.tf) or the queue gives up first and the
+/// failure is never recorded.
 const MAX_PUBLISH_ATTEMPTS: u32 = 10;
 
 #[instrument(
@@ -245,8 +245,8 @@ pub async fn publish_task(
   }
 }
 
-// `algolia_client`/`doc_search_json` are unused while symbol indexing is
-// disabled; keep them so re-enabling is just uncommenting the block below.
+// `algolia_client` is unused while symbol indexing is
+// disabled; keep it so re-enabling is just uncommenting the block below.
 #[allow(unused_variables)]
 async fn process_publishing_task(
   db: &Database,
@@ -353,7 +353,6 @@ async fn process_publishing_task(
     npm_tarball_info,
     readme_path,
     meta,
-    doc_search_json,
     license,
   } = output;
 
@@ -761,7 +760,7 @@ mod tests {
 
     // The fallback registry can't be reached, so processing fails with a
     // retryable error. Below the attempt cap the task goes back to `pending`
-    // for the queue to retry, and the error propagates so Cloud Tasks
+    // for the queue to retry, and the error propagates so the queue
     // schedules that retry.
     let run = |retry_count| {
       publish_task(
@@ -1375,6 +1374,27 @@ mod tests {
     assert_eq!(
       error.message,
       "import assertions are not allowed, use import attributes instead (replace 'assert' with 'with') file:///mod.ts:1:29"
+    );
+  }
+
+  #[tokio::test]
+  async fn self_typed_js() {
+    let t = TestSetup::new().await;
+    let task = process_tarball_setup(&t, create_mock_tarball("dts")).await;
+    assert_eq!(task.status, PublishingTaskStatus::Success, "{task:#?}");
+  }
+
+  #[tokio::test]
+  async fn import_assertions_in_self_typed_js() {
+    let t = TestSetup::new().await;
+    let bytes = create_mock_tarball("import_assertions_self_types");
+    let task = process_tarball_setup(&t, bytes).await;
+    assert_eq!(task.status, PublishingTaskStatus::Failure, "{task:#?}");
+    let error = task.error.unwrap();
+    assert_eq!(error.code, "bannedImportAssertion");
+    assert_eq!(
+      error.message,
+      "import assertions are not allowed, use import attributes instead (replace 'assert' with 'with') file:///mod.js:2:29"
     );
   }
 

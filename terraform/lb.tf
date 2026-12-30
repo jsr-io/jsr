@@ -63,34 +63,6 @@ resource "cloudflare_workers_script" "jsr_lb" {
       type    = "service"
       name    = "FRONTEND"
       service = "${var.gcp_project}-jsr-frontend"
-      }, {
-      # Per-IP rate limit applied only on the frontend proxy path (see
-      # handleFrontendRoute in lb/main.ts). Keeps scrapers from generating
-      # cache-miss load on the frontend Worker without touching modules,
-      # API, or npm.
-      # namespace_id is a per-account identifier for this rate-limit binding;
-      # any unused value works (no Cloudflare-reserved meaning for "1001").
-      type         = "ratelimit"
-      name         = "FRONTEND_RATELIMIT"
-      namespace_id = "1001"
-      simple = {
-        limit  = 240
-        period = 60
-      }
-      }, {
-      # Stricter per-IP limit applied only to the doc, diff, and source package
-      # pages (see isDocsDiffSourceRoute in lb/main.ts) — the expensive-to-render
-      # routes scrapers walk symbol-by-symbol. Stacks on top of FRONTEND_RATELIMIT
-      # so these pages are capped well below the general frontend allowance.
-      # namespace_id is a per-account identifier for this rate-limit binding;
-      # any unused value works (no Cloudflare-reserved meaning for "1002").
-      type         = "ratelimit"
-      name         = "DOCS_RATELIMIT"
-      namespace_id = "1002"
-      simple = {
-        limit  = 20
-        period = 60
-      }
     }
   ]
 
@@ -105,7 +77,7 @@ resource "cloudflare_workers_script" "jsr_lb" {
 }
 
 resource "cloudflare_workers_route" "jsr_root" {
-  zone_id = var.cloudflare_zone_id
+  zone_id = cloudflare_zone.default.id
   pattern = "${var.domain_name}/*"
   script  = cloudflare_workers_script.jsr_lb.script_name
 
@@ -113,7 +85,7 @@ resource "cloudflare_workers_route" "jsr_root" {
 }
 
 resource "cloudflare_workers_route" "jsr_api" {
-  zone_id = var.cloudflare_zone_id
+  zone_id = cloudflare_zone.default.id
   pattern = "${local.api_domain}/*"
   script  = cloudflare_workers_script.jsr_lb.script_name
 
@@ -121,7 +93,7 @@ resource "cloudflare_workers_route" "jsr_api" {
 }
 
 resource "cloudflare_workers_route" "jsr_npm" {
-  zone_id = var.cloudflare_zone_id
+  zone_id = cloudflare_zone.default.id
   pattern = "${local.npm_domain}/*"
   script  = cloudflare_workers_script.jsr_lb.script_name
 

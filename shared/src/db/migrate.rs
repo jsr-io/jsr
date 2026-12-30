@@ -42,6 +42,13 @@ pub enum MigrateError {
     "migration {0} is partially applied; fix it and remove it from _sqlx_migrations"
   )]
   Dirty(i64),
+  #[error("migration {version} ({description}) failed")]
+  Failed {
+    version: i64,
+    description: &'static str,
+    #[source]
+    source: Error,
+  },
 }
 
 impl From<tokio_postgres::Error> for MigrateError {
@@ -123,21 +130,30 @@ async fn run_locked(
     }
 
     let start = Instant::now();
-    let tx = conn.transaction().await?;
-    tx.batch_execute(migration.sql).await?;
-    query(
-      "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time)
-      VALUES ($1, $2, TRUE, $3, $4)",
-      &[
-        &migration.version,
-        &migration.description,
-        &migration.checksum(),
-        &(start.elapsed().as_nanos() as i64),
-      ],
-    )
-    .execute(&tx)
-    .await?;
-    tx.commit().await?;
+    let result: Result<(), Error> = async {
+      let tx = conn.transaction().await?;
+      tx.batch_execute(migration.sql).await?;
+      query(
+        "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time)
+        VALUES ($1, $2, TRUE, $3, $4)",
+        &[
+          &migration.version,
+          &migration.description,
+          &migration.checksum(),
+          &(start.elapsed().as_nanos() as i64),
+        ],
+      )
+      .execute(&tx)
+      .await?;
+      tx.commit().await?;
+      Ok(())
+    }
+    .await;
+    result.map_err(|source| MigrateError::Failed {
+      version: migration.version,
+      description: migration.description,
+      source,
+    })?;
   }
 
   Ok(())

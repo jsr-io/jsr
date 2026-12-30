@@ -1,5 +1,6 @@
 // Copyright 2024 the JSR authors. All rights reserved. MIT license.
 terraform {
+  required_version = ">= 1.17.1"
   backend "gcs" {
     # gsutil mb -p deno-registry3-staging -l us-central1 -b on gs://deno-registry3-staging-terraform
     bucket = "${var.gcp_project}-terraform"
@@ -8,11 +9,6 @@ terraform {
   required_providers {
     google = {
       source  = "hashicorp/google"
-      version = ">= 6.0.0, < 7.0.0"
-    }
-    # For `run_execution_token` on the setup job, see cloud_run_api.tf.
-    google-beta = {
-      source  = "hashicorp/google-beta"
       version = ">= 6.0.0, < 7.0.0"
     }
     cloudflare = {
@@ -31,10 +27,6 @@ terraform {
 }
 
 provider "google" {
-  project = var.gcp_project
-}
-
-provider "google-beta" {
   project = var.gcp_project
 }
 
