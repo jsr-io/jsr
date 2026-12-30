@@ -758,7 +758,7 @@ impl Database {
       VALUES ($1, $2)
       RETURNING ", PACKAGE_SELECT, r#",
         (SELECT COUNT(created_at) FROM package_versions WHERE scope = packages.scope AND name = packages.name) as "version_count",
-        (SELECT version FROM package_versions WHERE scope = packages.scope AND name = packages.name AND version NOT LIKE '%-%' AND is_yanked = false ORDER BY version DESC LIMIT 1) as "latest_version"
+        (SELECT version FROM package_versions WHERE scope = packages.scope AND name = packages.name AND is_yanked = false ORDER BY (version NOT LIKE '%-%') DESC, version DESC LIMIT 1) as "latest_version"
       "#), &[&scope, &name])
       .fetch_one(&tx)
       .await;
@@ -985,7 +985,7 @@ impl Database {
       WHERE scope = $1 AND name = $2
       RETURNING ", PACKAGE_SELECT, r#",
         (SELECT COUNT(created_at) FROM package_versions WHERE scope = packages.scope AND name = packages.name) as "version_count",
-        (SELECT version FROM package_versions WHERE scope = packages.scope AND name = packages.name ORDER BY version DESC LIMIT 1) as "latest_version""#), &[&scope, &name])
+        (SELECT version FROM package_versions WHERE scope = packages.scope AND name = packages.name AND is_yanked = false ORDER BY (version NOT LIKE '%-%') DESC, version DESC LIMIT 1) as "latest_version""#), &[&scope, &name])
       .fetch_one(&tx)
       .await?;
 
@@ -1028,7 +1028,7 @@ impl Database {
       WHERE scope = $1 AND name = $2
       RETURNING ", PACKAGE_SELECT, r#",
         (SELECT COUNT(created_at) FROM package_versions WHERE scope = packages.scope AND name = packages.name) as "version_count",
-        (SELECT version FROM package_versions WHERE scope = packages.scope AND name = packages.name ORDER BY version DESC LIMIT 1) as "latest_version""#), &[&scope, &name, &runtime_compat])
+        (SELECT version FROM package_versions WHERE scope = packages.scope AND name = packages.name AND is_yanked = false ORDER BY (version NOT LIKE '%-%') DESC, version DESC LIMIT 1) as "latest_version""#), &[&scope, &name, &runtime_compat])
       .fetch_one(&tx)
       .await?;
 
@@ -1068,7 +1068,7 @@ impl Database {
       WHERE scope = $1 AND name = $2
       RETURNING ", PACKAGE_SELECT, r#",
         (SELECT COUNT(created_at) FROM package_versions WHERE scope = packages.scope AND name = packages.name) as "version_count",
-        (SELECT version FROM package_versions WHERE scope = packages.scope AND name = packages.name ORDER BY version DESC LIMIT 1) as "latest_version""#), &[&scope, &name, &when_featured])
+        (SELECT version FROM package_versions WHERE scope = packages.scope AND name = packages.name AND is_yanked = false ORDER BY (version NOT LIKE '%-%') DESC, version DESC LIMIT 1) as "latest_version""#), &[&scope, &name, &when_featured])
       .fetch_one(&tx)
       .await?;
 
@@ -1107,7 +1107,7 @@ impl Database {
       WHERE scope = $1 AND name = $2
       RETURNING ", PACKAGE_SELECT, r#",
         (SELECT COUNT(created_at) FROM package_versions WHERE scope = packages.scope AND name = packages.name) as "version_count",
-        (SELECT version FROM package_versions WHERE scope = packages.scope AND name = packages.name ORDER BY version DESC LIMIT 1) as "latest_version""#), &[&scope, &name, &is_archived])
+        (SELECT version FROM package_versions WHERE scope = packages.scope AND name = packages.name AND is_yanked = false ORDER BY (version NOT LIKE '%-%') DESC, version DESC LIMIT 1) as "latest_version""#), &[&scope, &name, &is_archived])
       .fetch_one(&tx)
       .await?;
 
@@ -1146,7 +1146,7 @@ impl Database {
       WHERE scope = $1 AND name = $2
       RETURNING ", PACKAGE_SELECT, r#",
         (SELECT COUNT(created_at) FROM package_versions WHERE scope = packages.scope AND name = packages.name) as "version_count",
-        (SELECT version FROM package_versions WHERE scope = packages.scope AND name = packages.name ORDER BY version DESC LIMIT 1) as "latest_version""#), &[&scope, &name, &source])
+        (SELECT version FROM package_versions WHERE scope = packages.scope AND name = packages.name AND is_yanked = false ORDER BY (version NOT LIKE '%-%') DESC, version DESC LIMIT 1) as "latest_version""#), &[&scope, &name, &source])
       .fetch_one(&tx)
       .await?;
 
@@ -1923,37 +1923,15 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
       .await
   }
 
+  /// Resolves the "latest" version of a package. This is the latest unyanked
+  /// stable version, or - for packages that only have prerelease versions -
+  /// the latest unyanked prerelease version.
   #[instrument(
     name = "Database::get_latest_unyanked_version_for_package",
     skip(self),
     err
   )]
   pub async fn get_latest_unyanked_version_for_package(
-    &self,
-    scope: &ScopeName,
-    name: &PackageName,
-  ) -> Result<Option<PackageVersion>> {
-    query_as::<PackageVersion>(concatcp!("SELECT ", PACKAGE_VERSION_SELECT, "
-      FROM package_versions
-      WHERE scope = $1 AND name = $2 AND version NOT LIKE '%-%' AND is_yanked = false
-      ORDER BY version DESC
-      LIMIT 1"), &[&scope, &name])
-      .fetch_optional(&self.pool)
-      .await
-  }
-
-  /// Resolves the version whose docs are served for a package. This is the
-  /// latest unyanked stable version, or - for packages that only have
-  /// prerelease versions - the latest unyanked prerelease version. Ordering
-  /// stable releases ahead of prereleases keeps the result identical to
-  /// `get_latest_unyanked_version_for_package` whenever a stable release
-  /// exists.
-  #[instrument(
-    name = "Database::get_latest_unyanked_version_for_package_for_docs",
-    skip(self),
-    err
-  )]
-  pub async fn get_latest_unyanked_version_for_package_for_docs(
     &self,
     scope: &ScopeName,
     name: &PackageName,
@@ -1984,14 +1962,23 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
     scope: &ScopeName,
     name: &PackageName,
   ) -> Result<Option<PackageVersionWithNewerVersionsCount>> {
-    query_as::<PackageVersionWithNewerVersionsCount>(concatcp!("SELECT ", PACKAGE_VERSION_SELECT, ",
-      ", NEWER_VERSIONS_COUNT_SUBQUERY, "
+    query_as::<PackageVersionWithNewerVersionsCount>(
+      concatcp!(
+        "SELECT ",
+        PACKAGE_VERSION_SELECT,
+        ",
+      ",
+        NEWER_VERSIONS_COUNT_SUBQUERY,
+        "
       FROM package_versions
-      WHERE scope = $1 AND name = $2 AND version NOT LIKE '%-%' AND is_yanked = false
-      ORDER BY version DESC
-      LIMIT 1"), &[&scope, &name])
-      .fetch_optional(&self.pool)
-      .await
+      WHERE scope = $1 AND name = $2 AND is_yanked = false
+      ORDER BY (version NOT LIKE '%-%') DESC, version DESC
+      LIMIT 1"
+      ),
+      &[&scope, &name],
+    )
+    .fetch_optional(&self.pool)
+    .await
   }
 
   #[instrument(
@@ -2005,15 +1992,18 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
     name: &PackageName,
     limit: u32,
   ) -> Result<Vec<Version>> {
-    query_scalar(r#"
+    query_scalar(
+      r#"
       SELECT version
       FROM package_versions
-      WHERE scope = $1 AND name = $2 AND version NOT LIKE '%-%' AND is_yanked = false
-      ORDER BY version DESC
+      WHERE scope = $1 AND name = $2 AND is_yanked = false
+      ORDER BY (version NOT LIKE '%-%') DESC, version DESC
       LIMIT $3
-      "#, &[&scope, &name, &(limit as i64)])
-      .fetch_all(&self.pool)
-      .await
+      "#,
+      &[&scope, &name, &(limit as i64)],
+    )
+    .fetch_all(&self.pool)
+    .await
   }
 
   #[instrument(name = "Database::get_package_version", skip(self), err)]
@@ -3931,7 +3921,7 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
         scope, name, updated_at,
         (SELECT created_at FROM package_versions WHERE scope = packages.scope AND name = packages.name ORDER BY version DESC LIMIT 1) as "latest_version_updated_at"
       FROM packages
-      WHERE (SELECT version FROM package_versions WHERE scope = packages.scope AND name = packages.name ORDER BY version DESC LIMIT 1) IS NOT NULL
+      WHERE EXISTS (SELECT 1 FROM package_versions WHERE scope = packages.scope AND name = packages.name)
       ORDER BY scope ASC, name ASC
       LIMIT 50000"#, &[])
       .map(|r| {
