@@ -54,6 +54,7 @@ use shared::ids::ScopeName;
 use shared::ids::Version;
 use shared::models::DownloadKind;
 use shared::models::NewNpmTarball;
+use shared::models::NpmBinEntries;
 use shared::models::PackageVersionMeta;
 use shared::models::VersionDownloadCount;
 use shared::npm::NPM_TARBALL_REVISION;
@@ -448,6 +449,7 @@ async fn build_npm_tarball(
       size: npm_tarball.tarball.len() as i32,
       sha1: &npm_tarball.sha1,
       sha512: &npm_tarball.sha512,
+      bin: &NpmBinEntries(npm_tarball.bin.clone()),
     };
 
     let npm_tarball_path = s3_paths::npm_tarball_path(

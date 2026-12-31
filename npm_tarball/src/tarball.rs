@@ -58,6 +58,8 @@ pub struct NpmTarball {
   pub sha512: String,
   /// The files in the tarball, sorted by path.
   pub entries: Vec<NpmTarballEntry>,
+  /// The `bin` field of the package.json.
+  pub bin: IndexMap<String, String>,
 }
 
 pub struct NpmTarballEntry {
@@ -93,6 +95,9 @@ pub struct NpmPackageJsonOptions<'a> {
   /// The name of the npm package, like `@jsr/std__fs`.
   pub name: &'a str,
   pub version: &'a Version,
+  /// The name of the binary for the root export, usually the package name
+  /// without its scope.
+  pub bin_name: &'a str,
   pub homepage: Option<String>,
   pub license: Option<String>,
   /// Written to `_jsr_revision`.
@@ -136,6 +141,8 @@ struct NpmPackageJson<'a> {
   module_type: &'static str,
   dependencies: IndexMap<String, String>,
   exports: IndexMap<String, NpmExportConditions>,
+  #[serde(skip_serializing_if = "IndexMap::is_empty")]
+  bin: IndexMap<String, String>,
 
   #[serde(rename = "_jsr_revision", skip_serializing_if = "Option::is_none")]
   revision: Option<u32>,
@@ -162,6 +169,8 @@ pub async fn create_npm_tarball<'a>(
 
   let npm_dependencies =
     create_npm_dependencies(dependencies.map(Cow::Borrowed))?;
+
+  let exports = exports.collect::<Vec<_>>();
 
   let mut to_be_rewritten = vec![];
 
@@ -293,11 +302,20 @@ pub async fn create_npm_tarball<'a>(
   }
 
   let npm_exports = create_npm_exports(
-    exports,
+    exports.iter().copied(),
     |path| outputs.contains_key(path),
     &source_rewrites,
     &declaration_rewrites,
   );
+
+  let npm_bin = create_npm_bin(
+    package_json.bin_name,
+    &exports,
+    graph,
+    parser,
+    |path| outputs.contains_key(path),
+    &source_rewrites,
+  )?;
 
   let pkg_json = NpmPackageJson {
     name: package_json.name,
@@ -307,6 +325,7 @@ pub async fn create_npm_tarball<'a>(
     module_type: "module",
     exports: npm_exports,
     dependencies: npm_dependencies,
+    bin: npm_bin.clone(),
     revision: package_json.jsr_revision,
   };
 
@@ -386,6 +405,7 @@ pub async fn create_npm_tarball<'a>(
     sha1,
     sha512,
     entries,
+    bin: npm_bin,
   })
 }
 
@@ -805,4 +825,77 @@ fn create_npm_exports<'a>(
     npm_exports.insert(key.to_string(), conditions);
   }
   npm_exports
+}
+
+fn create_npm_bin(
+  bin_name: &str,
+  exports: &[(&str, &str)],
+  graph: &ModuleGraph,
+  parser: &dyn EsParser,
+  has_file: impl Fn(&str) -> bool,
+  source_rewrites: &HashMap<&ModuleSpecifier, ModuleSpecifier>,
+) -> Result<IndexMap<String, String>, anyhow::Error> {
+  let package_json_specifier =
+    ModuleSpecifier::parse("file:///package.json").unwrap();
+
+  let mut npm_bin = IndexMap::new();
+  for (key, path) in exports {
+    let specifier = ModuleSpecifier::parse(&format!(
+      "file:///{}",
+      path.trim_start_matches('.').trim_start_matches('/')
+    ))
+    .unwrap();
+
+    let Some(js) = graph.get(&specifier).and_then(|module| module.js()) else {
+      continue;
+    };
+    if matches!(
+      js.media_type,
+      MediaType::Dts | MediaType::Dmts | MediaType::Dcts
+    ) || !js.source.text.starts_with("#!")
+    {
+      continue;
+    }
+
+    let Some(source_specifier) = follow_specifier(&specifier, source_rewrites)
+    else {
+      continue;
+    };
+    if source_specifier.scheme() != "file" || !has_file(source_specifier.path())
+    {
+      continue;
+    }
+
+    let name = parse(parser, js)?
+      .comments()
+      .get_vec()
+      .iter()
+      .find_map(|comment| {
+        comment
+          .text
+          .trim()
+          .strip_prefix("@jsrBin=")
+          .map(str::trim)
+          .filter(|name| is_valid_bin_name(name))
+          .map(str::to_string)
+      })
+      .unwrap_or_else(|| match key.strip_prefix("./") {
+        Some(sub_path) => format!("{bin_name}-{}", sub_path.replace('/', "-")),
+        None => bin_name.to_string(),
+      });
+
+    npm_bin.insert(
+      name,
+      relative_import_specifier(&package_json_specifier, source_specifier),
+    );
+  }
+  Ok(npm_bin)
+}
+
+fn is_valid_bin_name(name: &str) -> bool {
+  !name.is_empty()
+    && !name.starts_with('.')
+    && name
+      .chars()
+      .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }

@@ -21,6 +21,7 @@ use crate::ids::Version;
 use crate::models::DependencyKind;
 use crate::models::DownloadKind;
 use crate::models::ExportsMap;
+use crate::models::NpmBinEntries;
 use crate::models::PackageVersionMeta;
 use crate::models::Permissions;
 use crate::models::PublishingTaskError;
@@ -116,6 +117,7 @@ macro_rules! json_type {
 json_type!(PublishingTaskError);
 json_type!(Permissions);
 json_type!(RuntimeCompat);
+json_type!(NpmBinEntries);
 
 impl<'a> FromSql<'a> for PackageVersionMeta {
   fn from_sql(ty: &Type, raw: &'a [u8]) -> Result<Self, BoxError> {
