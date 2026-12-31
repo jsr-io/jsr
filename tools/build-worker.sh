@@ -4,6 +4,10 @@
 # `[build] command`.
 set -euo pipefail
 
+if [[ "${JSR_WORKER_PREBUILT:-}" == "1" && -f build/index.js && -f build/index_bg.wasm ]]; then
+  exit 0
+fi
+
 if [[ -z "${EMSDK_PYTHON:-}" ]] && ! python3 -c 'import sys; sys.exit(sys.version_info < (3, 10))' 2>/dev/null; then
   for python in "${XDG_CACHE_HOME:-$HOME/.cache}"/worker-build/emsdk-*/python/*/bin/python3 "$HOME"/Library/Caches/worker-build/emsdk-*/python/*/bin/python3; do
     if [[ -x "$python" ]]; then export EMSDK_PYTHON="$python"; fi
