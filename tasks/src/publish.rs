@@ -288,7 +288,7 @@ async fn process_publishing_task(
     .await?
     .is_some()
   {
-    error!("publishing task is for a version that already exists");
+    tracing::info!("publishing task is for a version that already exists");
     *publishing_task = db
       .update_publishing_task_status(
         None,
@@ -323,7 +323,7 @@ async fn process_publishing_task(
     Err(err) => match err.user_error_code() {
       Some(code) => {
         // non retryable, fatal error
-        error!("Error processing tarball, fatal: {}", err);
+        tracing::info!("publish rejected: {}", err);
         *publishing_task = db
           .update_publishing_task_status(
             None,
