@@ -16,7 +16,8 @@ import {
   PROVIDER_DISPLAY,
 } from "../../../utils/source_repository.ts";
 import twas from "twas";
-import { greaterThan, parse } from "@std/semver";
+import { greaterThan } from "@std/semver";
+import { parseVersion } from "../../../utils/semver.ts";
 import { DownloadWidget } from "../(_islands)/DownloadWidget.tsx";
 import {
   collectX,
@@ -36,13 +37,13 @@ export function PackageHeader({
   downloads,
 }: PackageHeaderProps) {
   const selectedVersionSemver = selectedVersion &&
-    parse(selectedVersion.version);
+    parseVersion(selectedVersion.version);
   const isPrerelease = !!(selectedVersionSemver &&
     selectedVersionSemver.prerelease &&
     selectedVersionSemver.prerelease.length !== 0);
   const isNewerPrerelease = isPrerelease &&
     (pkg.latestVersion === null ||
-      greaterThan(selectedVersionSemver!, parse(pkg.latestVersion)));
+      greaterThan(selectedVersionSemver!, parseVersion(pkg.latestVersion)));
 
   // Calculate weekly downloads for mobile display (drop incomplete current week)
   const hasDownloads = downloads !== null &&
