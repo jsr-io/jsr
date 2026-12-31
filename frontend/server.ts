@@ -16,6 +16,11 @@ interface Fetcher {
 export default {
   async fetch(request: Request, env: { ASSETS: Fetcher; API: Fetcher }) {
     setWorkerEnv({ assets: env.ASSETS, api: env.API });
+    try {
+      decodeURI(new URL(request.url).pathname);
+    } catch {
+      return new Response("Bad Request", { status: 400 });
+    }
     return withAuthCacheHeaders(request, await server.fetch(request));
   },
 };
