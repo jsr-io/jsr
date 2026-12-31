@@ -11,12 +11,10 @@ import type {
   Scope,
   ScopeMember,
 } from "../../utils/api_types.ts";
-import { Table, TableData, TableRow } from "../../components/Table.tsx";
 import { asset } from "fresh/runtime";
 
 export default define.page<typeof handler>(function AccountInvitesPage({
   data,
-  url,
 }) {
   // @ts-ignore this is possible, typescript just doesnt like it.
   const connectionsCount = !!data.user.githubId + !!data.user.gitlabId;
@@ -102,87 +100,58 @@ export default define.page<typeof handler>(function AccountInvitesPage({
         <div>
           <h2 class="text-xl mb-2 font-bold">Email notifications</h2>
           <p class="mt-2 text-secondary max-w-xl">
-            Get an email whenever a new version of a package is published to a
-            scope you are a member of.
+            We can email you whenever a new version of a package is published to
+            one of your scopes, so you notice releases you didn't expect.
           </p>
-          <form method="POST" class="mt-4">
-            <input
-              type="hidden"
-              name="value"
-              value={String(!data.notifications.publishNotifications)}
-            />
-            <button
-              type="submit"
-              name="action"
-              value="publishNotifications"
-              class={data.notifications.publishNotifications
-                ? "button-danger"
-                : "button-primary"}
-            >
-              {data.notifications.publishNotifications ? "Disable" : "Enable"}
-              {" "}
-              for all scopes
-            </button>
-          </form>
-          {data.notifications.publishNotifications
-            ? data.notifications.scopes.length > 0 && (
-              <Table
-                class="mt-6 max-w-xl"
-                columns={[
-                  { title: "Scope", class: "w-auto" },
-                  { title: "Notifications", class: "w-auto" },
-                  { title: "", class: "w-0" },
-                ]}
-                currentUrl={url}
-              >
+          <form method="POST" class="mt-4 flex flex-col gap-4 max-w-xl">
+            <label class="flex items-start gap-3 select-none">
+              <input
+                type="checkbox"
+                name="publishNotifications"
+                class="mt-1 dark:bg-jsr-gray-900 dark:border-gray-700"
+                checked={data.notifications.publishNotifications}
+              />
+              <span>
+                Email me when a new version is published
+                <span class="block text-sm text-secondary">
+                  Applies to all your scopes, including ones you join later.
+                </span>
+              </span>
+            </label>
+            {data.notifications.publishNotifications &&
+              data.notifications.scopes.length > 0 && (
+              <fieldset class="ml-7 flex flex-col gap-2">
+                <legend class="mb-2 text-sm font-semibold">
+                  Scopes to email me about
+                </legend>
                 {data.notifications.scopes.map((scope) => (
-                  <TableRow key={scope.scope}>
-                    <TableData>
-                      <a
-                        class="text-jsr-cyan-700 hover:text-blue-400 hover:underline"
-                        href={`/@${scope.scope}`}
-                      >
-                        @{scope.scope}
-                      </a>
-                    </TableData>
-                    <TableData>
-                      {scope.publishNotifications ? "On" : "Off"}
-                    </TableData>
-                    <TableData>
-                      <form method="POST">
-                        <input type="hidden" name="scope" value={scope.scope} />
-                        <input
-                          type="hidden"
-                          name="value"
-                          value={String(!scope.publishNotifications)}
-                        />
-                        <button
-                          type="submit"
-                          name="action"
-                          value="scopePublishNotifications"
-                          class={`py-1 px-4 ${
-                            scope.publishNotifications
-                              ? "button-danger"
-                              : "button-primary"
-                          }`}
-                          title={`${
-                            scope.publishNotifications ? "Disable" : "Enable"
-                          } notifications for @${scope.scope}`}
-                        >
-                          {scope.publishNotifications ? "Disable" : "Enable"}
-                        </button>
-                      </form>
-                    </TableData>
-                  </TableRow>
+                  <label
+                    key={scope.scope}
+                    class="flex items-center gap-3 select-none"
+                  >
+                    <input
+                      type="checkbox"
+                      name="scope"
+                      value={scope.scope}
+                      class="dark:bg-jsr-gray-900 dark:border-gray-700"
+                      checked={scope.publishNotifications}
+                    />
+                    <span>@{scope.scope}</span>
+                  </label>
                 ))}
-              </Table>
-            )
-            : (
-              <p class="mt-4 text-secondary max-w-xl">
-                Notifications are off for all scopes, including ones you join
-                later.
-              </p>
+              </fieldset>
             )}
+            <div>
+              <button
+                type="submit"
+                name="action"
+                value="notifications"
+                class="button-primary"
+              >
+                Save
+              </button>
+            </div>
+          </form>
         </div>
         <div>
           <h2 class="text-xl mb-2 font-bold">Delete account</h2>
@@ -283,23 +252,36 @@ export const handler = define.handlers({
   async POST(ctx) {
     const form = await ctx.req.formData();
     const action = String(form.get("action"));
-    const publishNotifications = form.get("value") === "true";
-    let res;
-    if (action === "publishNotifications") {
-      res = await ctx.state.api.patch<NotificationSettings>(
+    if (action !== "notifications") {
+      throw new Error("Invalid action " + action);
+    }
+    const current = await ctx.state.api.get<NotificationSettings>(
+      path`/user/notifications`,
+    );
+    assertOk(current);
+    const publishNotifications = form.has("publishNotifications");
+    if (publishNotifications !== current.data.publishNotifications) {
+      const res = await ctx.state.api.patch<NotificationSettings>(
         path`/user/notifications`,
         { publishNotifications },
       );
-    } else if (action === "scopePublishNotifications") {
-      const scope = String(form.get("scope"));
-      res = await ctx.state.api.patch<NotificationSettings>(
-        path`/user/notifications/${scope}`,
-        { publishNotifications },
-      );
-    } else {
-      throw new Error("Invalid action " + action);
+      assertOk(res);
     }
-    assertOk(res);
+    if (current.data.publishNotifications) {
+      const checked = new Set(form.getAll("scope").map(String));
+      const changed = current.data.scopes.filter((scope) =>
+        checked.has(scope.scope) !== scope.publishNotifications
+      );
+      const results = await Promise.all(
+        changed.map((scope) =>
+          ctx.state.api.patch<NotificationSettings>(
+            path`/user/notifications/${scope.scope}`,
+            { publishNotifications: checked.has(scope.scope) },
+          )
+        ),
+      );
+      results.forEach((res) => assertOk(res));
+    }
     return ctx.redirect("/account/settings", 303);
   },
 });
