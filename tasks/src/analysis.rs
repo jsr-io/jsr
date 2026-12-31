@@ -684,8 +684,7 @@ pub async fn rebuild_npm_tarball(
 
 #[instrument(
   name = "rebuild_npm_tarball",
-  skip(registry_url, modules_bucket, data),
-  err
+  skip(registry_url, modules_bucket, data)
 )]
 async fn rebuild_npm_tarball_inner(
   registry_url: Url,
@@ -834,7 +833,8 @@ impl S3Loader<'_> {
         }
         .boxed()
       }
-      "http" | "https" | "node" | "npm" | "jsr" | "bun" => async move {
+      "http" | "https" | "node" | "npm" | "jsr" | "bun" | "virtual"
+      | "cloudflare" => async move {
         Ok(Some(deno_graph::source::LoadResponse::External {
           specifier,
         }))
