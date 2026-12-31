@@ -31,15 +31,18 @@ impl<'s> IamHandler<'s> {
     matches!(self.principal, Principal::Anonymous)
   }
 
+  fn require_unrestricted(&self) -> Result<(), ApiError> {
+    if self.permissions.is_some() {
+      return Err(ApiError::MissingPermission);
+    }
+    Ok(())
+  }
+
   pub async fn check_scope_write_access(
     &self,
     scope: &ScopeName,
   ) -> Result<(&User, bool), ApiError> {
-    if self.permissions.is_some() {
-      // There is no specific permission that allows scope write access, so if
-      // the permissions are restricted, this action is also restricted.
-      return Err(ApiError::MissingPermission);
-    }
+    self.require_unrestricted()?;
 
     match &self.principal {
       Principal::User(user) => {
@@ -62,11 +65,7 @@ impl<'s> IamHandler<'s> {
     &self,
     scope: &ScopeName,
   ) -> Result<(&User, bool), ApiError> {
-    if self.permissions.is_some() {
-      // There is no specific permission that allows scope admin access, so if
-      // the permissions are restricted, this action is also restricted.
-      return Err(ApiError::MissingPermission);
-    }
+    self.require_unrestricted()?;
 
     match &self.principal {
       Principal::User(user) => {
@@ -102,11 +101,7 @@ impl<'s> IamHandler<'s> {
     scope: &ScopeName,
     member_id: Uuid,
   ) -> Result<(), ApiError> {
-    if self.permissions.is_some() {
-      // There is no specific permission that allows scope admin access, so if
-      // the permissions are restricted, this action is also restricted.
-      return Err(ApiError::MissingPermission);
-    }
+    self.require_unrestricted()?;
 
     match &self.principal {
       Principal::User(user) if user.is_staff && self.sudo => Ok(()),
@@ -228,11 +223,7 @@ impl<'s> IamHandler<'s> {
   }
 
   pub fn check_current_user_access(&self) -> Result<&User, ApiError> {
-    if self.permissions.is_some() {
-      // There is no specific permission that allows access to current user, so
-      // if the permissions are restricted, this action is also restricted.
-      return Err(ApiError::MissingPermission);
-    }
+    self.require_unrestricted()?;
     match &self.principal {
       Principal::User(user) => Ok(user),
       Principal::OidcCi { .. } => Err(ApiError::ActorNotUser),
@@ -241,12 +232,7 @@ impl<'s> IamHandler<'s> {
   }
 
   pub fn check_authorization_approve_access(&self) -> Result<&User, ApiError> {
-    if self.permissions.is_some() {
-      // There is no specific permission that allows authorization approve
-      // access, so if the permissions are restricted, this action is also
-      // restricted.
-      return Err(ApiError::MissingPermission);
-    }
+    self.require_unrestricted()?;
     match &self.principal {
       Principal::User(user) if self.interactive => Ok(user),
       Principal::User(_) => Err(ApiError::CredentialNotInteractive),
@@ -256,6 +242,7 @@ impl<'s> IamHandler<'s> {
   }
 
   pub fn check_admin_access(&self) -> Result<&User, ApiError> {
+    self.require_unrestricted()?;
     match &self.principal {
       Principal::User(user) if user.is_staff => Ok(user),
       Principal::User(_) => Err(ApiError::ActorNotAuthorized),
