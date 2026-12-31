@@ -240,8 +240,7 @@ static SUPPORTED_LICENSE_FILE_NAMES: [&str; 12] = [
     registry_url,
     fallback_registry_url,
     publishing_task
-  ),
-  err
+  )
 )]
 pub async fn process_tarball(
   db: &Database,

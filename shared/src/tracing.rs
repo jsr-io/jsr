@@ -233,7 +233,9 @@ pub async fn setup_tracing(
     .with_ansi(false)
     .event_format(FullOutputWithTraceId);
   #[cfg(target_arch = "wasm32")]
-  let fmt = tracing_subscriber::fmt::layer().with_ansi(false);
+  let fmt = tracing_subscriber::fmt::layer()
+    .with_ansi(false)
+    .with_writer(crate::worker_js::MakeConsoleWriter);
   let subscriber = Registry::default()
     .with(export_layers)
     .with(filter)

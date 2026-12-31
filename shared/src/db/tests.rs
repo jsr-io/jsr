@@ -1675,7 +1675,7 @@ async fn npm_tarball_build_failures() {
 
   for attempt in 1..MAX_NPM_TARBALL_BUILD_ATTEMPTS {
     let attempts = db
-      .record_npm_tarball_build_failure(&scope, &name, &version, revision)
+      .record_npm_tarball_build_attempt(&scope, &name, &version, revision)
       .await
       .unwrap();
     assert_eq!(attempts, attempt);
@@ -1687,7 +1687,7 @@ async fn npm_tarball_build_failures() {
   );
 
   let attempts = db
-    .record_npm_tarball_build_failure(&scope, &name, &version, revision)
+    .record_npm_tarball_build_attempt(&scope, &name, &version, revision)
     .await
     .unwrap();
   assert_eq!(attempts, MAX_NPM_TARBALL_BUILD_ATTEMPTS);
@@ -1695,6 +1695,29 @@ async fn npm_tarball_build_failures() {
   assert!(missing.is_empty());
   let missing = db.list_missing_npm_tarballs(revision + 1).await.unwrap();
   assert_eq!(missing.len(), 1);
+
+  let attempts = db
+    .record_npm_tarball_build_attempt(&scope, &name, &version, revision)
+    .await
+    .unwrap();
+  assert_eq!(attempts, MAX_NPM_TARBALL_BUILD_ATTEMPTS + 1);
+
+  db.clear_npm_tarball_build_attempts(&scope, &name, &version, revision)
+    .await
+    .unwrap();
+  let missing = db.list_missing_npm_tarballs(revision).await.unwrap();
+  assert_eq!(missing.len(), 1);
+
+  let attempts = db
+    .record_npm_tarball_build_attempt(&scope, &name, &version, revision)
+    .await
+    .unwrap();
+  assert_eq!(attempts, 1);
+  db.exhaust_npm_tarball_build_attempts(&scope, &name, &version, revision)
+    .await
+    .unwrap();
+  let missing = db.list_missing_npm_tarballs(revision).await.unwrap();
+  assert!(missing.is_empty());
 }
 
 #[tokio::test]

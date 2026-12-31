@@ -56,7 +56,7 @@ impl From<SharedError> for TaskError {
 
 impl From<anyhow::Error> for TaskError {
   fn from(error: anyhow::Error) -> TaskError {
-    eprintln!("internal server error: {:?}", error);
+    tracing::error!("internal server error: {:?}", error);
     TaskError::InternalServerError
   }
 }
