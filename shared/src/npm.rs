@@ -17,7 +17,7 @@ use crate::ids::Version;
 use crate::models::DependencyKind;
 use crate::models::PackageVersionDependency;
 
-pub const NPM_TARBALL_REVISION: u32 = 12;
+pub const NPM_TARBALL_REVISION: u32 = 13;
 
 /// Tarballs with this revision or later are stored at (and served from) the
 /// path layout used by registry.npmjs.org; see

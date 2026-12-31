@@ -1,0 +1,69 @@
+# index.tsx
+/** @jsx h */
+/** @jsxFrag Fragment */
+import { Fragment, h } from "npm:preact@^10.22.0";
+
+export function Hello(): unknown {
+  return <>hello</>;
+}
+
+# jsr.json
+{
+  "name": "@scope/foo",
+  "version": "1.0.0",
+  "exports": "./index.tsx"
+}
+
+# npm:preact@^10.22.0
+<external>
+
+# output
+== /_dist/index.d.ts ==
+export declare function Hello(): unknown;
+//# sourceMappingURL=index.d.ts.map
+
+== /_dist/index.d.ts.map ==
+{"version":3,"file":"index.d.ts","sources":["../index.tsx"],"names":[],"mappings":"AAIA,OAAO,iBAAS,SAAS,OAAO"}
+
+== /index.js ==
+/** @jsx h */ /** @jsxFrag Fragment */ import { Fragment, h } from "preact";
+export function Hello() {
+  return /*#__PURE__*/ h(Fragment, null, "hello");
+}
+//# sourceMappingURL=index.js.map
+
+== /index.js.map ==
+{"version":3,"file":"index.js","sources":["./index.tsx"],"names":[],"mappings":"AAAA,WAAW,GACX,sBAAsB,GACtB,SAAS,QAAQ,EAAE,CAAC,iBAA8B;AAElD,OAAO,SAAS;EACd,qBAAO,AALT,EACA,gBAIW;AACX"}
+
+== /index.tsx ==
+/** @jsx h */
+/** @jsxFrag Fragment */
+import { Fragment, h } from "preact";
+
+export function Hello(): unknown {
+  return <>hello</>;
+}
+
+== /jsr.json ==
+{
+  "name": "@scope/foo",
+  "version": "1.0.0",
+  "exports": "./index.tsx"
+}
+
+== /package.json ==
+{
+  "name": "@jsr/scope__foo",
+  "version": "1.0.0",
+  "homepage": "http://jsr.test/@scope/foo",
+  "type": "module",
+  "dependencies": {},
+  "exports": {
+    ".": {
+      "types": "./_dist/index.d.ts",
+      "default": "./index.js"
+    }
+  },
+  "_jsr_revision": 0
+}
+

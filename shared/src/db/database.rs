@@ -69,6 +69,8 @@ macro_rules! sort_by {
 pub const STALE_PUBLISHING_TASK_SECS: i64 = 30 * 60;
 pub const ABANDON_PUBLISHING_TASK_SECS: i64 = 24 * 60 * 60;
 pub const MAX_PUBLISHING_TASK_CRASHES: i32 = 3;
+pub const MAX_NPM_TARBALL_BUILD_ATTEMPTS: i32 = 10;
+pub const NPM_TARBALL_BUILD_RETRY_SECS: i64 = 24 * 60 * 60;
 
 #[derive(Clone)]
 pub struct Database {
@@ -3874,6 +3876,30 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
     .await
   }
 
+  #[instrument(
+    name = "Database::record_npm_tarball_build_failure",
+    skip(self),
+    err
+  )]
+  pub async fn record_npm_tarball_build_failure(
+    &self,
+    scope: &ScopeName,
+    name: &PackageName,
+    version: &Version,
+    revision: i32,
+  ) -> Result<i32> {
+    query_scalar(
+      r#"INSERT INTO npm_tarball_build_failures (scope, name, version, revision)
+      VALUES ($1, $2, $3, $4)
+      ON CONFLICT (scope, name, version, revision)
+      DO UPDATE SET attempts = npm_tarball_build_failures.attempts + 1
+      RETURNING attempts"#,
+      &[&scope, &name, &version, &revision],
+    )
+    .fetch_one(&self.pool)
+    .await
+  }
+
   #[instrument(name = "Database::list_missing_npm_tarballs", skip(self), err)]
   pub async fn list_missing_npm_tarballs(
     &self,
@@ -3887,9 +3913,16 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
         FROM npm_tarballs
         WHERE npm_tarballs.scope = package_versions.scope AND npm_tarballs.name = package_versions.name AND npm_tarballs.version = package_versions.version AND npm_tarballs.revision = $1
       )
-      ORDER BY created_at ASC
+      AND NOT EXISTS (
+        SELECT 1
+        FROM npm_tarball_build_failures
+        WHERE npm_tarball_build_failures.scope = package_versions.scope AND npm_tarball_build_failures.name = package_versions.name AND npm_tarball_build_failures.version = package_versions.version AND npm_tarball_build_failures.revision = $1
+          AND npm_tarball_build_failures.attempts >= $2
+          AND npm_tarball_build_failures.updated_at > now() - ($3::bigint * interval '1 second')
+      )
+      ORDER BY random()
       LIMIT 1000
-      "#, &[&current_revision])
+      "#, &[&current_revision, &MAX_NPM_TARBALL_BUILD_ATTEMPTS, &NPM_TARBALL_BUILD_RETRY_SECS])
       .map(|r| {
         Ok((r.try_get("scope")?, r.try_get("name")?, r.try_get("version")?))
       })

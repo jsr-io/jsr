@@ -1661,6 +1661,41 @@ async fn scope_and_invite_queries() {
 }
 
 #[tokio::test]
+async fn npm_tarball_build_failures() {
+  let Seed {
+    db,
+    scope,
+    name,
+    version,
+    ..
+  } = seed().await;
+  let revision = NPM_TARBALL_REVISION as i32 + 1;
+
+  for attempt in 1..MAX_NPM_TARBALL_BUILD_ATTEMPTS {
+    let attempts = db
+      .record_npm_tarball_build_failure(&scope, &name, &version, revision)
+      .await
+      .unwrap();
+    assert_eq!(attempts, attempt);
+  }
+  let missing = db.list_missing_npm_tarballs(revision).await.unwrap();
+  assert_eq!(
+    missing,
+    vec![(scope.clone(), name.clone(), version.clone())]
+  );
+
+  let attempts = db
+    .record_npm_tarball_build_failure(&scope, &name, &version, revision)
+    .await
+    .unwrap();
+  assert_eq!(attempts, MAX_NPM_TARBALL_BUILD_ATTEMPTS);
+  let missing = db.list_missing_npm_tarballs(revision).await.unwrap();
+  assert!(missing.is_empty());
+  let missing = db.list_missing_npm_tarballs(revision + 1).await.unwrap();
+  assert_eq!(missing.len(), 1);
+}
+
+#[tokio::test]
 async fn publishing_task_and_npm_tarball_queries() {
   let Seed {
     db,
