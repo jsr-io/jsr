@@ -13,6 +13,9 @@ import { readAsset, readAssetText } from "../../utils/assets.ts";
 const WIDTH = 1200;
 const HEIGHT = 630;
 const PADDING = 30;
+const LOGO_HEIGHT = 100;
+const LOGO_WIDTH = Math.round(637 * LOGO_HEIGHT / 343);
+const DESCRIPTION_MAX_LENGTH = 120;
 
 const SCORE_HEX: Record<string, string> = {
   "score-text-green": "#22c55e",
@@ -33,6 +36,11 @@ function getJsrLogoDataUrl(): Promise<string> {
     for (const b of bytes) bin += String.fromCharCode(b);
     return `data:image/png;base64,${btoa(bin)}`;
   })();
+}
+
+function truncate(s: string): string {
+  if (s.length <= DESCRIPTION_MAX_LENGTH) return s;
+  return s.slice(0, DESCRIPTION_MAX_LENGTH).replace(/\s+\S*$/, "") + "…";
 }
 
 function escape(s: string): string {
@@ -89,54 +97,54 @@ export const handler = define.handlers({
       renderRuntimeIcons(pkg.runtimeCompat),
     ]);
 
-    const description = pkg.description?.trim() || "No description";
+    const description = truncate(
+      pkg.description?.trim() || "No description",
+    );
     const publishedRel = twas(new Date(selectedVersion.createdAt).getTime());
 
     const latestBadge = isLatest
-      ? `<div style="display:flex;align-items:center;background:#f7de1e;color:#000;border-radius:9999px;padding:4px 18px;margin-left:14px;font-size:20px;">latest</div>`
+      ? `<div style="display:flex;align-items:center;background:#f7de1e;color:#000;border-radius:9999px;padding:2px 18px;margin-left:14px;font-size:20px;">latest</div>`
       : "";
 
     const html = `
       <div style="display:flex;flex-direction:column;width:${WIDTH}px;height:${HEIGHT}px;background:#fff;padding:${PADDING}px;font-family:DMMono;color:#000;">
-        <div style="display:flex;justify-content:space-between;align-items:flex-start;">
-          <div style="display:flex;font-size:50px;line-height:1;flex-wrap:wrap;max-width:900px;">
-            <span style="color:#464646;">@${escape(pkg.scope)}</span><span>/${
-      escape(pkg.name)
-    }</span>
+        <div style="display:flex;flex-wrap:wrap;align-items:center;">
+          <div style="display:flex;font-size:50px;margin-right:20px;">
+            <span style="color:#464646;">@${escape(pkg.scope)}</span>
+            <span>/${escape(pkg.name)}</span>
           </div>
           <div style="display:flex;align-items:center;font-size:30px;color:#323232;">
-            @${escape(selectedVersion.version)}${latestBadge}
+            <span>@${escape(selectedVersion.version)}</span>${latestBadge}
           </div>
         </div>
-        <div style="display:flex;font-size:30px;color:#464646;margin-top:36px;flex:1;">${
+        <div style="display:flex;font-size:30px;color:#464646;margin-top:20px;">${
       escape(description)
     }</div>
-        <div style="display:flex;justify-content:space-between;align-items:flex-end;margin-top:24px;">
-          <div style="display:flex;flex-direction:column;">
-            <div style="font-size:32px;color:#000;">Published</div>
-            <div style="font-size:25px;color:#464646;margin-top:10px;">${
+        <div style="display:flex;flex:1;justify-content:space-between;align-items:center;">
+          <div style="display:flex;flex-direction:column;height:120px;">
+            <div style="display:flex;font-size:32px;">Published</div>
+            <div style="display:flex;font-size:25px;color:#464646;margin-top:10px;">${
       escape(publishedRel)
     }</div>
           </div>
-          <div style="display:flex;flex-direction:column;">
-            <div style="font-size:32px;color:#000;">JSR Score</div>
-            <div style="font-size:60px;color:${scoreColor};line-height:1;margin-top:6px;">${
+          <div style="display:flex;flex-direction:column;height:120px;">
+            <div style="display:flex;font-size:32px;">JSR Score</div>
+            <div style="display:flex;font-size:60px;color:${scoreColor};margin-top:6px;">${
       escape(String(pkg.score ?? 0))
     }%</div>
           </div>
-          <div style="display:flex;flex-direction:column;">
-            <div style="font-size:32px;color:#000;">Works with</div>
+          <div style="display:flex;flex-direction:column;height:120px;">
+            <div style="display:flex;font-size:32px;">Works with</div>
             <div style="display:flex;margin-top:10px;">${runtimeIconsHtml}</div>
           </div>
         </div>
-        <img src="${logoUrl}" height="80" style="position:absolute;right:${PADDING}px;bottom:${PADDING}px;" />
+        <div style="display:flex;justify-content:flex-end;">
+          <img src="${logoUrl}" width="${LOGO_WIDTH}" height="${LOGO_HEIGHT}" />
+        </div>
       </div>
-    `;
+    `.replace(/>\s+</g, "><").trim();
 
-    ctx.state.cacheControl =
-      "public, max-age=60, s-maxage=86400, stale-while-revalidate=86400";
-
-    return new ImageResponse(html, {
+    const image = await new ImageResponse(html, {
       width: WIDTH,
       height: HEIGHT,
       fonts: [
@@ -147,6 +155,16 @@ export const handler = define.handlers({
           style: "normal",
         },
       ],
+    }).arrayBuffer();
+
+    ctx.state.cacheControl =
+      "public, max-age=60, s-maxage=86400, stale-while-revalidate=86400";
+
+    return new Response(image, {
+      headers: {
+        "access-control-allow-origin": "*",
+        "content-type": "image/png",
+      },
     });
   },
 });
