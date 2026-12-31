@@ -29,7 +29,7 @@ rand.workspace = true
 regex.workspace = true
 reqwest.workspace = true
 rmp-serde.workspace = true
-serde.workspace = true
+serde = { workspace = true, features = ["rc"] }
 serde_json.workspace = true
 sha2.workspace = true
 tar.workspace = true
@@ -52,6 +52,7 @@ ammonia = "4.0.0"
 handlebars = "5.0.0"
 x509-parser = { version = "0.18", features = ["verify"] }
 sitemap-rs = "0.2.1"
+mail-parser = "1.0.1"
 
 lazy_static = "1.5.0"
 shared = { path = "../shared", package = "registry_api_shared" }

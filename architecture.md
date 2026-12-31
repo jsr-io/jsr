@@ -9,7 +9,7 @@ codebase and users curious about how the system works.
 jsr.io is composed of four main components:
 
 1. **API** — a Rust backend that handles all business logic, deployed as a
-   Cloudflare Worker, with background tasks on Cloud Run
+   Cloudflare Worker, with background tasks on a second one
 2. **Frontend** — a Fresh (Deno + Preact) server-rendered web application,
    bundled and deployed as a Cloudflare Worker
 3. **Load Balancer** — a Cloudflare Worker that routes requests
@@ -33,7 +33,6 @@ graph LR
     API --> R2
     API -- "Hyperdrive" --> Postgres["PostgreSQL"]
     API --> Algolia
-    API --> Postmark["Postmark"]
     API -- "enqueue" --> Queues["Cloudflare Queues"]
     Queues --> Tasks["Tasks Worker<br/>(Rust, wasm)"]
     Cron["Cron Triggers"] --> Tasks
@@ -41,7 +40,7 @@ graph LR
     Tasks --> R2
     Tasks -- "Hyperdrive" --> Postgres
     Tasks --> Algolia
-    Tasks --> Postmark
+    Tasks --> Email["Cloudflare Email Sending"]
 ```
 
 ## Request Routing
@@ -85,8 +84,9 @@ crates:
   through the runtime's `fetch` (`worker_js.rs`).
 
 Natively, `cargo run` in `api/` and in `tasks/` starts each as an HTTP server,
-for local development. Without queues, the API asks the tasks server
-(`TASKS_URL`) to run a task where the worker would queue it.
+which the tests use. Without queues, the API asks the tasks server (`TASKS_URL`)
+to run a task where the worker would queue it. Local development runs the
+Workers instead, see [Local Development](#local-development).
 
 ### Directory Structure
 
@@ -105,7 +105,7 @@ api/
 │   │   └── errors.rs        # Error definitions
 │   ├── auth/                # OAuth handlers (GitHub, GitLab)
 │   ├── docs.rs              # Documentation rendering (deno_doc)
-│   ├── emails/              # Email templates (Postmark)
+│   ├── emails/              # Email templates
 │   ├── iam.rs               # Permissions and access control
 │   ├── provenance.rs        # Package provenance verification
 │   └── task_dispatch.rs     # Client for the tasks service
@@ -128,7 +128,7 @@ shared/
 │   ├── ids.rs               # Type-safe identifiers
 │   ├── docs.rs              # Documentation generation (deno_doc)
 │   ├── external/            # External service clients (Cloudflare, Algolia)
-│   ├── emails.rs            # Email delivery (Postmark)
+│   ├── emails.rs            # Email delivery
 │   ├── s3.rs                # R2/S3 storage operations
 │   ├── task_queue.rs        # Rate-limited background job queue
 │   ├── tracing.rs           # Logging and OpenTelemetry setup
@@ -248,7 +248,8 @@ Key files:
 - `headers.ts` — security headers, CORS, CSP
 - `bots.ts` — bot/crawler detection
 - `analytics.ts` — download tracking
-- `local.ts` — local development server (used by `deno task dev`)
+- `dev.ts` — local development entry, which sends frontend requests to the Fresh
+  dev server (used by `deno task dev`)
 
 ## Database
 
@@ -278,8 +279,8 @@ database — they live in R2.
 
 Migrations are in `shared/migrations/` and applied by `registry_api setup`
 (`shared/src/db/migrate.rs`), which the deploy runs from CI before the new
-version serves. CI takes the binary from the API image; a local
-`terraform apply` runs `target/release/registry_api`, so build it first with
+version serves. CI builds `target/release/registry_api` in the `api-setup` job;
+a local `terraform apply` runs the same path, so build it first with
 `cargo build --release -p registry_api`. Its output can hold database values, so
 it goes to the private `<project>-setup-logs` R2 bucket, kept for 30 days. If
 the upload fails, a local apply keeps it in `terraform/api-setup.log`; in CI it
@@ -290,9 +291,9 @@ natural collation so `1.10.0` sorts after `1.9.0`.
 ## Support tickets
 
 A ticket is opened either through the web UI by a signed-in user, or by anyone
-emailing the support address. Postmark delivers inbound mail to
-`POST /api/hooks/postmark` (`api/src/api/hooks.rs`), authenticated with basic
-auth against `POSTMARK_WEBHOOK_PASSWORD`.
+emailing the support address. Cloudflare Email Routing hands inbound mail to the
+API worker's `email` handler (`api/src/main.rs`), which files it through
+`api/src/inbound_email.rs`.
 
 An email-opened ticket has no `creator` — it belongs to `reporter_email` until
 somebody claims it with the token from the auto-reply, which binds it to their
@@ -301,41 +302,46 @@ message it announces, so a reply's `In-Reply-To` / `References` headers identify
 the ticket it belongs to; the `TICKET-YYYYMMDD-XXXXX` number in the subject is
 the fallback for clients that drop those headers.
 `ticket_messages.email_message_id` is unique, which is what makes a redelivered
-webhook a no-op rather than a duplicate.
+message a no-op rather than a duplicate.
 
 Whether a sender's address is proven is recorded per message and shown in the
-UI. Postmark's own SPF check only means something for mail delivered to it
-directly: support mail is forwarded from the Google Workspace inbox, so Postmark
-sees the forwarder as the sender and SPF fails regardless of who wrote in. The
-result Workspace recorded before forwarding survives the hop, so that is read
-instead — but only from the server named by `INBOUND_TRUSTED_AUTHSERV_ID`, and
-only the first such header, because each hop prepends its own and anyone can put
-a forged `Authentication-Results` in the mail they send. Unset the variable and
-only Postmark's own check is used.
+UI. Email Routing checks SPF, DKIM and DMARC when it receives a message and
+records the results in an `Authentication-Results` header. A sender counts as
+verified when DMARC passed for the single address in `From`. That header is read
+only from the server named by `INBOUND_TRUSTED_AUTHSERV_ID`, and only the first
+such header, because each hop prepends its own and anyone can put a forged
+`Authentication-Results` in the mail they send. Unset the variable and every
+sender is recorded as unverified. Only verified senders get the automatic
+acknowledgement, and never for bounces or other automated mail.
 
-The Postmark inbound stream's webhook URL is configured in the Postmark
-dashboard, not in terraform:
-`https://webhook:<POSTMARK_WEBHOOK_PASSWORD>@api.jsr.io/hooks/postmark`.
+A reply usually quotes the conversation so far; the quoted history is cut off
+before the message is stored.
 
 ## Outgoing email
 
 Email is never sent inline in a request. Sending is rendered at the point of the
 action and written to `email_deliveries`, then handed to a queue whose messages
-run `/tasks/send_email`; that handler is what talks to Postmark. A transient
-Postmark failure therefore retries out of band instead of failing the request
-that caused the mail — an admin ticket reply is saved once and delivered
-independently, rather than returning 500 with the reply already committed.
+run `/tasks/send_email`; that handler sends through the worker's `EMAIL` binding
+to Cloudflare Email Sending. A transient failure therefore retries out of band
+instead of failing the request that caused the mail — an admin ticket reply is
+saved once and delivered independently, rather than returning 500 with the reply
+already committed.
 
 The delivery row is committed before the queue is told about it, so a failed
 hand-off leaves a row nothing would pick up. `/tasks/sweep_pending_emails`, run
 every five minutes by a cron trigger, re-drives those. Re-driving is safe: a row
-that has already been sent is skipped, and a redelivered task reuses the same
-`Message-ID`, so even a genuine double-send is collapsed by the recipient's mail
-client. A delivery that keeps failing is abandoned after eight attempts and kept
-with its last error rather than deleted.
+that has already been sent is skipped. A delivery that keeps failing is
+abandoned after eight attempts and kept with its last error rather than deleted;
+one Email Sending refuses outright, such as a suppressed recipient, is abandoned
+at once. Hitting a rate or daily limit does not count as an attempt.
 
-With no queue configured — local development and tests — deliveries are sent
-inline instead.
+Email Sending chooses each email's `Message-ID`. A ticket email is queued under
+one of our own, recorded on the message it announces; when the send succeeds the
+real one replaces it there and in any delivery still waiting that refers to it.
+A delivery that refers to one not yet sent waits for it, and each attempt claims
+its row first so two attempts never send the same email.
+
+There is no sender natively, so local development and tests send nothing.
 
 ## Storage (Cloudflare R2)
 
@@ -386,31 +392,26 @@ with a search-only API key directly from the browser for instant results.
 The indices, their settings (searchable attributes, faceting, ranking), and the
 scoped API keys (one write key for the API, search-only keys for the frontend)
 are provisioned declaratively via the Algolia Terraform provider
-(`terraform/
-algolia.tf`). The reindex tools only push documents and inherit
+(`terraform/algolia.tf`). The reindex tools only push documents and inherit
 those settings through the atomic index swap.
 
 ## Infrastructure
 
-Infrastructure is managed with Terraform across two configurations:
-
-- `terraform/` — main infrastructure (the Workers, Hyperdrive, Queues, Cloud
-  Run, Cloud SQL, R2 buckets, secrets)
-- `terraform_infra/` — CI/CD setup (GitHub Actions OIDC, Artifact Registry,
-  service accounts)
+Infrastructure is managed with Terraform in `terraform/` (the Workers,
+Hyperdrive, Queues, Cloud SQL, R2 buckets, Cloudflare DNS, Algolia, Turnstile,
+and GitHub Actions OIDC).
 
 ### Production Deployment
 
 - **API**: Cloudflare Worker (wasm), reaching Cloud SQL through Hyperdrive
 - **API background tasks**: the Tasks Worker, from Cloudflare Queues and Cron
-  Triggers. The Cloud Run services (`registry-api`, `registry-api-tasks`) and
-  the Cloud Tasks queues are still deployed, but the worker no longer uses them.
+  Triggers.
 - **Frontend**: Cloudflare Worker (Fresh build, Workers Assets binding)
 - **Database**: Google Cloud SQL (PostgreSQL, high availability)
 - **Job queues**: Cloudflare Queues (publishing, npm tarball builds, emails)
-- **Analytics**: BigQuery (download metrics)
+- **Analytics**: Cloudflare Workers Analytics Engine (download metrics)
 - **Tracing**: Workers Observability
-- **Email**: Postmark
+- **Email**: Cloudflare Email Service
 - **CDN/Edge**: Cloudflare (Worker + R2 + Cache)
 
 ## Local Development
@@ -419,11 +420,12 @@ The `deno task dev` command (implemented in `tools/dev.ts`) starts the full
 stack locally:
 
 1. **PostgreSQL** — via Docker or native install
-2. **MinIO** — S3-compatible storage (stands in for R2)
-3. **Jaeger** — distributed tracing UI at `http://localhost:16686`
-4. **Load Balancer** — the Cloudflare Worker running locally via Deno
-5. **API** — the Rust server via `cargo run`
-6. **Frontend** — the Fresh dev server
+2. **Database setup** — `registry_api setup` via `cargo run`, as the deploy does
+3. **Workers** — the LB, API and tasks Workers in one `wrangler dev` session,
+   configured by their `wrangler.toml` files, with local R2 buckets, queues and
+   a Hyperdrive binding to the local database. The API and tasks Workers are
+   built with a faster, unoptimized profile (`JSR_WORKER_DEV_BUILD=1`).
+4. **Frontend** — the Fresh dev server, which the LB forwards page requests to
 
 Local hostnames (`jsr.test`, `api.jsr.test`, `npm.jsr.test`) are configured in
 `/etc/hosts` by `deno task dev setup`.

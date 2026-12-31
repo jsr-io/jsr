@@ -37,7 +37,7 @@ use shared::models::UserPublic;
 use super::ApiError;
 use super::ApiTicket;
 use super::ApiTicketMessage;
-use super::ApiTicketMessageOrAuditLog;
+use super::ApiTicketMessageOrEvent;
 use super::ApiTicketOverview;
 
 pub fn tickets_router() -> Router {
@@ -135,28 +135,26 @@ pub async fn get_handler(req: Request<Body>) -> ApiResult<ApiTicketOverview> {
   let access = check_ticket_access(&req, &ticket)?;
   let staff = access == TicketAccess::User { staff: true };
 
-  let mut events: Vec<ApiTicketMessageOrAuditLog> = messages
+  let mut events: Vec<ApiTicketMessageOrEvent> = messages
     .into_iter()
     // Staff notes are part of the same conversation, so they are dropped here
     // rather than anywhere further down — the reporter reaching this with a
     // claim token must never see them.
     .filter(|(message, ..)| staff || !message.internal)
-    .map(|message| ApiTicketMessageOrAuditLog::Message {
+    .map(|message| ApiTicketMessageOrEvent::Message {
       message: message.into(),
     })
     .collect();
 
-  if let Ok(audit_logs) = db.get_ticket_audit_logs(id).await {
-    for (audit_log, user) in audit_logs {
-      events.push(ApiTicketMessageOrAuditLog::AuditLog { audit_log, user });
-    }
+  for event in db.get_ticket_events(id).await? {
+    events.push(ApiTicketMessageOrEvent::Event {
+      event: event.into(),
+    });
   }
 
   events.sort_by_key(|event| match event {
-    ApiTicketMessageOrAuditLog::Message { message, .. } => message.created_at,
-    ApiTicketMessageOrAuditLog::AuditLog { audit_log, .. } => {
-      audit_log.created_at
-    }
+    ApiTicketMessageOrEvent::Message { message, .. } => message.created_at,
+    ApiTicketMessageOrEvent::Event { event } => event.created_at,
   });
 
   Ok(ApiTicketOverview::new(ticket, creator, events))
@@ -326,6 +324,7 @@ pub async fn post_message_handler(
     let email_args = EmailArgs::SupportTicketMessage {
       ticket_id: Cow::Owned(ticket.id.to_string()),
       ticket_number: Cow::Borrowed(&ticket.ticket_number),
+      subject: ticket.subject.as_deref().map(Cow::Borrowed),
       name: Cow::Owned(name),
       content: Cow::Borrowed(&message.0.message),
       registry_url: Cow::Borrowed(registry_url.0.as_str()),
@@ -454,11 +453,16 @@ fn content_disposition_attachment(filename: &str) -> String {
 mod test {
   use crate::api::ApiTicket;
   use crate::api::ApiTicketMessage;
+  use crate::token::create_token;
   use crate::util::test::ApiResultExt;
   use crate::util::test::TestSetup;
   use hyper::StatusCode;
   use serde_json::json;
+  use shared::models::PackagePublishPermission;
+  use shared::models::Permission;
+  use shared::models::Permissions;
   use shared::models::TicketKind;
+  use shared::models::TokenType;
 
   #[tokio::test]
   async fn test_ticket() {
@@ -512,8 +516,7 @@ mod test {
 
     let mut message_contents: Vec<String> = Vec::new();
     for event in &ticket_overview.events {
-      if let super::ApiTicketMessageOrAuditLog::Message { message, .. } = event
-      {
+      if let super::ApiTicketMessageOrEvent::Message { message, .. } = event {
         message_contents.push(message.message.clone());
       }
     }
@@ -548,8 +551,7 @@ mod test {
 
     let mut staff_message_contents: Vec<String> = Vec::new();
     for event in &staff_ticket_overview.events {
-      if let super::ApiTicketMessageOrAuditLog::Message { message, .. } = event
-      {
+      if let super::ApiTicketMessageOrEvent::Message { message, .. } = event {
         staff_message_contents.push(message.message.clone());
       }
     }
@@ -560,5 +562,47 @@ mod test {
     );
     assert_eq!(staff_message_contents[0], "test");
     assert_eq!(staff_message_contents[1], "test2");
+
+    let staff_pat = create_token(
+      &t.db(),
+      t.staff_user.user.id,
+      TokenType::Personal,
+      Some("staff-pat".into()),
+      Some(chrono::Utc::now() + chrono::Duration::try_days(7).unwrap()),
+      None,
+    )
+    .await
+    .unwrap();
+    t.http()
+      .get(format!("/api/tickets/{}", ticket.id))
+      .token(Some(&staff_pat))
+      .call()
+      .await
+      .unwrap()
+      .expect_ok::<super::ApiTicketOverview>()
+      .await;
+
+    let permission =
+      Permission::PackagePublish(PackagePublishPermission::Scope {
+        scope: t.scope.scope.clone(),
+      });
+    let restricted = create_token(
+      &t.db(),
+      t.staff_user.user.id,
+      TokenType::Personal,
+      Some("publish-only".into()),
+      Some(chrono::Utc::now() + chrono::Duration::try_days(7).unwrap()),
+      Some(Permissions(vec![permission])),
+    )
+    .await
+    .unwrap();
+    t.http()
+      .get(format!("/api/tickets/{}", ticket.id))
+      .token(Some(&restricted))
+      .call()
+      .await
+      .unwrap()
+      .expect_err_code(StatusCode::FORBIDDEN, "missingPermission")
+      .await;
   }
 }

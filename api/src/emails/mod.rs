@@ -55,6 +55,9 @@ pub enum EmailArgs<'a> {
     name: Cow<'a, str>,
     ticket_id: Cow<'a, str>,
     ticket_number: Cow<'a, str>,
+    /// The ticket's own subject, for a ticket opened by email or by staff
+    /// outreach. `None` for a web-opened ticket, which has none.
+    subject: Option<Cow<'a, str>>,
     content: Cow<'a, str>,
     registry_url: Cow<'a, str>,
     registry_name: Cow<'a, str>,
@@ -62,6 +65,7 @@ pub enum EmailArgs<'a> {
   },
   /// Sent back to whoever emailed support, acknowledging that their mail opened
   /// a ticket and handing them the link that binds it to an account.
+  #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
   SupportTicketAutoReply {
     /// The display name from the sender's `From` header, if it had one.
     name: Option<Cow<'a, str>>,
@@ -114,6 +118,13 @@ impl EmailArgs<'_> {
 }
 
 impl Email for EmailArgs<'_> {
+  fn auto_submitted(&self) -> Option<&'static str> {
+    match self {
+      EmailArgs::SupportTicketAutoReply { .. } => Some("auto-replied"),
+      _ => None,
+    }
+  }
+
   fn subject(&self) -> String {
     match self {
       EmailArgs::ScopeInvite {
@@ -128,24 +139,28 @@ impl Email for EmailArgs<'_> {
       }
       // The ticket number goes in the subject of every ticket email so that a
       // reply which arrives with no usable threading headers can still be
-      // matched back to its ticket. See `api/src/api/hooks.rs`.
+      // matched back to its ticket. See `api/src/inbound_email.rs`.
       EmailArgs::SupportTicketCreated { ticket_number, .. }
-      | EmailArgs::SupportTicketMessage { ticket_number, .. } => {
-        format!("[{ticket_number}] Support request")
-      }
-      EmailArgs::SupportTicketAutoReply {
+      | EmailArgs::SupportTicketMessage {
         ticket_number,
-        original_subject,
+        subject: None,
         ..
       } => {
-        // Keep the reporter's own subject so the exchange still reads as one
-        // thread in their mail client, without stacking up `Re:` prefixes.
-        let subject = original_subject
-          .trim()
-          .strip_prefix("Re:")
-          .unwrap_or(original_subject)
-          .trim();
-        format!("[{ticket_number}] Re: {subject}")
+        format!("[{ticket_number}] Support request")
+      }
+      // Replies keep the subject the conversation started under, so the
+      // exchange reads as one thread in the recipient's mail client.
+      EmailArgs::SupportTicketMessage {
+        ticket_number,
+        subject: Some(subject),
+        ..
+      }
+      | EmailArgs::SupportTicketAutoReply {
+        ticket_number,
+        original_subject: subject,
+        ..
+      } => {
+        format!("[{ticket_number}] Re: {}", strip_reply_prefixes(subject))
       }
       EmailArgs::SupportTicketOutreach {
         ticket_number,
@@ -165,6 +180,18 @@ impl Email for EmailArgs<'_> {
       html: hbs.render(self.html_template_filename(), self)?,
     })
   }
+}
+
+/// Strips any leading `Re:` prefixes (in any case) so that replying to a
+/// reply doesn't stack them up.
+fn strip_reply_prefixes(subject: &str) -> &str {
+  let mut subject = subject.trim();
+  while let Some(prefix) = subject.get(..3)
+    && prefix.eq_ignore_ascii_case("re:")
+  {
+    subject = subject[3..].trim_start();
+  }
+  subject
 }
 
 fn init_handlebars()
@@ -231,4 +258,38 @@ fn init_handlebars()
   t.set_strict_mode(true);
 
   Ok(t)
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  fn message(subject: Option<&str>) -> EmailArgs<'_> {
+    EmailArgs::SupportTicketMessage {
+      name: Cow::Borrowed("Ada"),
+      ticket_id: Cow::Borrowed("id"),
+      ticket_number: Cow::Borrowed("TICKET-20261002-78109"),
+      subject: subject.map(Cow::Borrowed),
+      content: Cow::Borrowed("hi"),
+      registry_url: Cow::Borrowed("https://jsr.io"),
+      registry_name: Cow::Borrowed("JSR"),
+      support_email: Cow::Borrowed("help@jsr.io"),
+    }
+  }
+
+  #[test]
+  fn ticket_message_subject_follows_the_thread() {
+    assert_eq!(
+      message(Some("Account deletion request")).subject(),
+      "[TICKET-20261002-78109] Re: Account deletion request"
+    );
+    assert_eq!(
+      message(Some("RE: re:Account deletion request")).subject(),
+      "[TICKET-20261002-78109] Re: Account deletion request"
+    );
+    assert_eq!(
+      message(None).subject(),
+      "[TICKET-20261002-78109] Support request"
+    );
+  }
 }

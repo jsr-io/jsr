@@ -380,6 +380,92 @@ where
   op().await
 }
 
+#[derive(Clone)]
+pub struct SendEmail(AssertSend<JsValue>);
+
+#[derive(Debug)]
+pub struct SendEmailError {
+  pub code: Option<String>,
+  pub message: String,
+}
+
+impl SendEmail {
+  pub fn new(binding: &str) -> Option<Self> {
+    let value = Reflect::get(&env()?, &binding.into()).ok()?;
+    (!value.is_undefined()).then(|| Self(AssertSend(value)))
+  }
+
+  pub async fn send(
+    &self,
+    from: (&str, &str),
+    to: &str,
+    subject: &str,
+    text: &str,
+    html: &str,
+    headers: &[(&str, String)],
+  ) -> Result<Option<String>, SendEmailError> {
+    fn error(err: JsValue) -> SendEmailError {
+      let code = Reflect::get(&err, &"code".into())
+        .ok()
+        .and_then(|code| code.as_string())
+        .or_else(|| {
+          err
+            .is_instance_of::<js_sys::TypeError>()
+            .then(|| "TypeError".to_owned())
+        });
+      SendEmailError {
+        code,
+        message: js_error(err),
+      }
+    }
+    fn invalid(message: String) -> SendEmailError {
+      SendEmailError {
+        code: None,
+        message,
+      }
+    }
+
+    AssertSend(async {
+      let (from_name, from_email) = from;
+      let from = if from_name.is_empty() {
+        JsValue::from_str(from_email)
+      } else {
+        object(&[("name", from_name.into()), ("email", from_email.into())])
+          .map_err(invalid)?
+      };
+      let mut message = vec![
+        ("from", from),
+        ("to", to.into()),
+        ("subject", subject.into()),
+        ("text", text.into()),
+        ("html", html.into()),
+      ];
+      if !headers.is_empty() {
+        let headers = headers
+          .iter()
+          .map(|(name, value)| (*name, JsValue::from_str(value)))
+          .collect::<Vec<_>>();
+        message.push(("headers", object(&headers).map_err(invalid)?));
+      }
+      let message = object(&message).map_err(invalid)?;
+
+      let promise =
+        in_current(|| call1(&self.0.0, "send", &message)).map_err(error)?;
+      let result = JsFuture::from(js_sys::Promise::from(promise))
+        .await
+        .map_err(error)?;
+      Ok(
+        Reflect::get(&result, &"messageId".into())
+          .ok()
+          .and_then(|id| id.as_string())
+          .map(|id| id.trim().to_owned())
+          .filter(|id| !id.is_empty() && id != "<>"),
+      )
+    })
+    .await
+  }
+}
+
 /// The R2 binding for a bucket, named `R2_<bucket name with - as _>`.
 #[derive(Clone)]
 pub struct R2Bucket(AssertSend<worker_sys::R2Bucket>);

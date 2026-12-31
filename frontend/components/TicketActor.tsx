@@ -43,13 +43,13 @@ export function TicketActor(
             {actor.name ?? actor.email}
           </span>
           {!actor.emailVerified && (
-            // The sending domain failed SPF or DKIM, so the address proves
+            // The sending domain failed DMARC, so the address proves
             // nothing about who actually sent this. Muted rather than alarming:
             // it sits on most inbound mail, and a warning that is always on
             // stops being read.
             <span
               class="rounded-full text-sm px-2 inline-block bg-jsr-yellow-100 text-jsr-gray-700 dark:bg-jsr-gray-700 dark:text-jsr-yellow-200"
-              title="This email did not pass SPF and DKIM checks, so the sender address is unverified."
+              title="This email did not pass DMARC, so the sender address is unverified."
             >
               unverified
             </span>

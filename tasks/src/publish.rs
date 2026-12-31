@@ -497,6 +497,7 @@ async fn create_package_version_and_npm_tarball_and_update_publishing_task(
     sha1: &npm_tarball_info.sha1,
     sha512: &npm_tarball_info.sha512,
     size: npm_tarball_info.size as i32,
+    bin: &npm_tarball_info.bin,
   };
 
   *publishing_task = db
@@ -1936,10 +1937,8 @@ mod tests {
     dist.remove("shasum");
     dist.remove("integrity");
 
-    let tarball_url = format!(
-      "http://npm.jsr-tests.test/~/{}/@jsr/scope__foo/1.2.3.tgz",
-      NPM_TARBALL_REVISION
-    );
+    let tarball_url =
+      "http://npm.jsr-tests.test/@jsr/scope__foo/-/scope__foo-1.2.3.tgz";
     assert_eq!(
       json,
       serde_json::json!({
@@ -1962,19 +1961,73 @@ mod tests {
       })
     );
 
-    let res_url =
-      format!("~/{}/@jsr/scope__foo/1.2.3.tgz", NPM_TARBALL_REVISION);
+    let res_url = "@jsr/scope__foo/-/scope__foo-1.2.3.tgz";
 
-    let response = t
-      .buckets
-      .npm_bucket
-      .bucket
-      .get_object(res_url.as_str())
-      .await;
+    let response = t.buckets.npm_bucket.bucket.get_object(res_url).await;
     assert_eq!(response.status(), 200);
     assert_eq!(
       response.headers()["content-type"],
       "application/octet-stream"
     );
+  }
+
+  #[tokio::test]
+  async fn prerelease_only_package_latest() {
+    let t = TestSetup::new().await;
+
+    async fn latest_in_meta_json(t: &TestSetup) -> Option<Version> {
+      let json = t
+        .buckets
+        .modules_bucket
+        .download("@scope/foo/meta.json".into())
+        .await
+        .unwrap()
+        .unwrap();
+      let package_metadata: PackageMetadata =
+        serde_json::from_slice(&json).unwrap();
+      package_metadata.latest
+    }
+
+    async fn npm_latest_dist_tag(t: &TestSetup) -> serde_json::Value {
+      let json = t
+        .buckets
+        .npm_bucket
+        .download("@jsr/scope__foo".into())
+        .await
+        .unwrap()
+        .unwrap();
+      let json: serde_json::Value = serde_json::from_slice(&json).unwrap();
+      json["dist-tags"]["latest"].clone()
+    }
+
+    // publish a package that only has a prerelease version (no stable
+    // release)
+    let package_name = PackageName::try_from("foo").unwrap();
+    let version = Version::try_from("1.2.3-alpha.1").unwrap();
+    let task = process_tarball_setup2(
+      &t,
+      create_mock_tarball("ok_prerelease"),
+      &package_name,
+      &version,
+      false,
+    )
+    .await;
+    assert_eq!(task.status, PublishingTaskStatus::Success, "{:?}", task);
+
+    // meta.json's `latest` and the npm manifest's `latest` dist-tag fall
+    // back to the newest prerelease
+    assert_eq!(latest_in_meta_json(&t).await, Some(version));
+    assert_eq!(npm_latest_dist_tag(&t).await, "1.2.3-alpha.1");
+
+    // once a stable release is published it takes over `latest`, even though
+    // the prerelease sorts higher under the database's natural collation
+    let task = process_tarball_setup(&t, create_mock_tarball("ok")).await;
+    assert_eq!(task.status, PublishingTaskStatus::Success, "{:?}", task);
+
+    assert_eq!(
+      latest_in_meta_json(&t).await,
+      Some(Version::try_from("1.2.3").unwrap())
+    );
+    assert_eq!(npm_latest_dist_tag(&t).await, "1.2.3");
   }
 }

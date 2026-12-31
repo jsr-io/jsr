@@ -17,7 +17,12 @@ use crate::ids::Version;
 use crate::models::DependencyKind;
 use crate::models::PackageVersionDependency;
 
-pub const NPM_TARBALL_REVISION: u32 = 11;
+pub const NPM_TARBALL_REVISION: u32 = 14;
+
+/// Tarballs with this revision or later are stored at (and served from) the
+/// path layout used by registry.npmjs.org; see
+/// [`crate::s3_paths::npm_tarball_path`].
+pub const FIRST_NPM_LAYOUT_TARBALL_REVISION: u32 = 12;
 
 pub use jsr_npm_tarball::NPM_SCOPE;
 
@@ -72,6 +77,8 @@ pub struct NpmVersionInfo<'a> {
   pub repository: Option<NpmRepositoryInfo>,
   pub dist: NpmDistInfo,
   pub dependencies: IndexMap<String, String>,
+  #[serde(skip_serializing_if = "IndexMap::is_empty")]
+  pub bin: IndexMap<String, String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -187,18 +194,13 @@ pub async fn generate_npm_version_manifest<'a>(
     let npm_dependencies =
       jsr_npm_tarball::create_npm_dependencies(dependencies)?;
 
-    let tarball = Url::options()
-      .base_url(Some(npm_url))
-      .parse(&format!(
-        "./~/{}/{}/{}.tgz",
-        version.npm_tarball_revision,
-        NpmMappedJsrPackageName {
-          scope,
-          package: name,
-        },
-        version.version,
-      ))
-      .unwrap();
+    let tarball = crate::s3_paths::npm_tarball_url(
+      npm_url,
+      scope,
+      name,
+      &version.version,
+      version.npm_tarball_revision as u32,
+    );
 
     let npm_version_info = NpmVersionInfo {
       name: NpmMappedJsrPackageName {
@@ -209,11 +211,12 @@ pub async fn generate_npm_version_manifest<'a>(
       description: package.description.clone(),
       repository: repository.clone(),
       dist: NpmDistInfo {
-        tarball: tarball.to_string(),
+        tarball,
         shasum: version.npm_tarball_sha1,
         integrity: format!("sha512-{}", version.npm_tarball_sha512),
       },
       dependencies: npm_dependencies,
+      bin: version.npm_tarball_bin.0,
     };
 
     out
@@ -227,8 +230,18 @@ pub async fn generate_npm_version_manifest<'a>(
     );
   }
 
-  if let Some((version, _)) = out.versions.first() {
-    out.dist_tags.insert("latest".to_string(), version.clone());
+  // The `latest` dist-tag points at the newest (by semver) unyanked stable
+  // version, or - for packages that only have prerelease versions - the
+  // newest unyanked prerelease version.
+  let latest = out
+    .versions
+    .keys()
+    .filter(|v| v.0.pre.is_empty())
+    .max()
+    .or_else(|| out.versions.keys().max())
+    .cloned();
+  if let Some(version) = latest {
+    out.dist_tags.insert("latest".to_string(), version);
   }
 
   Ok(out)

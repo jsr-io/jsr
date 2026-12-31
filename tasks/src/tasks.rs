@@ -38,6 +38,7 @@ use shared::PublishQueue;
 use shared::RegistryUrl;
 use shared::db::ABANDON_PUBLISHING_TASK_SECS;
 use shared::db::Database;
+use shared::db::MAX_NPM_TARBALL_BUILD_ATTEMPTS;
 use shared::db::MAX_PUBLISHING_TASK_CRASHES;
 use shared::db::STALE_PUBLISHING_TASK_SECS;
 use shared::emails;
@@ -53,6 +54,7 @@ use shared::ids::ScopeName;
 use shared::ids::Version;
 use shared::models::DownloadKind;
 use shared::models::NewNpmTarball;
+use shared::models::NpmBinEntries;
 use shared::models::PackageVersionMeta;
 use shared::models::VersionDownloadCount;
 use shared::npm::NPM_TARBALL_REVISION;
@@ -341,6 +343,46 @@ pub async fn npm_tarball_build(
   npm_url: Url,
   cache_purge: CachePurge,
 ) -> TaskResult<()> {
+  let Err(err) =
+    build_npm_tarball(&job, db, buckets, registry_url, npm_url, cache_purge)
+      .await
+  else {
+    return Ok(());
+  };
+
+  let attempts = match db
+    .record_npm_tarball_build_failure(
+      &job.scope,
+      &job.name,
+      &job.version,
+      NPM_TARBALL_REVISION as i32,
+    )
+    .await
+  {
+    Ok(attempts) => attempts,
+    Err(record_err) => {
+      error!("recording npm tarball build failure: {}", record_err);
+      return Err(err);
+    }
+  };
+  if attempts >= MAX_NPM_TARBALL_BUILD_ATTEMPTS {
+    error!(
+      "npm tarball build for @{}/{}@{} failed after {} attempts, giving up: {}",
+      job.scope, job.name, job.version, attempts, err
+    );
+    return Ok(());
+  }
+  Err(err)
+}
+
+async fn build_npm_tarball(
+  job: &NpmTarballBuildJob,
+  db: &Database,
+  buckets: Buckets,
+  registry_url: Url,
+  npm_url: Url,
+  cache_purge: CachePurge,
+) -> TaskResult<()> {
   let is_already_built = db
     .get_npm_tarball(
       &job.scope,
@@ -407,6 +449,7 @@ pub async fn npm_tarball_build(
       size: npm_tarball.tarball.len() as i32,
       sha1: &npm_tarball.sha1,
       sha512: &npm_tarball.sha512,
+      bin: &NpmBinEntries(npm_tarball.bin.clone()),
     };
 
     let npm_tarball_path = s3_paths::npm_tarball_path(
@@ -449,11 +492,20 @@ pub async fn npm_tarball_build(
     )
     .await?;
 
-  cache_purge
-    .purge(shared::s3_paths::npm_version_manifest_purge_urls(
-      &npm_url, &job.scope, &job.name,
-    ))
-    .await;
+  // Since tarballs moved to the npm path layout, a rebuild overwrites the
+  // version's tarball object in place, so the tarball URL must be purged
+  // from the CDN cache along with the manifest.
+  let mut purge_urls = shared::s3_paths::npm_version_manifest_purge_urls(
+    &npm_url, &job.scope, &job.name,
+  );
+  purge_urls.extend(shared::s3_paths::npm_tarball_purge_urls(
+    &npm_url,
+    &job.scope,
+    &job.name,
+    &job.version,
+    NPM_TARBALL_REVISION,
+  ));
+  cache_purge.purge(purge_urls).await;
 
   Ok(())
 }
@@ -653,7 +705,7 @@ fn deserialize_version_download_count_from_analytics(
 const STALE_EMAIL_DELIVERY_SECS: i64 = 300;
 
 /// How many stale deliveries one sweep re-drives. Bounds the work a single
-/// scheduler tick can do if a long Postmark outage has backed the queue up.
+/// scheduler tick can do if a long outage of the sender has backed the queue up.
 const STALE_EMAIL_SWEEP_LIMIT: i64 = 500;
 
 /// Delivers one queued email. Driven by the email queue, which retries a
@@ -714,7 +766,7 @@ pub async fn sweep_pending_emails(
     // at all — it does not exist yet, or this service may not enqueue to it —
     // then every delivery is stuck behind the same failure, and a sweeper that
     // only ever enqueues would never notice. So the fallback is to deliver here
-    // instead, which needs nothing but the Postmark client.
+    // instead, which needs nothing but the sender.
     let queued = match queue {
       Some(queue) => {
         let body = serde_json::to_vec(&SendEmailTask { id }).unwrap();

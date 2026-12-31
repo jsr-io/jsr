@@ -180,7 +180,7 @@ pub fn package_router() -> Router {
       // Refreshed by the daily download-count scrape, not by publish; a 1-day
       // TTL matches that cadence.
       "/{package}/downloads",
-      get(util::cache(
+      get(util::cache_shared(
         CacheDuration::ONE_DAY,
         util::json(get_downloads_handler),
       )),
@@ -1596,7 +1596,7 @@ pub async fn get_docs_handler(
   let version = match &version_or_latest {
     VersionOrLatest::Version(version) => {
       let latest = db
-        .get_latest_unyanked_version_for_package_for_docs(&scope, &package_name)
+        .get_latest_unyanked_version_for_package(&scope, &package_name)
         .await?
         .ok_or(SharedError::PackageVersionNotFound)?;
       if latest.version != *version {
@@ -1605,7 +1605,7 @@ pub async fn get_docs_handler(
       latest
     }
     VersionOrLatest::Latest => db
-      .get_latest_unyanked_version_for_package_for_docs(&scope, &package_name)
+      .get_latest_unyanked_version_for_package(&scope, &package_name)
       .await?
       .ok_or(SharedError::PackageVersionNotFound)?,
   };
@@ -1743,7 +1743,7 @@ pub async fn get_docs_search_handler(
   let version = match &version_or_latest {
     VersionOrLatest::Version(version) => {
       let latest = db
-        .get_latest_unyanked_version_for_package_for_docs(&scope, &package_name)
+        .get_latest_unyanked_version_for_package(&scope, &package_name)
         .await?
         .ok_or(SharedError::PackageVersionNotFound)?;
       if latest.version != *version {
@@ -1752,7 +1752,7 @@ pub async fn get_docs_search_handler(
       latest
     }
     VersionOrLatest::Latest => db
-      .get_latest_unyanked_version_for_package_for_docs(&scope, &package_name)
+      .get_latest_unyanked_version_for_package(&scope, &package_name)
       .await?
       .ok_or(SharedError::PackageVersionNotFound)?,
   };
@@ -1821,7 +1821,7 @@ pub async fn get_docs_search_structured_handler(
   let version = match &version_or_latest {
     VersionOrLatest::Version(version) => {
       let latest = db
-        .get_latest_unyanked_version_for_package_for_docs(&scope, &package_name)
+        .get_latest_unyanked_version_for_package(&scope, &package_name)
         .await?
         .ok_or(SharedError::PackageVersionNotFound)?;
       if latest.version != *version {
@@ -1830,7 +1830,7 @@ pub async fn get_docs_search_structured_handler(
       latest
     }
     VersionOrLatest::Latest => db
-      .get_latest_unyanked_version_for_package_for_docs(&scope, &package_name)
+      .get_latest_unyanked_version_for_package(&scope, &package_name)
       .await?
       .ok_or(SharedError::PackageVersionNotFound)?,
   };
@@ -2384,35 +2384,91 @@ pub async fn list_dependents_handler(
 )]
 pub async fn get_downloads_handler(
   req: Request<Body>,
-) -> ApiResult<ApiPackageDownloads> {
+) -> ApiResult<Arc<ApiPackageDownloads>> {
   let scope = req.param_scope()?;
   let package = req.param_package()?;
   Span::current().record("scope", field::display(&scope));
   Span::current().record("package", field::display(&package));
 
   let db = req.data::<Database>().unwrap();
-  db.get_package(&scope, &package)
-    .await?
-    .ok_or(ApiError::PackageNotFound)?;
+  if !db.package_exists(&scope, &package).await? {
+    return Err(ApiError::PackageNotFound);
+  }
 
+  let cache = req.data::<PackageDownloadsCache>().ok_or_else(|| {
+    tracing::error!("PackageDownloadsCache is not registered");
+    ApiError::InternalServerError
+  })?;
+  let key = format!("@{scope}/{package}");
+  if let Some(downloads) = cache.cache.get(&key) {
+    return Ok(downloads);
+  }
+
+  let downloads = Arc::new(load_package_downloads(db, &scope, &package).await?);
+  cache.cache.insert(key, downloads.clone());
+  Ok(downloads)
+}
+
+const PACKAGE_DOWNLOADS_CACHE_BYTES: u64 = 4 * 1024 * 1024;
+const PACKAGE_DOWNLOADS_CACHE_TTL: std::time::Duration =
+  std::time::Duration::from_secs(300);
+const PACKAGE_DOWNLOADS_CACHE_ENTRY_OVERHEAD: usize = 128;
+
+#[derive(Clone)]
+pub struct PackageDownloadsCache {
+  cache: moka::sync::Cache<String, Arc<ApiPackageDownloads>>,
+}
+
+impl PackageDownloadsCache {
+  pub fn new() -> Self {
+    Self {
+      cache: moka::sync::Cache::builder()
+        .max_capacity(PACKAGE_DOWNLOADS_CACHE_BYTES)
+        .weigher(|key: &String, downloads: &Arc<ApiPackageDownloads>| {
+          let points = downloads.total.len()
+            + downloads
+              .recent_versions
+              .iter()
+              .map(|version| version.downloads.len())
+              .sum::<usize>();
+          let bytes = PACKAGE_DOWNLOADS_CACHE_ENTRY_OVERHEAD
+            + std::mem::size_of::<String>()
+            + std::mem::size_of::<ApiPackageDownloads>()
+            + key.len()
+            + points * std::mem::size_of::<ApiDownloadDataPoint>()
+            + downloads.recent_versions.len()
+              * std::mem::size_of::<ApiPackageDownloadsRecentVersion>();
+          bytes.try_into().unwrap_or(u32::MAX)
+        })
+        .time_to_live(PACKAGE_DOWNLOADS_CACHE_TTL)
+        .build(),
+    }
+  }
+}
+
+async fn load_package_downloads(
+  db: &Database,
+  scope: &ScopeName,
+  package: &PackageName,
+) -> Result<ApiPackageDownloads, ApiError> {
   let current = Utc::now();
   let start = current - chrono::Duration::days(90);
 
   let total_fut = async {
-    db.get_package_downloads_24h(&scope, &package, start, current)
+    db.get_package_downloads_24h(scope, package, start, current)
       .await
       .map_err(ApiError::from)
   };
 
   let recent_versions_fut = async {
     let recent_versions = db
-      .list_latest_unyanked_versions_for_package(&scope, &package, 5)
+      .list_latest_unyanked_versions_for_package(scope, package, 5)
       .await?;
 
     let data_points = db
       .get_package_versions_downloads_24h(
-        &scope,
-        &package,
+        scope,
+        package,
         &recent_versions,
         start,
         current,
@@ -3624,6 +3680,22 @@ pub async fn get_score_handler(
     .await?
     .ok_or(ApiError::PackageNotFound)?;
 
+  // With a `version` query parameter, score that specific version instead of
+  // the latest one. This allows checking the score of e.g. a prerelease
+  // before promoting it to a stable release.
+  if let Some(version) = req.query("version") {
+    let version =
+      Version::new(version).map_err(|error| ApiError::MalformedRequest {
+        msg: format!("failed to parse 'version' query parameter: {error}")
+          .into(),
+      })?;
+    let package_version = db
+      .get_package_version(&scope, &package, &version)
+      .await?
+      .ok_or(ApiError::PackageVersionNotFound)?;
+    return Ok(ApiPackageScore::from((&package_version.meta, &pkg)));
+  }
+
   Ok(ApiPackageScore::from((&meta, &pkg)))
 }
 
@@ -4342,6 +4414,49 @@ ggHohNAjhbzDaY2iBW/m3NC5dehGUP4T2GBo/cwGhg==
       .unwrap();
     let package: ApiPackage = resp.expect_ok().await;
     assert_eq!(package.latest_version.unwrap(), "1.0.1");
+  }
+
+  #[tokio::test]
+  async fn test_package_latest_version_prerelease_only() {
+    let mut t = TestSetup::new().await;
+
+    let scope = t.scope.scope.clone();
+
+    let name = PackageName::try_from("foo").unwrap();
+    let res = t
+      .ephemeral_database
+      .create_package(&scope, &name)
+      .await
+      .unwrap();
+    assert!(matches!(res, CreatePackageResult::Ok(_)));
+
+    for version in ["1.0.0-rc.2", "1.0.0-rc.10"] {
+      t.ephemeral_database
+        .create_package_version_for_test(NewPackageVersion {
+          scope: &scope,
+          name: &name,
+          version: &version.try_into().unwrap(),
+          user_id: None,
+          readme_path: None,
+          uses_npm: false,
+          exports: &ExportsMap::mock(),
+          meta: Default::default(),
+          license: "MIT".to_string(),
+        })
+        .await
+        .unwrap();
+    }
+
+    // with no stable release, the latest version falls back to the newest
+    // prerelease
+    let mut resp = t
+      .http()
+      .get("/api/scopes/scope/packages/foo")
+      .call()
+      .await
+      .unwrap();
+    let package: ApiPackage = resp.expect_ok().await;
+    assert_eq!(package.latest_version.unwrap(), "1.0.0-rc.10");
   }
 
   #[tokio::test]
@@ -5244,6 +5359,135 @@ ggHohNAjhbzDaY2iBW/m3NC5dehGUP4T2GBo/cwGhg==
       .unwrap();
     resp
       .expect_err_code(StatusCode::NOT_FOUND, "docsOnlyForLatestVersion")
+      .await;
+
+    // with no stable release, the package's latest version is the newest
+    // prerelease
+    let mut resp = t
+      .http()
+      .get("/api/scopes/scope/packages/foo")
+      .call()
+      .await
+      .unwrap();
+    let package: ApiPackage = resp.expect_ok().await;
+    assert_eq!(package.latest_version.unwrap(), "1.2.3-alpha.1");
+
+    // the `latest` version alias also resolves to the newest prerelease
+    let mut resp = t
+      .http()
+      .get("/api/scopes/scope/packages/foo/versions/latest")
+      .call()
+      .await
+      .unwrap();
+    let version: ApiPackageVersion = resp.expect_ok().await;
+    assert_eq!(version.version.to_string(), "1.2.3-alpha.1");
+
+    // a specific version can be scored directly
+    let mut resp = t
+      .http()
+      .get("/api/scopes/scope/packages/foo/score?version=1.2.3-alpha.1")
+      .call()
+      .await
+      .unwrap();
+    let version_score: ApiPackageScore = resp.expect_ok().await;
+    let mut resp = t
+      .http()
+      .get("/api/scopes/scope/packages/foo/score")
+      .call()
+      .await
+      .unwrap();
+    let latest_score: ApiPackageScore = resp.expect_ok().await;
+    assert_eq!(version_score.total, latest_score.total);
+
+    // scoring a version that does not exist fails
+    let mut resp = t
+      .http()
+      .get("/api/scopes/scope/packages/foo/score?version=1.0.0")
+      .call()
+      .await
+      .unwrap();
+    resp
+      .expect_err_code(StatusCode::NOT_FOUND, "packageVersionNotFound")
+      .await;
+  }
+
+  #[tokio::test]
+  async fn test_package_downloads_cache() {
+    let mut t = TestSetup::new().await;
+
+    for _ in 0..2 {
+      let mut resp = t
+        .http()
+        .get("/api/scopes/scope/packages/foo/downloads")
+        .call()
+        .await
+        .unwrap();
+      resp
+        .expect_err_code(StatusCode::NOT_FOUND, "packageNotFound")
+        .await;
+    }
+
+    let task = process_tarball_setup(&t, create_mock_tarball("ok")).await;
+    assert_eq!(task.status, PublishingTaskStatus::Success, "{:?}", task);
+
+    let mut resp = t
+      .http()
+      .get("/api/scopes/scope/packages/foo/downloads")
+      .call()
+      .await
+      .unwrap();
+    let first: serde_json::Value = resp.expect_ok().await;
+
+    t.db()
+      .insert_download_entries(vec![VersionDownloadCount {
+        scope: ScopeName::new("scope".to_owned()).unwrap(),
+        package: PackageName::new("foo".to_owned()).unwrap(),
+        version: Version::new("1.2.3").unwrap(),
+        time_bucket: Utc::now() - chrono::Duration::hours(48),
+        kind: DownloadKind::JsrMeta,
+        count: 10,
+      }])
+      .await
+      .unwrap();
+
+    let mut resp = t
+      .http()
+      .get("/api/scopes/scope/packages/foo/downloads")
+      .call()
+      .await
+      .unwrap();
+    let second: serde_json::Value = resp.expect_ok().await;
+    assert_eq!(first, second);
+
+    let empty = PackageName::new("empty".to_owned()).unwrap();
+    t.ephemeral_database
+      .create_package(&t.scope.scope, &empty)
+      .await
+      .unwrap();
+    let mut resp = t
+      .http()
+      .get("/api/scopes/scope/packages/empty/downloads")
+      .call()
+      .await
+      .unwrap();
+    let _: serde_json::Value = resp.expect_ok().await;
+
+    let resp = t
+      .http()
+      .delete("/api/scopes/scope/packages/empty")
+      .call()
+      .await
+      .unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+
+    let mut resp = t
+      .http()
+      .get("/api/scopes/scope/packages/empty/downloads")
+      .call()
+      .await
+      .unwrap();
+    resp
+      .expect_err_code(StatusCode::NOT_FOUND, "packageNotFound")
       .await;
   }
 

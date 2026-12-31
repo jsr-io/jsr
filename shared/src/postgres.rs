@@ -21,12 +21,14 @@ use crate::ids::Version;
 use crate::models::DependencyKind;
 use crate::models::DownloadKind;
 use crate::models::ExportsMap;
+use crate::models::NpmBinEntries;
 use crate::models::PackageVersionMeta;
 use crate::models::Permissions;
 use crate::models::PublishingTaskError;
 use crate::models::PublishingTaskStatus;
 use crate::models::ReadmeSource;
 use crate::models::RuntimeCompat;
+use crate::models::TicketEventKind;
 use crate::models::TicketKind;
 use crate::models::TicketMessageDirection;
 use crate::models::TicketStatus;
@@ -115,6 +117,7 @@ macro_rules! json_type {
 json_type!(PublishingTaskError);
 json_type!(Permissions);
 json_type!(RuntimeCompat);
+json_type!(NpmBinEntries);
 
 impl<'a> FromSql<'a> for PackageVersionMeta {
   fn from_sql(ty: &Type, raw: &'a [u8]) -> Result<Self, BoxError> {
@@ -245,6 +248,10 @@ pg_enum!(TicketStatus, "ticket_status", {
   WaitingOnSupport => "waiting_on_support",
   Closed => "closed",
   Spam => "spam",
+});
+pg_enum!(TicketEventKind, "ticket_event_kind", {
+  StatusChange => "status_change",
+  Claimed => "claimed",
 });
 pg_enum!(TicketMessageDirection, "ticket_message_direction", {
   Inbound => "inbound",

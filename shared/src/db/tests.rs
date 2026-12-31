@@ -901,6 +901,7 @@ async fn create_package_version_and_finalize_publishing_task() {
     sha1: "",
     sha512: "",
     size: 0,
+    bin: &NpmBinEntries::default(),
   };
 
   let task = db
@@ -1215,6 +1216,7 @@ async fn enum_labels_match_database() {
     rust_labels::<DownloadKind>(),
     rust_labels::<TicketKind>(),
     rust_labels::<TicketStatus>(),
+    rust_labels::<TicketEventKind>(),
     rust_labels::<TicketMessageDirection>(),
   ] {
     let mut labels: Vec<String> = client
@@ -1474,6 +1476,7 @@ async fn publish(
       sha1: "sha1",
       sha512: "sha512",
       size: 1,
+      bin: &NpmBinEntries::default(),
     },
   )
   .await
@@ -1660,6 +1663,41 @@ async fn scope_and_invite_queries() {
 }
 
 #[tokio::test]
+async fn npm_tarball_build_failures() {
+  let Seed {
+    db,
+    scope,
+    name,
+    version,
+    ..
+  } = seed().await;
+  let revision = NPM_TARBALL_REVISION as i32 + 1;
+
+  for attempt in 1..MAX_NPM_TARBALL_BUILD_ATTEMPTS {
+    let attempts = db
+      .record_npm_tarball_build_failure(&scope, &name, &version, revision)
+      .await
+      .unwrap();
+    assert_eq!(attempts, attempt);
+  }
+  let missing = db.list_missing_npm_tarballs(revision).await.unwrap();
+  assert_eq!(
+    missing,
+    vec![(scope.clone(), name.clone(), version.clone())]
+  );
+
+  let attempts = db
+    .record_npm_tarball_build_failure(&scope, &name, &version, revision)
+    .await
+    .unwrap();
+  assert_eq!(attempts, MAX_NPM_TARBALL_BUILD_ATTEMPTS);
+  let missing = db.list_missing_npm_tarballs(revision).await.unwrap();
+  assert!(missing.is_empty());
+  let missing = db.list_missing_npm_tarballs(revision + 1).await.unwrap();
+  assert_eq!(missing.len(), 1);
+}
+
+#[tokio::test]
 async fn publishing_task_and_npm_tarball_queries() {
   let Seed {
     db,
@@ -1711,10 +1749,23 @@ async fn publishing_task_and_npm_tarball_queries() {
       sha1: "sha1",
       sha512: "sha512",
       size: 1,
+      bin: &NpmBinEntries([("foo".to_string(), "./cli.js".to_string())].into()),
     })
     .await
     .unwrap();
   assert_eq!(tarball.revision, NPM_TARBALL_REVISION as i32 + 1);
+  assert_eq!(
+    tarball.bin.0.get("foo").map(String::as_str),
+    Some("./cli.js")
+  );
+  let versions = db
+    .list_package_versions_for_npm_version_manifest(&scope, &name)
+    .await
+    .unwrap();
+  assert_eq!(
+    versions[0].npm_tarball_bin.0.get("foo").map(String::as_str),
+    Some("./cli.js")
+  );
   let missing = db
     .list_missing_npm_tarballs(NPM_TARBALL_REVISION as i32 + 1)
     .await
@@ -1779,6 +1830,15 @@ async fn ticket_and_audit_log_queries() {
     .await
     .unwrap();
   assert_eq!(user.id, alice.id);
+
+  db.update_ticket_status(&bob.id, ticket.id, TicketStatus::Closed)
+    .await
+    .unwrap();
+  let events = db.get_ticket_events(ticket.id).await.unwrap();
+  assert_eq!(events.len(), 1);
+  assert_eq!(events[0].0.kind, TicketEventKind::StatusChange);
+  assert_eq!(events[0].0.status, Some(TicketStatus::Closed));
+  assert_eq!(events[0].1.id, bob.id);
 
   let found = db
     .find_ticket_by_email_message_ids(&["<outreach@example.com>".to_string()])

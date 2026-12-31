@@ -256,6 +256,7 @@ pub struct PackageVersionForNpmVersionManifest {
   pub npm_tarball_revision: i32,
   pub npm_tarball_sha1: String,
   pub npm_tarball_sha512: String,
+  pub npm_tarball_bin: NpmBinEntries,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -614,6 +615,7 @@ pub struct NpmTarball {
   pub sha1: String,
   pub sha512: String,
   pub size: i32,
+  pub bin: NpmBinEntries,
   pub updated_at: DateTime<Utc>,
   pub created_at: DateTime<Utc>,
 }
@@ -627,7 +629,12 @@ pub struct NewNpmTarball<'s> {
   pub sha1: &'s str,
   pub sha512: &'s str,
   pub size: i32,
+  pub bin: &'s NpmBinEntries,
 }
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct NpmBinEntries(pub IndexMap<String, String>);
 
 /// Keys reference https://runtime-keys.proposal.wintercg.org/.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -805,6 +812,27 @@ pub struct TicketMessage {
   pub created_at: DateTime<Utc>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TicketEventKind {
+  StatusChange,
+  /// An email-opened ticket was bound to an account.
+  Claimed,
+}
+
+/// Something that happened to a ticket other than a message being written.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TicketEvent {
+  pub id: Uuid,
+  pub ticket_id: Uuid,
+  pub actor: Uuid,
+  pub kind: TicketEventKind,
+  /// The status moved to. Set exactly when `kind` is a status change.
+  pub status: Option<TicketStatus>,
+  pub created_at: DateTime<Utc>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TicketAttachment {
@@ -825,7 +853,7 @@ pub type FullTicketMessage =
 pub type FullTicket = (Ticket, Option<User>, Vec<FullTicketMessage>);
 
 /// A queued outgoing email, already rendered. Written in the request that causes
-/// it and delivered out of band, so a Postmark failure never reaches the user
+/// it and delivered out of band, so a failure to send never reaches the user
 /// whose action triggered the mail.
 #[derive(Debug, Clone)]
 pub struct EmailDelivery {
@@ -837,6 +865,7 @@ pub struct EmailDelivery {
   pub message_id: Option<String>,
   pub in_reply_to: Option<String>,
   pub reference_ids: Vec<String>,
+  pub auto_submitted: Option<String>,
   pub attempts: i32,
   pub sent_at: Option<DateTime<Utc>>,
   pub abandoned_at: Option<DateTime<Utc>>,
@@ -854,6 +883,7 @@ pub struct NewEmailDelivery {
   pub message_id: Option<String>,
   pub in_reply_to: Option<String>,
   pub reference_ids: Vec<String>,
+  pub auto_submitted: Option<String>,
 }
 
 /// A file that arrived attached to an inbound email, already uploaded to the
@@ -903,8 +933,9 @@ pub struct NewEmailTicket {
   /// Secret handed to the reporter in the auto-reply so they can reach the
   /// ticket on the web without an account.
   pub claim_token: Uuid,
+  pub recipient: Option<String>,
   pub message: NewTicketEmailMessage,
-  pub auto_reply: NewTicketSystemMessage,
+  pub auto_reply: Option<NewTicketSystemMessage>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

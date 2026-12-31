@@ -6,6 +6,7 @@
 // the Hyperdrive socket and the R2 bindings.
 
 import { Client } from "postgres";
+import { killTree, WRANGLER } from "./wrangler.ts";
 
 const ADMIN_DATABASE_URL = Deno.env.get("DATABASE_URL") ??
   "postgres://user:password@127.0.0.1:5432/registry";
@@ -77,18 +78,24 @@ async function setupDatabase() {
 }
 
 async function startWorker(persistTo: string): Promise<Deno.ChildProcess> {
-  const child = new Deno.Command("npx", {
+  const url = new URL(ADMIN_DATABASE_URL);
+  url.pathname = `/${DATABASE}`;
+  const [wrangler, ...args] = WRANGLER;
+  const child = new Deno.Command(wrangler, {
     args: [
-      "--yes",
-      "wrangler@4",
+      ...args,
       "dev",
       "--config=wrangler.toml",
       "--config=../tasks/wrangler.toml",
-      "--env=smoke",
       `--port=${PORT}`,
       `--persist-to=${persistTo}`,
+      "--var=GITHUB_CLIENT_ID:xxx",
+      "--var=GITHUB_CLIENT_SECRET:xxx",
+      "--var=GITLAB_CLIENT_ID:xxx",
+      "--var=GITLAB_CLIENT_SECRET:xxx",
     ],
     cwd: new URL("api/", root),
+    env: { CLOUDFLARE_HYPERDRIVE_LOCAL_CONNECTION_STRING_HYPERDRIVE: url.href },
     stdin: "null",
   }).spawn();
 
@@ -103,30 +110,8 @@ async function startWorker(persistTo: string): Promise<Deno.ChildProcess> {
     }
     await new Promise((resolve) => setTimeout(resolve, 1000));
   }
-  await stopWorker(child);
+  await killTree(child);
   throw new Error("the worker did not start");
-}
-
-async function descendants(pid: number): Promise<number[]> {
-  const { stdout } = await new Deno.Command("pgrep", {
-    args: ["-P", String(pid)],
-  }).output();
-  const children = new TextDecoder().decode(stdout).split("\n")
-    .filter((line) => line !== "").map(Number);
-  const nested = await Promise.all(children.map(descendants));
-  return [...nested.flat(), ...children];
-}
-
-// npx does not pass signals on to wrangler and workerd.
-async function stopWorker(worker: Deno.ChildProcess) {
-  for (const pid of [...await descendants(worker.pid), worker.pid]) {
-    try {
-      Deno.kill(pid, "SIGTERM");
-    } catch {
-      // already gone
-    }
-  }
-  await worker.status;
 }
 
 async function api(
@@ -239,6 +224,6 @@ try {
   await run();
   console.log("worker smoke test passed");
 } finally {
-  await stopWorker(worker);
+  await killTree(worker);
   await Deno.remove(persistTo, { recursive: true });
 }

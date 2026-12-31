@@ -11,6 +11,8 @@ mod docs;
 mod emails;
 mod external;
 mod iam;
+#[cfg(any(target_arch = "wasm32", test))]
+mod inbound_email;
 #[cfg(not(target_arch = "wasm32"))]
 mod jemalloc_profiling;
 mod object_cache;
@@ -23,8 +25,6 @@ mod task_dispatch;
 mod token;
 mod util;
 
-use crate::api::InboundTrustedAuthservId;
-use crate::api::PostmarkWebhookPassword;
 use crate::api::api_router;
 use crate::config::Config;
 use crate::emails::EmailQueue;
@@ -72,6 +72,8 @@ pub struct MainRouterOptions {
   generate_ctx_cache: crate::docs::GenerateCtxCache,
   object_cache: crate::object_cache::ObjectCache,
   registry_metadata_cache: crate::api::RegistryMetadataCache,
+  dependent_count_cache: shared::db::DependentCountCache,
+  package_downloads_cache: crate::api::PackageDownloadsCache,
   github_client: auth::github::Oauth2Client,
   gitlab_client: auth::gitlab::Oauth2Client,
   algolia_client: Option<AlgoliaClient>,
@@ -83,8 +85,6 @@ pub struct MainRouterOptions {
   email_queue: Option<Queue>,
   cache_purge_client: Option<shared::external::cloudflare::CachePurgeClient>,
   turnstile: Turnstile,
-  postmark_webhook_password: PostmarkWebhookPassword,
-  inbound_trusted_authserv_id: InboundTrustedAuthservId,
   task_dispatch: TaskDispatch,
 }
 
@@ -95,6 +95,8 @@ pub(crate) fn main_router(
     generate_ctx_cache,
     object_cache,
     registry_metadata_cache,
+    dependent_count_cache,
+    package_downloads_cache,
     github_client,
     gitlab_client,
     algolia_client,
@@ -106,8 +108,6 @@ pub(crate) fn main_router(
     email_queue,
     cache_purge_client,
     turnstile,
-    postmark_webhook_password,
-    inbound_trusted_authserv_id,
     task_dispatch,
   }: MainRouterOptions,
 ) -> App {
@@ -128,10 +128,9 @@ pub(crate) fn main_router(
     .with(EmailQueue(email_queue))
     .with(CachePurge(cache_purge_client))
     .with(turnstile)
-    .with(postmark_webhook_password)
-    .with(inbound_trusted_authserv_id)
     .with(task_dispatch)
-    .with(shared::db::DependentCountCache::new());
+    .with(dependent_count_cache)
+    .with(package_downloads_cache);
 
   let router = Router::new()
     .nest("/api", api_router())
@@ -241,12 +240,30 @@ async fn setup_command() {
   }
 }
 
-async fn build_router(config: Config) -> App {
-  main_router(build_options(config).await)
+#[derive(Clone)]
+struct SharedCaches {
+  dependent_count: shared::db::DependentCountCache,
+  package_downloads: crate::api::PackageDownloadsCache,
+}
+
+impl SharedCaches {
+  fn new() -> Self {
+    Self {
+      dependent_count: shared::db::DependentCountCache::new(),
+      package_downloads: crate::api::PackageDownloadsCache::new(),
+    }
+  }
+}
+
+async fn build_router(config: Config, caches: SharedCaches) -> App {
+  main_router(build_options(config, caches).await)
 }
 
 /// Connects to everything the API and the tasks use.
-async fn build_options(config: Config) -> MainRouterOptions {
+async fn build_options(
+  config: Config,
+  caches: SharedCaches,
+) -> MainRouterOptions {
   // Treat a present-but-empty OTLP_ENDPOINT as unset: clap parses an empty env
   // var as Some(""), which would otherwise build a schemeless endpoint and
   // panic the exporter at boot. Filtering here means empty == export disabled.
@@ -364,15 +381,13 @@ async fn build_options(config: Config) -> MainRouterOptions {
     None
   };
 
-  let email_sender = config.postmark_token.map(|token| {
-    EmailSender::from_postmark_token(
-      token,
-      config
-        .email_from
-        .expect("email_from must be set when postmark_token is set"),
+  let email_sender = config.email_from.and_then(|from| {
+    EmailSender::from_binding(
+      "EMAIL",
+      from,
       config
         .email_from_name
-        .expect("email_from_name must be set when postmark_token is set"),
+        .expect("email_from_name must be set when email_from is set"),
     )
   });
 
@@ -388,6 +403,8 @@ async fn build_options(config: Config) -> MainRouterOptions {
     generate_ctx_cache,
     object_cache,
     registry_metadata_cache,
+    dependent_count_cache: caches.dependent_count,
+    package_downloads_cache: caches.package_downloads,
     github_client,
     gitlab_client,
     algolia_client,
@@ -399,12 +416,6 @@ async fn build_options(config: Config) -> MainRouterOptions {
     email_queue,
     cache_purge_client,
     turnstile,
-    postmark_webhook_password: PostmarkWebhookPassword(
-      config.postmark_webhook_password,
-    ),
-    inbound_trusted_authserv_id: InboundTrustedAuthservId(
-      config.inbound_trusted_authserv_id,
-    ),
     task_dispatch,
   }
 }
@@ -421,7 +432,7 @@ async fn main() {
   println!("{config:?}");
   let port = config.port;
 
-  let router = build_router(config).await;
+  let router = build_router(config, SharedCaches::new()).await;
 
   // Create a Service from the router above to handle incoming requests.
   let service = TracedRouterService::new(router, true);
@@ -444,6 +455,8 @@ fn main() {}
 #[cfg(target_arch = "wasm32")]
 mod worker {
   use super::*;
+  use inbound_email::InboundContext;
+  use inbound_email::InboundError;
   use shared::worker_js;
   use tower::ServiceExt;
   use wasm_bindgen::prelude::*;
@@ -451,30 +464,97 @@ mod worker {
   // reports a panic to the runtime.
   use ::worker as _;
 
-  #[wasm_bindgen(experimental_tokio = "isolated")]
-  pub async fn fetch(
-    request: web_sys::Request,
-    env: JsValue,
-    _ctx: JsValue,
-  ) -> Result<web_sys::Response, JsValue> {
-    // Each invocation runs on its own tokio runtime, so nothing (the DB
-    // connection included) can be reused across invocations.
+  fn config(env: JsValue) -> Result<Config, JsValue> {
+    // Each invocation runs on its own tokio runtime, so its I/O (the DB
+    // connection included) can't be reused across invocations; only `CACHES`
+    // is.
     worker_js::env_into_process(&env);
     worker_js::set_env(env);
     if let Some(url) = worker_js::hyperdrive_database_url() {
       // SAFETY: single-threaded emscripten worker; no other threads race here.
       unsafe { std::env::set_var("DATABASE_URL", url) };
     }
-    let config = Config::try_parse_from(["registry_api", "--setup=false"])
-      .map_err(|e| JsValue::from_str(&format!("config: {e}")))?;
+    Config::try_parse_from(["registry_api", "--setup=false"])
+      .map_err(|e| JsValue::from_str(&format!("config: {e}")))
+  }
+
+  async fn read_raw_message(
+    message: &::worker::ForwardableEmailMessage,
+  ) -> ::worker::Result<Vec<u8>> {
+    use futures::StreamExt;
+    let size = (message.raw_size() as usize).min(32 * 1024 * 1024);
+    let mut raw = Vec::with_capacity(size);
+    let mut stream = message.raw_byte_stream();
+    while let Some(chunk) = stream.next().await {
+      raw.extend_from_slice(&chunk?);
+    }
+    Ok(raw)
+  }
+
+  #[wasm_bindgen(experimental_tokio = "isolated")]
+  pub async fn fetch(
+    request: web_sys::Request,
+    env: JsValue,
+    _ctx: JsValue,
+  ) -> Result<web_sys::Response, JsValue> {
+    let config = config(env)?;
     // Keeps the invocation's span active on every poll: the spans the request
     // starts are parented under whichever span is active.
     shared::worker_spans::in_active_span(worker_js::with_background(async {
-      let app = build_router(config).await;
+      static CACHES: std::sync::LazyLock<SharedCaches> =
+        std::sync::LazyLock::new(SharedCaches::new);
+      let app = build_router(config, CACHES.clone()).await;
       let hyper_req = worker_js::to_hyper_request(request).await?;
       let Ok(hyper_resp) =
         TracedRouterService::new(app, true).oneshot(hyper_req).await;
       worker_js::to_web_response(hyper_resp).await
+    }))
+    .await
+  }
+
+  #[wasm_bindgen(experimental_tokio = "isolated")]
+  pub async fn email(
+    message: ::worker::ForwardableEmailMessage,
+    env: JsValue,
+    _ctx: JsValue,
+  ) -> Result<(), JsValue> {
+    let config = config(env)?;
+    let trusted_authserv_id = config.inbound_trusted_authserv_id.clone();
+    shared::worker_spans::in_active_span(worker_js::with_background(async {
+      let options = build_options(config, SharedCaches::new()).await;
+      let raw = read_raw_message(&message)
+        .await
+        .map_err(|e| JsValue::from_str(&format!("reading message: {e}")))?;
+      let envelope_from = message.from();
+      let envelope_to = message.to();
+
+      let result = inbound_email::ingest(
+        InboundContext {
+          db: &options.database,
+          buckets: &options.buckets,
+          registry_url: &options.registry_url,
+          email_sender: options.email_sender.as_ref(),
+          email_queue: &EmailQueue(options.email_queue),
+          trusted_authserv_id: trusted_authserv_id.as_deref(),
+        },
+        inbound_email::Envelope {
+          from: &envelope_from,
+          to: &envelope_to,
+        },
+        raw,
+      )
+      .await;
+
+      match result {
+        Ok(()) => Ok(()),
+        Err(InboundError::Rejected(reason)) => {
+          message.set_reject(reason);
+          Ok(())
+        }
+        Err(InboundError::Failed(err)) => {
+          Err(JsValue::from_str(&format!("ingesting message: {err:?}")))
+        }
+      }
     }))
     .await
   }

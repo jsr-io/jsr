@@ -69,6 +69,8 @@ macro_rules! sort_by {
 pub const STALE_PUBLISHING_TASK_SECS: i64 = 30 * 60;
 pub const ABANDON_PUBLISHING_TASK_SECS: i64 = 24 * 60 * 60;
 pub const MAX_PUBLISHING_TASK_CRASHES: i32 = 3;
+pub const MAX_NPM_TARBALL_BUILD_ATTEMPTS: i32 = 10;
+pub const NPM_TARBALL_BUILD_RETRY_SECS: i64 = 24 * 60 * 60;
 
 #[derive(Clone)]
 pub struct Database {
@@ -639,11 +641,19 @@ impl Database {
       }
     }
 
-    // Transfer tickets, ticket_messages, and audit_logs to service account,
-    // rather than nulling them: a ticket without a creator must have a
-    // reporter email (tickets_reporter_xor), which a deleted user's ticket lacks.
+    // Transfer tickets, ticket_messages, ticket_events, and audit_logs to the
+    // service account, rather than nulling them: a ticket without a creator
+    // must have a reporter email (tickets_reporter_xor), which a deleted user's
+    // ticket lacks.
     query(
       r#"UPDATE ticket_messages SET author = $1 WHERE author = $2"#,
+      &[&service_account_id, &id],
+    )
+    .execute(&tx)
+    .await?;
+
+    query(
+      r#"UPDATE ticket_events SET actor = $1 WHERE actor = $2"#,
       &[&service_account_id, &id],
     )
     .execute(&tx)
@@ -746,6 +756,20 @@ impl Database {
       .await
   }
 
+  #[instrument(name = "Database::package_exists", skip(self), err)]
+  pub async fn package_exists(
+    &self,
+    scope: &ScopeName,
+    name: &PackageName,
+  ) -> Result<bool> {
+    query_scalar::<bool>(
+      "SELECT EXISTS(SELECT 1 FROM packages WHERE scope = $1 AND name = $2)",
+      &[&scope, &name],
+    )
+    .fetch_one(&self.pool)
+    .await
+  }
+
   #[instrument(name = "Database::create_package", skip(self), err)]
   pub async fn create_package(
     &self,
@@ -758,7 +782,7 @@ impl Database {
       VALUES ($1, $2)
       RETURNING ", PACKAGE_SELECT, r#",
         (SELECT COUNT(created_at) FROM package_versions WHERE scope = packages.scope AND name = packages.name) as "version_count",
-        (SELECT version FROM package_versions WHERE scope = packages.scope AND name = packages.name AND version NOT LIKE '%-%' AND is_yanked = false ORDER BY version DESC LIMIT 1) as "latest_version"
+        (SELECT version FROM package_versions WHERE scope = packages.scope AND name = packages.name AND is_yanked = false ORDER BY (version NOT LIKE '%-%') DESC, version DESC LIMIT 1) as "latest_version"
       "#), &[&scope, &name])
       .fetch_one(&tx)
       .await;
@@ -985,7 +1009,7 @@ impl Database {
       WHERE scope = $1 AND name = $2
       RETURNING ", PACKAGE_SELECT, r#",
         (SELECT COUNT(created_at) FROM package_versions WHERE scope = packages.scope AND name = packages.name) as "version_count",
-        (SELECT version FROM package_versions WHERE scope = packages.scope AND name = packages.name ORDER BY version DESC LIMIT 1) as "latest_version""#), &[&scope, &name])
+        (SELECT version FROM package_versions WHERE scope = packages.scope AND name = packages.name AND is_yanked = false ORDER BY (version NOT LIKE '%-%') DESC, version DESC LIMIT 1) as "latest_version""#), &[&scope, &name])
       .fetch_one(&tx)
       .await?;
 
@@ -1028,7 +1052,7 @@ impl Database {
       WHERE scope = $1 AND name = $2
       RETURNING ", PACKAGE_SELECT, r#",
         (SELECT COUNT(created_at) FROM package_versions WHERE scope = packages.scope AND name = packages.name) as "version_count",
-        (SELECT version FROM package_versions WHERE scope = packages.scope AND name = packages.name ORDER BY version DESC LIMIT 1) as "latest_version""#), &[&scope, &name, &runtime_compat])
+        (SELECT version FROM package_versions WHERE scope = packages.scope AND name = packages.name AND is_yanked = false ORDER BY (version NOT LIKE '%-%') DESC, version DESC LIMIT 1) as "latest_version""#), &[&scope, &name, &runtime_compat])
       .fetch_one(&tx)
       .await?;
 
@@ -1068,7 +1092,7 @@ impl Database {
       WHERE scope = $1 AND name = $2
       RETURNING ", PACKAGE_SELECT, r#",
         (SELECT COUNT(created_at) FROM package_versions WHERE scope = packages.scope AND name = packages.name) as "version_count",
-        (SELECT version FROM package_versions WHERE scope = packages.scope AND name = packages.name ORDER BY version DESC LIMIT 1) as "latest_version""#), &[&scope, &name, &when_featured])
+        (SELECT version FROM package_versions WHERE scope = packages.scope AND name = packages.name AND is_yanked = false ORDER BY (version NOT LIKE '%-%') DESC, version DESC LIMIT 1) as "latest_version""#), &[&scope, &name, &when_featured])
       .fetch_one(&tx)
       .await?;
 
@@ -1107,7 +1131,7 @@ impl Database {
       WHERE scope = $1 AND name = $2
       RETURNING ", PACKAGE_SELECT, r#",
         (SELECT COUNT(created_at) FROM package_versions WHERE scope = packages.scope AND name = packages.name) as "version_count",
-        (SELECT version FROM package_versions WHERE scope = packages.scope AND name = packages.name ORDER BY version DESC LIMIT 1) as "latest_version""#), &[&scope, &name, &is_archived])
+        (SELECT version FROM package_versions WHERE scope = packages.scope AND name = packages.name AND is_yanked = false ORDER BY (version NOT LIKE '%-%') DESC, version DESC LIMIT 1) as "latest_version""#), &[&scope, &name, &is_archived])
       .fetch_one(&tx)
       .await?;
 
@@ -1146,7 +1170,7 @@ impl Database {
       WHERE scope = $1 AND name = $2
       RETURNING ", PACKAGE_SELECT, r#",
         (SELECT COUNT(created_at) FROM package_versions WHERE scope = packages.scope AND name = packages.name) as "version_count",
-        (SELECT version FROM package_versions WHERE scope = packages.scope AND name = packages.name ORDER BY version DESC LIMIT 1) as "latest_version""#), &[&scope, &name, &source])
+        (SELECT version FROM package_versions WHERE scope = packages.scope AND name = packages.name AND is_yanked = false ORDER BY (version NOT LIKE '%-%') DESC, version DESC LIMIT 1) as "latest_version""#), &[&scope, &name, &source])
       .fetch_one(&tx)
       .await?;
 
@@ -1906,10 +1930,10 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
     name: &PackageName,
   ) -> Result<Vec<PackageVersionForNpmVersionManifest>> {
     query_as::<PackageVersionForNpmVersionManifest>(r#"SELECT package_versions.version, package_versions.is_yanked, package_versions.created_at,
-      npm_tarballs.revision as "npm_tarball_revision", npm_tarballs.sha1 as "npm_tarball_sha1", npm_tarballs.sha512 as "npm_tarball_sha512"
+      npm_tarballs.revision as "npm_tarball_revision", npm_tarballs.sha1 as "npm_tarball_sha1", npm_tarballs.sha512 as "npm_tarball_sha512", npm_tarballs.bin as "npm_tarball_bin"
       FROM package_versions
       INNER JOIN LATERAL (
-        SELECT revision, sha1, sha512
+        SELECT revision, sha1, sha512, bin
         FROM npm_tarballs
         WHERE npm_tarballs.scope = package_versions.scope
         AND npm_tarballs.name = package_versions.name
@@ -1923,37 +1947,15 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
       .await
   }
 
+  /// Resolves the "latest" version of a package. This is the latest unyanked
+  /// stable version, or - for packages that only have prerelease versions -
+  /// the latest unyanked prerelease version.
   #[instrument(
     name = "Database::get_latest_unyanked_version_for_package",
     skip(self),
     err
   )]
   pub async fn get_latest_unyanked_version_for_package(
-    &self,
-    scope: &ScopeName,
-    name: &PackageName,
-  ) -> Result<Option<PackageVersion>> {
-    query_as::<PackageVersion>(concatcp!("SELECT ", PACKAGE_VERSION_SELECT, "
-      FROM package_versions
-      WHERE scope = $1 AND name = $2 AND version NOT LIKE '%-%' AND is_yanked = false
-      ORDER BY version DESC
-      LIMIT 1"), &[&scope, &name])
-      .fetch_optional(&self.pool)
-      .await
-  }
-
-  /// Resolves the version whose docs are served for a package. This is the
-  /// latest unyanked stable version, or - for packages that only have
-  /// prerelease versions - the latest unyanked prerelease version. Ordering
-  /// stable releases ahead of prereleases keeps the result identical to
-  /// `get_latest_unyanked_version_for_package` whenever a stable release
-  /// exists.
-  #[instrument(
-    name = "Database::get_latest_unyanked_version_for_package_for_docs",
-    skip(self),
-    err
-  )]
-  pub async fn get_latest_unyanked_version_for_package_for_docs(
     &self,
     scope: &ScopeName,
     name: &PackageName,
@@ -1984,14 +1986,23 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
     scope: &ScopeName,
     name: &PackageName,
   ) -> Result<Option<PackageVersionWithNewerVersionsCount>> {
-    query_as::<PackageVersionWithNewerVersionsCount>(concatcp!("SELECT ", PACKAGE_VERSION_SELECT, ",
-      ", NEWER_VERSIONS_COUNT_SUBQUERY, "
+    query_as::<PackageVersionWithNewerVersionsCount>(
+      concatcp!(
+        "SELECT ",
+        PACKAGE_VERSION_SELECT,
+        ",
+      ",
+        NEWER_VERSIONS_COUNT_SUBQUERY,
+        "
       FROM package_versions
-      WHERE scope = $1 AND name = $2 AND version NOT LIKE '%-%' AND is_yanked = false
-      ORDER BY version DESC
-      LIMIT 1"), &[&scope, &name])
-      .fetch_optional(&self.pool)
-      .await
+      WHERE scope = $1 AND name = $2 AND is_yanked = false
+      ORDER BY (version NOT LIKE '%-%') DESC, version DESC
+      LIMIT 1"
+      ),
+      &[&scope, &name],
+    )
+    .fetch_optional(&self.pool)
+    .await
   }
 
   #[instrument(
@@ -2005,15 +2016,18 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
     name: &PackageName,
     limit: u32,
   ) -> Result<Vec<Version>> {
-    query_scalar(r#"
+    query_scalar(
+      r#"
       SELECT version
       FROM package_versions
-      WHERE scope = $1 AND name = $2 AND version NOT LIKE '%-%' AND is_yanked = false
-      ORDER BY version DESC
+      WHERE scope = $1 AND name = $2 AND is_yanked = false
+      ORDER BY (version NOT LIKE '%-%') DESC, version DESC
       LIMIT $3
-      "#, &[&scope, &name, &(limit as i64)])
-      .fetch_all(&self.pool)
-      .await
+      "#,
+      &[&scope, &name, &(limit as i64)],
+    )
+    .fetch_all(&self.pool)
+    .await
   }
 
   #[instrument(name = "Database::get_package_version", skip(self), err)]
@@ -2133,8 +2147,8 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
         .await?;
     }
 
-    query(r#"INSERT INTO npm_tarballs (scope, name, version, revision, sha1, sha512, size)
-      VALUES ($1, $2, $3, $4, $5, $6, $7)"#, &[&new_npm_tarball.scope, &new_npm_tarball.name, &new_npm_tarball.version, &new_npm_tarball.revision, &new_npm_tarball.sha1, &new_npm_tarball.sha512, &new_npm_tarball.size])
+    query(r#"INSERT INTO npm_tarballs (scope, name, version, revision, sha1, sha512, size, bin)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8)"#, &[&new_npm_tarball.scope, &new_npm_tarball.name, &new_npm_tarball.version, &new_npm_tarball.revision, &new_npm_tarball.sha1, &new_npm_tarball.sha512, &new_npm_tarball.size, &new_npm_tarball.bin])
       .execute(&tx)
       .await?;
 
@@ -2342,9 +2356,9 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
     &self,
     new_npm_tarball: NewNpmTarball<'_>,
   ) -> Result<NpmTarball> {
-    query_as::<NpmTarball>(concatcp!("INSERT INTO npm_tarballs (scope, name, version, revision, sha1, sha512, size)
-      VALUES ($1, $2, $3, $4, $5, $6, $7)
-      RETURNING ", NPM_TARBALL_SELECT), &[&new_npm_tarball.scope, &new_npm_tarball.name, &new_npm_tarball.version, &new_npm_tarball.revision, &new_npm_tarball.sha1, &new_npm_tarball.sha512, &new_npm_tarball.size])
+    query_as::<NpmTarball>(concatcp!("INSERT INTO npm_tarballs (scope, name, version, revision, sha1, sha512, size, bin)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+      RETURNING ", NPM_TARBALL_SELECT), &[&new_npm_tarball.scope, &new_npm_tarball.name, &new_npm_tarball.version, &new_npm_tarball.revision, &new_npm_tarball.sha1, &new_npm_tarball.sha512, &new_npm_tarball.size, &new_npm_tarball.bin])
       .fetch_one(&self.pool)
       .await
   }
@@ -3876,6 +3890,30 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
     .await
   }
 
+  #[instrument(
+    name = "Database::record_npm_tarball_build_failure",
+    skip(self),
+    err
+  )]
+  pub async fn record_npm_tarball_build_failure(
+    &self,
+    scope: &ScopeName,
+    name: &PackageName,
+    version: &Version,
+    revision: i32,
+  ) -> Result<i32> {
+    query_scalar(
+      r#"INSERT INTO npm_tarball_build_failures (scope, name, version, revision)
+      VALUES ($1, $2, $3, $4)
+      ON CONFLICT (scope, name, version, revision)
+      DO UPDATE SET attempts = npm_tarball_build_failures.attempts + 1
+      RETURNING attempts"#,
+      &[&scope, &name, &version, &revision],
+    )
+    .fetch_one(&self.pool)
+    .await
+  }
+
   #[instrument(name = "Database::list_missing_npm_tarballs", skip(self), err)]
   pub async fn list_missing_npm_tarballs(
     &self,
@@ -3889,9 +3927,16 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
         FROM npm_tarballs
         WHERE npm_tarballs.scope = package_versions.scope AND npm_tarballs.name = package_versions.name AND npm_tarballs.version = package_versions.version AND npm_tarballs.revision = $1
       )
-      ORDER BY created_at ASC
+      AND NOT EXISTS (
+        SELECT 1
+        FROM npm_tarball_build_failures
+        WHERE npm_tarball_build_failures.scope = package_versions.scope AND npm_tarball_build_failures.name = package_versions.name AND npm_tarball_build_failures.version = package_versions.version AND npm_tarball_build_failures.revision = $1
+          AND npm_tarball_build_failures.attempts >= $2
+          AND npm_tarball_build_failures.updated_at > now() - ($3::bigint * interval '1 second')
+      )
+      ORDER BY random()
       LIMIT 1000
-      "#, &[&current_revision])
+      "#, &[&current_revision, &MAX_NPM_TARBALL_BUILD_ATTEMPTS, &NPM_TARBALL_BUILD_RETRY_SECS])
       .map(|r| {
         Ok((r.try_get("scope")?, r.try_get("name")?, r.try_get("version")?))
       })
@@ -3931,7 +3976,7 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
         scope, name, updated_at,
         (SELECT created_at FROM package_versions WHERE scope = packages.scope AND name = packages.name ORDER BY version DESC LIMIT 1) as "latest_version_updated_at"
       FROM packages
-      WHERE (SELECT version FROM package_versions WHERE scope = packages.scope AND name = packages.name ORDER BY version DESC LIMIT 1) IS NOT NULL
+      WHERE EXISTS (SELECT 1 FROM package_versions WHERE scope = packages.scope AND name = packages.name)
       ORDER BY scope ASC, name ASC
       LIMIT 50000"#, &[])
       .map(|r| {
@@ -4203,15 +4248,15 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
   }
 
   /// Queues an email for delivery. The row is the durable record; actually
-  /// handing it to Postmark happens in `/tasks/send_email`.
+  /// sending it happens in `/tasks/send_email`.
   #[instrument(name = "Database::enqueue_email", skip(self, delivery), err)]
   pub async fn enqueue_email(
     &self,
     delivery: NewEmailDelivery,
   ) -> Result<Uuid> {
-    query_scalar(r#"INSERT INTO email_deliveries (to_address, subject, body_text, body_html, message_id, in_reply_to, reference_ids)
-          VALUES ($1, $2, $3, $4, $5, $6, $7)
-          RETURNING id"#, &[&delivery.to_address, &delivery.subject, &delivery.body_text, &delivery.body_html, &delivery.message_id, &delivery.in_reply_to, &delivery.reference_ids])
+    query_scalar(r#"INSERT INTO email_deliveries (to_address, subject, body_text, body_html, message_id, in_reply_to, reference_ids, auto_submitted)
+          VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+          RETURNING id"#, &[&delivery.to_address, &delivery.subject, &delivery.body_text, &delivery.body_html, &delivery.message_id, &delivery.in_reply_to, &delivery.reference_ids, &delivery.auto_submitted])
     .fetch_one(&self.pool)
     .await
   }
@@ -4224,18 +4269,123 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
     &self,
     id: Uuid,
   ) -> Result<Option<EmailDelivery>> {
-    query_as::<EmailDelivery>(r#"SELECT id, to_address, subject, body_text, body_html, message_id, in_reply_to, reference_ids, attempts, sent_at, abandoned_at, last_error, updated_at, created_at
+    query_as::<EmailDelivery>(r#"SELECT id, to_address, subject, body_text, body_html, message_id, in_reply_to, reference_ids, auto_submitted, attempts, sent_at, abandoned_at, last_error, updated_at, created_at
         FROM email_deliveries
         WHERE id = $1 AND sent_at IS NULL AND abandoned_at IS NULL"#, &[&id])
     .fetch_optional(&self.pool)
     .await
   }
 
-  #[instrument(name = "Database::mark_email_delivery_sent", skip(self), err)]
-  pub async fn mark_email_delivery_sent(&self, id: Uuid) -> Result<()> {
-    query(r#"UPDATE email_deliveries SET sent_at = now(), attempts = attempts + 1 WHERE id = $1"#, &[&id])
+  #[instrument(name = "Database::claim_email_delivery", skip(self), err)]
+  pub async fn claim_email_delivery(
+    &self,
+    id: Uuid,
+    claim_secs: i64,
+  ) -> Result<Option<DateTime<Utc>>> {
+    query_scalar(
+      r#"UPDATE email_deliveries
+        SET claimed_until = now() + make_interval(secs => $2::double precision)
+        WHERE id = $1 AND sent_at IS NULL AND abandoned_at IS NULL
+          AND (claimed_until IS NULL OR claimed_until < now())
+        RETURNING claimed_until"#,
+      &[&id, &(claim_secs as f64)],
+    )
+    .fetch_optional(&self.pool)
+    .await
+  }
+
+  #[instrument(
+    name = "Database::email_delivery_awaits_unsent",
+    skip(self),
+    err
+  )]
+  pub async fn email_delivery_awaits_unsent(&self, id: Uuid) -> Result<bool> {
+    query_scalar(
+      r#"SELECT EXISTS (
+          SELECT 1 FROM email_deliveries this, email_deliveries other
+          WHERE this.id = $1 AND other.id <> this.id
+            AND this.sent_at IS NULL AND this.abandoned_at IS NULL
+            AND other.sent_at IS NULL AND other.abandoned_at IS NULL
+            AND other.message_id IS NOT NULL
+            AND (other.message_id = this.in_reply_to
+              OR other.message_id = ANY(this.reference_ids)))"#,
+      &[&id],
+    )
+    .fetch_one(&self.pool)
+    .await
+  }
+
+  #[instrument(name = "Database::release_email_delivery", skip(self), err)]
+  pub async fn release_email_delivery(
+    &self,
+    id: Uuid,
+    claim: DateTime<Utc>,
+    reason: &str,
+    retry_after_secs: i64,
+  ) -> Result<()> {
+    query(
+      r#"UPDATE email_deliveries
+        SET claimed_until = now() + make_interval(secs => $4::double precision),
+            last_error = $3
+        WHERE id = $1 AND claimed_until = $2
+          AND sent_at IS NULL AND abandoned_at IS NULL"#,
+      &[&id, &claim, &reason, &(retry_after_secs as f64)],
+    )
     .execute(&self.pool)
     .await?;
+    Ok(())
+  }
+
+  #[instrument(name = "Database::mark_email_delivery_sent", skip(self), err)]
+  pub async fn mark_email_delivery_sent(
+    &self,
+    id: Uuid,
+    sent_message_id: Option<&str>,
+  ) -> Result<()> {
+    let mut conn = self.pool.get().await?;
+    let tx = conn.transaction().await?;
+
+    let queued_message_id: Option<Option<String>> = query_scalar(
+      r#"UPDATE email_deliveries
+        SET sent_at = now(), attempts = attempts + 1, claimed_until = NULL
+        WHERE id = $1 AND sent_at IS NULL
+        RETURNING message_id"#,
+      &[&id],
+    )
+    .fetch_optional(&tx)
+    .await?;
+
+    if let (Some(Some(queued_message_id)), Some(sent_message_id)) =
+      (queued_message_id, sent_message_id)
+    {
+      query(
+        r#"UPDATE email_deliveries SET message_id = $2 WHERE id = $1"#,
+        &[&id, &sent_message_id],
+      )
+      .execute(&tx)
+      .await?;
+
+      query(
+        r#"UPDATE ticket_messages SET email_message_id = $2
+          WHERE email_message_id = $1"#,
+        &[&queued_message_id, &sent_message_id],
+      )
+      .execute(&tx)
+      .await?;
+
+      query(
+        r#"UPDATE email_deliveries
+          SET in_reply_to = CASE WHEN in_reply_to = $1 THEN $2 ELSE in_reply_to END,
+              reference_ids = array_replace(reference_ids, $1, $2)
+          WHERE sent_at IS NULL AND abandoned_at IS NULL
+            AND (in_reply_to = $1 OR $1 = ANY(reference_ids))"#,
+        &[&queued_message_id, &sent_message_id],
+      )
+      .execute(&tx)
+      .await?;
+    }
+
+    tx.commit().await?;
     Ok(())
   }
 
@@ -4250,15 +4400,18 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
   pub async fn record_email_delivery_failure(
     &self,
     id: Uuid,
+    claim: Option<DateTime<Utc>>,
     error: &str,
     max_attempts: i32,
   ) -> Result<bool> {
     let abandoned = query_scalar(r#"UPDATE email_deliveries
           SET attempts = attempts + 1,
+              claimed_until = NULL,
               last_error = $2,
               abandoned_at = CASE WHEN attempts + 1 >= $3 THEN now() ELSE NULL END
-          WHERE id = $1
-          RETURNING abandoned_at IS NOT NULL as "abandoned""#, &[&id, &error, &max_attempts])
+          WHERE id = $1 AND sent_at IS NULL AND abandoned_at IS NULL
+            AND ($4::timestamptz IS NULL OR claimed_until = $4)
+          RETURNING abandoned_at IS NOT NULL as "abandoned""#, &[&id, &error, &max_attempts, &claim])
     .fetch_optional(&self.pool)
     .await?;
 
@@ -4279,6 +4432,8 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
         WHERE sent_at IS NULL
           AND abandoned_at IS NULL
           AND created_at < now() - make_interval(secs => $1::double precision)
+          AND updated_at < now() - make_interval(secs => $1::double precision)
+          AND (claimed_until IS NULL OR claimed_until < now())
         ORDER BY created_at
         LIMIT $2"#,
       &[&(older_than_secs as f64), &limit],
@@ -4564,9 +4719,9 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
     let mut conn = self.pool.get().await?;
     let tx = conn.transaction().await?;
 
-    let ticket_id = query_scalar(r#"INSERT INTO tickets (kind, creator, reporter_email, reporter_name, subject, claim_token, status)
-          VALUES ('other', NULL, $1, $2, $3, $4, 'open')
-          RETURNING id"#, &[&new_ticket.reporter_email, &new_ticket.reporter_name, &new_ticket.subject, &new_ticket.claim_token])
+    let ticket_id = query_scalar(r#"INSERT INTO tickets (kind, creator, reporter_email, reporter_name, subject, claim_token, status, meta)
+          VALUES ('other', NULL, $1, $2, $3, $4, 'open', CASE WHEN $5::text IS NULL THEN '{}'::jsonb ELSE jsonb_build_object('recipient', $5::text) END)
+          RETURNING id"#, &[&new_ticket.reporter_email, &new_ticket.reporter_name, &new_ticket.subject, &new_ticket.claim_token, &new_ticket.recipient])
     .fetch_one(&tx)
     .await?;
 
@@ -4576,10 +4731,12 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
       return Ok(None);
     }
 
-    query(r#"INSERT INTO ticket_messages (id, ticket_id, author, direction, message, email_message_id)
-          VALUES ($1, $2, NULL, 'outbound', $3, $4)"#, &[&new_ticket.auto_reply.id, &ticket_id, &new_ticket.auto_reply.message, &new_ticket.auto_reply.email_message_id])
-    .execute(&tx)
-    .await?;
+    if let Some(auto_reply) = &new_ticket.auto_reply {
+      query(r#"INSERT INTO ticket_messages (id, ticket_id, author, direction, message, email_message_id)
+            VALUES ($1, $2, NULL, 'outbound', $3, $4)"#, &[&auto_reply.id, &ticket_id, &auto_reply.message, &auto_reply.email_message_id])
+      .execute(&tx)
+      .await?;
+    }
 
     let full = Self::load_full_ticket(&tx, ticket_id)
       .await?
@@ -4621,46 +4778,39 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
     Ok(full)
   }
 
-  #[instrument(name = "Database::get_ticket_audit_logs", skip(self), err)]
-  pub async fn get_ticket_audit_logs(
+  #[instrument(name = "Database::get_ticket_events", skip(self), err)]
+  pub async fn get_ticket_events(
     &self,
     ticket_id: Uuid,
-  ) -> Result<Vec<(AuditLog, UserPublic)>> {
-    let mut conn = self.pool.get().await?;
-    let tx = conn.transaction().await?;
-
-    let audit_logs = query(
+  ) -> Result<Vec<(TicketEvent, UserPublic)>> {
+    query(
       concatcp!(
         "SELECT
           ",
-        AUDIT_LOG_SELECT_JOINED,
+        TICKET_EVENT_SELECT_JOINED,
         ",
           ",
         USER_PUBLIC_SELECT_JOINED,
         "
         FROM
-          audit_logs
-        LEFT JOIN
-          users ON audit_logs.actor_id = users.id
+          ticket_events
+        INNER JOIN
+          users ON ticket_events.actor = users.id
         WHERE
-          audit_logs.meta::text LIKE $1
-        ORDER BY audit_logs.created_at DESC"
+          ticket_events.ticket_id = $1
+        ORDER BY ticket_events.created_at ASC"
       ),
-      &[&format!("%\"ticket_id\": \"{}\"%", ticket_id)],
+      &[&ticket_id],
     )
     .map(|r| {
-      let audit_log = AuditLog::from_row_prefixed(r, "audit_log_")?;
+      let event = TicketEvent::from_row_prefixed(r, "event_")?;
 
       let user = UserPublic::from_row_prefixed(r, "user_")?;
 
-      Ok((audit_log, user))
+      Ok((event, user))
     })
-    .fetch_all(&tx)
-    .await?;
-
-    tx.commit().await?;
-
-    Ok(audit_logs)
+    .fetch_all(&self.pool)
+    .await
   }
 
   /// Appends a message written through the web UI by a signed-in account.
@@ -4807,6 +4957,9 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
       return Ok(None);
     }
 
+    ticket_event(&tx, ticket_id, &user_id, TicketEventKind::Claimed, None)
+      .await?;
+
     let full = Self::load_full_ticket(&tx, ticket_id).await?;
 
     tx.commit().await?;
@@ -4847,6 +5000,15 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
       "ticket_id": ticket_id,
       "status": status,
       }),
+    )
+    .await?;
+
+    ticket_event(
+      &tx,
+      ticket_id,
+      staff_id,
+      TicketEventKind::StatusChange,
+      Some(status),
     )
     .await?;
 
@@ -5017,8 +5179,8 @@ async fn finalize_package_creation(
 
 /// Writes an inbound email and its attachments onto a ticket.
 ///
-/// Returns `false` if this exact email is already on file. Postmark retries a
-/// webhook until it gets a 2xx, so the same message can arrive more than once;
+/// Returns `false` if this exact email is already on file. A sending server
+/// retries until the message is accepted, so the same one can arrive more than once;
 /// the unique index on `email_message_id` is what makes that harmless, and the
 /// duplicate-key violation is the signal rather than an error worth reporting.
 async fn insert_inbound_email_message(
@@ -5048,6 +5210,25 @@ async fn insert_inbound_email_message(
 
   Ok(true)
 }
+
+/// Records an entry in a ticket's timeline.
+async fn ticket_event(
+  tx: &Transaction<'_>,
+  ticket_id: Uuid,
+  actor: &Uuid,
+  kind: TicketEventKind,
+  status: Option<TicketStatus>,
+) -> Result<()> {
+  query(
+    r#"INSERT INTO ticket_events (ticket_id, actor, kind, status) VALUES ($1, $2, $3, $4)"#,
+    &[&ticket_id, actor, &kind, &status],
+  )
+  .execute(tx)
+  .await?;
+
+  Ok(())
+}
+
 async fn audit_log(
   tx: &Transaction<'_>,
   actor_id: &Uuid,
@@ -5103,9 +5284,13 @@ pub enum CreatePublishingTaskResult {
 /// for a package only changes when someone publishes a new version of a
 /// depending package, so a 15-minute TTL is safe and drastically reduces
 /// database load on package page views.
+const DEPENDENT_COUNT_CACHE_ENTRIES: u64 = 4096;
+const DEPENDENT_COUNT_CACHE_TTL: std::time::Duration =
+  std::time::Duration::from_secs(900);
+
 #[derive(Clone)]
 pub struct DependentCountCache {
-  cache: moka::future::Cache<String, usize>,
+  cache: moka::sync::Cache<String, usize>,
 }
 
 impl Default for DependentCountCache {
@@ -5117,9 +5302,9 @@ impl Default for DependentCountCache {
 impl DependentCountCache {
   pub fn new() -> Self {
     Self {
-      cache: moka::future::Cache::builder()
-        .max_capacity(65536)
-        .time_to_live(std::time::Duration::from_secs(900))
+      cache: moka::sync::Cache::builder()
+        .max_capacity(DEPENDENT_COUNT_CACHE_ENTRIES)
+        .time_to_live(DEPENDENT_COUNT_CACHE_TTL)
         .build(),
     }
   }
@@ -5131,11 +5316,11 @@ impl DependentCountCache {
     name: &PackageName,
   ) -> Result<usize> {
     let key = format!("@{scope}/{name}");
-    if let Some(count) = self.cache.get(&key).await {
+    if let Some(count) = self.cache.get(&key) {
       return Ok(count);
     }
     let count = db.count_package_dependents(scope, name).await?;
-    self.cache.insert(key, count).await;
+    self.cache.insert(key, count);
     Ok(count)
   }
 }

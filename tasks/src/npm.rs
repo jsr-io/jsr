@@ -90,6 +90,7 @@ pub async fn create_npm_tarball<'a>(
     package_json: NpmPackageJsonOptions {
       name: &npm_name,
       version: &version.0,
+      bin_name: &package.to_string(),
       homepage: Some(homepage),
       license: None,
       jsr_revision: Some(NPM_TARBALL_REVISION),

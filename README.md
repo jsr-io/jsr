@@ -26,7 +26,7 @@ This is the source code for https://jsr.io, the new JavaScript registry.
 
 - Modules and package metadata are stored on Cloudflare R2
 - npm compatibility tarballs are stored on Cloudflare R2
-- Management API is implemented in Rust and runs on Google Cloud Run
+- Management API is implemented in Rust and runs as a Cloudflare Worker
 - Frontend uses Fresh and runs as a Cloudflare Worker
 - https://jsr.io, https://api.jsr.io, and https://npm.jsr.io are served by a
   Cloudflare Workers worker (the LB)
@@ -38,7 +38,7 @@ This is the source code for https://jsr.io, the new JavaScript registry.
   - The database is highly available
   - Not used for serving registry requests
 - Search powered by Algolia
-- Distributed tracing using Google Cloud Trace (and Jaeger in development)
+- Distributed tracing using Cloudflare Workers Observability
 
 For a detailed breakdown of the system, see
 [architecture.md](./architecture.md).
@@ -78,7 +78,9 @@ making changes to the API.
 
 - Clone this repo
 - Install Deno (https://deno.com)
-- Install Rust (https://rustup.rs/)
+- Install Rust (https://rustup.rs/) and
+  `cargo install worker-build@0.9.0 --locked`
+- Install Node.js (https://nodejs.org), which runs `wrangler`
 - On Linux: install `docker` & `docker-compose`
 - On macOS: install PostgreSQL (`brew install postgresql`)
 
@@ -108,7 +110,8 @@ deno task dev setup
 
 This will:
 
-- Check that all required tools are installed (Deno, Cargo, Docker/Postgres)
+- Check that all required tools are installed (Deno, Cargo, the
+  `wasm32-unknown-emscripten` target, worker-build, Node.js, Docker/Postgres)
 - Add `jsr.test`, `api.jsr.test`, and `npm.jsr.test` to `/etc/hosts` (and the
   Windows hosts file if running under WSL)
 - Install frontend dependencies
@@ -117,11 +120,19 @@ This will:
 
 ### Running jsr
 
-Start all services, the API, and the frontend in a single terminal:
+Start everything in a single terminal:
 
 ```sh
 deno task dev
 ```
+
+This migrates the database, then runs the LB, API and tasks Workers together
+under `wrangler dev` on port 80, with local R2 buckets, queues and Hyperdrive
+pointed at the `DATABASE_URL` in `api/.env`. The frontend runs as the Fresh dev
+server on port 8000 and the LB forwards page requests to it. The Workers are
+rebuilt as wasm when their Rust sources change; a rebuild takes a few seconds,
+the first one a minute or two. Local R2 and queue state is kept in
+`.wrangler/state`.
 
 On Linux, if you manage PostgreSQL outside of Docker:
 
@@ -180,9 +191,8 @@ done via the following steps:
 
 ### Migrating the database
 
-The API applies any pending migrations from `shared/migrations` when it starts,
-so restarting it after the database schema has changed migrates the local
-database.
+`deno task dev` applies any pending migrations from `shared/migrations` before
+it starts the Workers. To migrate again while it runs, type `restart setup`.
 
 ### Loading bad words
 
@@ -245,10 +255,5 @@ deno task db:switch clean      # drop all branch databases
 ```
 
 The `switch` and `empty` commands write an `api/.env.local` override file. Use
-`--method=export` to print an `export` command instead.
-
-### Other
-
-During local dev, traces are sent to Jaeger. You can view them at
-http://localhost:16686. You can find traces in API HTTP requests by inspecting
-the `x-deno-ray` header.
+`--method=export` to print an `export` command instead. Restart `deno task dev`
+after switching.
