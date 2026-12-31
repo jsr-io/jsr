@@ -130,8 +130,8 @@ This migrates the database, then runs the LB, API and tasks Workers together
 under `wrangler dev` on port 80, with local R2 buckets, queues and Hyperdrive
 pointed at the `DATABASE_URL` in `api/.env`. The frontend runs as the Fresh dev
 server on port 8000 and the LB forwards page requests to it. The Workers are
-rebuilt as wasm when their Rust sources change; a rebuild takes a few seconds,
-the first one a minute or two. Local R2 and queue state is kept in
+rebuilt as wasm with the release settings when their Rust sources change, which
+takes a couple of minutes. Local R2 and queue state is kept in
 `.wrangler/state`.
 
 On Linux, if you manage PostgreSQL outside of Docker:
