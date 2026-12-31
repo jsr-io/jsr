@@ -5,8 +5,10 @@ use std::sync::OnceLock;
 use handlebars::Handlebars;
 use serde::Serialize;
 
-pub use shared::emails::*;
-use shared::ids::ScopeName;
+use crate::ids::ScopeName;
+
+use super::Email;
+use super::EmailContent;
 
 const BASE_TXT: &str = "base.txt";
 const BASE_HTML: &str = "base.html";
@@ -65,7 +67,6 @@ pub enum EmailArgs<'a> {
   },
   /// Sent back to whoever emailed support, acknowledging that their mail opened
   /// a ticket and handing them the link that binds it to an account.
-  #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
   SupportTicketAutoReply {
     /// The display name from the sender's `From` header, if it had one.
     name: Option<Cow<'a, str>>,

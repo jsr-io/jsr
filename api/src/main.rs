@@ -8,7 +8,6 @@ mod api;
 mod auth;
 mod config;
 mod docs;
-mod emails;
 mod external;
 mod iam;
 #[cfg(any(target_arch = "wasm32", test))]
@@ -27,11 +26,11 @@ mod util;
 
 use crate::api::api_router;
 use crate::config::Config;
-use crate::emails::EmailQueue;
-use crate::emails::EmailSender;
 use crate::sitemap::packages_sitemap_handler;
 use crate::sitemap::scopes_sitemap_handler;
 use crate::sitemap::sitemap_index_handler;
+use shared::emails::EmailQueue;
+use shared::emails::EmailSender;
 
 use shared::FallbackRegistryUrl;
 use shared::NpmUrl;

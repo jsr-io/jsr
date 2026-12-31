@@ -15,11 +15,6 @@ use tracing::instrument;
 
 use std::borrow::Cow;
 
-use crate::emails;
-use crate::emails::EmailArgs;
-use crate::emails::EmailQueue;
-use crate::emails::EmailSender;
-use crate::emails::EmailThread;
 use crate::iam::ReqIamExt;
 use crate::util;
 use crate::util::ApiResult;
@@ -28,6 +23,11 @@ use crate::util::decode_json;
 use crate::util::pagination;
 use crate::util::search;
 use crate::util::sort;
+use shared::emails;
+use shared::emails::EmailArgs;
+use shared::emails::EmailQueue;
+use shared::emails::EmailSender;
+use shared::emails::EmailThread;
 
 use super::ApiError;
 use super::map_unique_violation;

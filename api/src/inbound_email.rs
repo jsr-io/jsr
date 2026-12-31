@@ -14,15 +14,15 @@ use tracing::instrument;
 use url::Url;
 use uuid::Uuid;
 
-use crate::emails;
-use crate::emails::EmailArgs;
-use crate::emails::EmailQueue;
-use crate::emails::EmailSender;
-use crate::emails::EmailThread;
 use crate::s3::Buckets;
 use crate::s3::S3UploadOptions;
 use crate::s3::UploadTaskBody;
 use shared::db::Database;
+use shared::emails;
+use shared::emails::EmailArgs;
+use shared::emails::EmailQueue;
+use shared::emails::EmailSender;
+use shared::emails::EmailThread;
 use shared::models::NewEmailTicket;
 use shared::models::NewTicketAttachment;
 use shared::models::NewTicketEmailMessage;
@@ -1372,12 +1372,12 @@ mod integration {
   use super::InboundError;
   use crate::api::ApiTicket;
   use crate::api::ApiTicketActor;
-  use crate::emails::EmailQueue;
   use crate::util::test::ApiResultExt;
   use crate::util::test::TEST_TRUSTED_AUTHSERV_ID;
   use crate::util::test::TestSetup;
   use hyper::StatusCode;
   use serde_json::json;
+  use shared::emails::EmailQueue;
   use shared::models::TicketStatus;
 
   fn inbound(
@@ -1903,7 +1903,7 @@ mod integration {
     // used to be swallowed with a 200, which marked the delivery done without
     // ever sending it. It must be recorded as a failure instead, so the mail is
     // still there to send once the configuration is fixed.
-    let terminal = crate::emails::deliver(db, None, id).await.unwrap();
+    let terminal = shared::emails::deliver(db, None, id).await.unwrap();
     assert!(!terminal, "a missing sender must not end the delivery");
 
     let pending = db.get_pending_email_delivery(id).await.unwrap().unwrap();
@@ -1953,7 +1953,7 @@ mod integration {
 
     assert!(!db.email_delivery_awaits_unsent(first).await.unwrap());
     assert!(db.email_delivery_awaits_unsent(second).await.unwrap());
-    assert!(!crate::emails::deliver(db, None, second).await.unwrap());
+    assert!(!shared::emails::deliver(db, None, second).await.unwrap());
     let waiting = db
       .get_pending_email_delivery(second)
       .await

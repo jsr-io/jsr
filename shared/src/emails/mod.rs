@@ -1,6 +1,9 @@
 // Copyright 2024 the JSR authors. All rights reserved. MIT license.
 use tracing::instrument;
 
+mod args;
+pub use args::EmailArgs;
+
 pub trait Email {
   fn subject(&self) -> String;
   fn render(&self) -> Result<EmailContent, anyhow::Error>;
