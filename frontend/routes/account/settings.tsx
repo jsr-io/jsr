@@ -130,8 +130,8 @@ export default define.page<typeof handler>(function AccountInvitesPage({
                 class="mt-6 max-w-xl"
                 columns={[
                   { title: "Scope", class: "w-auto" },
-                  { title: "Notifications", class: "w-auto" },
-                  { title: "", class: "w-0" },
+                  { title: "Status", class: "w-0" },
+                  { title: "", class: "w-0", align: "right" },
                 ]}
                 currentUrl={url}
               >
@@ -139,16 +139,26 @@ export default define.page<typeof handler>(function AccountInvitesPage({
                   <TableRow key={scope.scope}>
                     <TableData>
                       <a
-                        class="text-jsr-cyan-700 hover:text-blue-400 hover:underline"
+                        class="text-jsr-cyan-700 dark:text-cyan-400 hover:text-jsr-cyan-400 hover:underline"
                         href={`/@${scope.scope}`}
                       >
                         @{scope.scope}
                       </a>
                     </TableData>
                     <TableData>
-                      {scope.publishNotifications ? "On" : "Off"}
+                      {scope.publishNotifications
+                        ? (
+                          <span class="chip bg-jsr-cyan-200 dark:bg-jsr-cyan-950 select-none">
+                            On
+                          </span>
+                        )
+                        : (
+                          <span class="chip bg-jsr-gray-100 dark:bg-jsr-gray-900 select-none">
+                            Off
+                          </span>
+                        )}
                     </TableData>
-                    <TableData>
+                    <TableData align="right">
                       <form method="POST">
                         <input type="hidden" name="scope" value={scope.scope} />
                         <input
@@ -160,16 +170,12 @@ export default define.page<typeof handler>(function AccountInvitesPage({
                           type="submit"
                           name="action"
                           value="scopePublishNotifications"
-                          class={`py-1 px-4 ${
-                            scope.publishNotifications
-                              ? "button-danger"
-                              : "button-primary"
-                          }`}
-                          title={`${
-                            scope.publishNotifications ? "Disable" : "Enable"
+                          class="button-sm button-secondary w-24 justify-center"
+                          title={`Turn ${
+                            scope.publishNotifications ? "off" : "on"
                           } notifications for @${scope.scope}`}
                         >
-                          {scope.publishNotifications ? "Disable" : "Enable"}
+                          Turn {scope.publishNotifications ? "off" : "on"}
                         </button>
                       </form>
                     </TableData>
