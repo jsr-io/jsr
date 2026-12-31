@@ -756,6 +756,20 @@ impl Database {
       .await
   }
 
+  #[instrument(name = "Database::package_exists", skip(self), err)]
+  pub async fn package_exists(
+    &self,
+    scope: &ScopeName,
+    name: &PackageName,
+  ) -> Result<bool> {
+    query_scalar::<bool>(
+      "SELECT EXISTS(SELECT 1 FROM packages WHERE scope = $1 AND name = $2)",
+      &[&scope, &name],
+    )
+    .fetch_one(&self.pool)
+    .await
+  }
+
   #[instrument(name = "Database::create_package", skip(self), err)]
   pub async fn create_package(
     &self,
@@ -5270,9 +5284,13 @@ pub enum CreatePublishingTaskResult {
 /// for a package only changes when someone publishes a new version of a
 /// depending package, so a 15-minute TTL is safe and drastically reduces
 /// database load on package page views.
+const DEPENDENT_COUNT_CACHE_ENTRIES: u64 = 4096;
+const DEPENDENT_COUNT_CACHE_TTL: std::time::Duration =
+  std::time::Duration::from_secs(900);
+
 #[derive(Clone)]
 pub struct DependentCountCache {
-  cache: moka::future::Cache<String, usize>,
+  cache: moka::sync::Cache<String, usize>,
 }
 
 impl Default for DependentCountCache {
@@ -5284,9 +5302,9 @@ impl Default for DependentCountCache {
 impl DependentCountCache {
   pub fn new() -> Self {
     Self {
-      cache: moka::future::Cache::builder()
-        .max_capacity(65536)
-        .time_to_live(std::time::Duration::from_secs(900))
+      cache: moka::sync::Cache::builder()
+        .max_capacity(DEPENDENT_COUNT_CACHE_ENTRIES)
+        .time_to_live(DEPENDENT_COUNT_CACHE_TTL)
         .build(),
     }
   }
@@ -5298,11 +5316,11 @@ impl DependentCountCache {
     name: &PackageName,
   ) -> Result<usize> {
     let key = format!("@{scope}/{name}");
-    if let Some(count) = self.cache.get(&key).await {
+    if let Some(count) = self.cache.get(&key) {
       return Ok(count);
     }
     let count = db.count_package_dependents(scope, name).await?;
-    self.cache.insert(key, count).await;
+    self.cache.insert(key, count);
     Ok(count)
   }
 }
