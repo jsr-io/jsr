@@ -149,12 +149,16 @@ function wrap(classes: string[], link: SourceLink | undefined, text: string) {
   return html;
 }
 
+const MAX_HIGHLIGHT_LENGTH = 128 * 1024;
+
 export function highlightSourceLines(
   content: string,
   language: string | undefined,
   links: SourceLink[],
 ): string[] {
-  const grammar = language ? Prism.languages[language] : undefined;
+  const grammar = language && content.length <= MAX_HIGHLIGHT_LENGTH
+    ? Prism.languages[language]
+    : undefined;
   const segments: Segment[] = [];
   flatten(
     grammar ? Prism.tokenize(content, grammar) : content,
