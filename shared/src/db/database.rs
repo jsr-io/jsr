@@ -3891,11 +3891,11 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
   }
 
   #[instrument(
-    name = "Database::record_npm_tarball_build_failure",
+    name = "Database::record_npm_tarball_build_attempt",
     skip(self),
     err
   )]
-  pub async fn record_npm_tarball_build_failure(
+  pub async fn record_npm_tarball_build_attempt(
     &self,
     scope: &ScopeName,
     name: &PackageName,
@@ -3906,12 +3906,75 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
       r#"INSERT INTO npm_tarball_build_failures (scope, name, version, revision)
       VALUES ($1, $2, $3, $4)
       ON CONFLICT (scope, name, version, revision)
-      DO UPDATE SET attempts = npm_tarball_build_failures.attempts + 1
+      DO UPDATE SET attempts = CASE
+        WHEN npm_tarball_build_failures.attempts >= $5
+          AND npm_tarball_build_failures.updated_at <= now() - ($6::bigint * interval '1 second')
+        THEN $5
+        ELSE npm_tarball_build_failures.attempts + 1
+      END
       RETURNING attempts"#,
-      &[&scope, &name, &version, &revision],
+      &[
+        &scope,
+        &name,
+        &version,
+        &revision,
+        &MAX_NPM_TARBALL_BUILD_ATTEMPTS,
+        &NPM_TARBALL_BUILD_RETRY_SECS,
+      ],
     )
     .fetch_one(&self.pool)
     .await
+  }
+
+  #[instrument(
+    name = "Database::exhaust_npm_tarball_build_attempts",
+    skip(self),
+    err
+  )]
+  pub async fn exhaust_npm_tarball_build_attempts(
+    &self,
+    scope: &ScopeName,
+    name: &PackageName,
+    version: &Version,
+    revision: i32,
+  ) -> Result<()> {
+    query(
+      r#"UPDATE npm_tarball_build_failures
+      SET attempts = GREATEST(attempts, $5)
+      WHERE scope = $1 AND name = $2 AND version = $3 AND revision = $4"#,
+      &[
+        &scope,
+        &name,
+        &version,
+        &revision,
+        &MAX_NPM_TARBALL_BUILD_ATTEMPTS,
+      ],
+    )
+    .execute(&self.pool)
+    .await?;
+    Ok(())
+  }
+
+  #[instrument(
+    name = "Database::clear_npm_tarball_build_attempts",
+    skip(self),
+    err
+  )]
+  pub async fn clear_npm_tarball_build_attempts(
+    &self,
+    scope: &ScopeName,
+    name: &PackageName,
+    version: &Version,
+    revision: i32,
+  ) -> Result<()> {
+    query(
+      r#"DELETE FROM npm_tarball_build_failures
+      WHERE scope = $1 AND name = $2 AND version = $3 AND revision = $4"#,
+      &[&scope, &name, &version, &revision],
+    )
+    .execute(&self.pool)
+    .await?;
+    Ok(())
   }
 
   #[instrument(name = "Database::list_missing_npm_tarballs", skip(self), err)]
