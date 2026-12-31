@@ -1,4 +1,5 @@
 // Copyright 2024 the JSR authors. All rights reserved. MIT license.
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::collections::HashSet;
 
@@ -13,6 +14,10 @@ use shared::FallbackRegistryUrl;
 use shared::NpmUrl;
 use shared::RegistryUrl;
 use shared::db::Database;
+use shared::emails;
+use shared::emails::EmailArgs;
+use shared::emails::EmailQueue;
+use shared::emails::EmailSender;
 use shared::external::algolia::AlgoliaClient;
 use shared::external::cloudflare::CachePurge;
 use shared::ids::PackagePath;
@@ -88,6 +93,8 @@ pub async fn publish_handler(mut req: Request<Body>) -> TaskResult<()> {
   let fallback_registry_url =
     req.data::<FallbackRegistryUrl>().unwrap().0.clone();
   let cache_purge = req.data::<CachePurge>().unwrap().clone();
+  let email_sender = req.data::<Option<EmailSender>>().unwrap().as_ref();
+  let email_queue = req.data::<EmailQueue>().unwrap();
 
   publish_task(
     publishing_task_id,
@@ -100,6 +107,7 @@ pub async fn publish_handler(mut req: Request<Body>) -> TaskResult<()> {
     db,
     algolia_client,
     cache_purge,
+    email_sender.map(|sender| (sender, email_queue)),
   )
   .await?;
 
@@ -116,7 +124,8 @@ pub async fn publish_handler(mut req: Request<Body>) -> TaskResult<()> {
     registry_url,
     fallback_registry_url,
     algolia_client,
-    cache_purge
+    cache_purge,
+    emails
   ),
   err
 )]
@@ -131,6 +140,7 @@ pub async fn publish_task(
   db: Database,
   algolia_client: Option<AlgoliaClient>,
   cache_purge: CachePurge,
+  emails: Option<(&EmailSender, &EmailQueue)>,
 ) -> Result<(), TaskError> {
   let (mut publishing_task, _) = db
     .get_publishing_task(publish_id)
@@ -220,6 +230,18 @@ pub async fn publish_task(
             None,
           )
           .await?;
+        if let Some((email_sender, email_queue)) = emails
+          && let Err(err) = notify_scope_members(
+            &db,
+            email_sender,
+            email_queue,
+            &registry_url,
+            &publishing_task,
+          )
+          .await
+        {
+          error!("failed to queue publish notification emails: {:?}", err);
+        }
       }
       PublishingTaskStatus::Failure => return Ok(()),
       PublishingTaskStatus::Success => {
@@ -243,6 +265,51 @@ pub async fn publish_task(
       }
     }
   }
+}
+
+async fn notify_scope_members(
+  db: &Database,
+  email_sender: &EmailSender,
+  email_queue: &EmailQueue,
+  registry_url: &Url,
+  publishing_task: &PublishingTask,
+) -> Result<(), anyhow::Error> {
+  let recipients = db
+    .list_publish_notification_recipients(&publishing_task.package_scope)
+    .await?;
+  if recipients.is_empty() {
+    return Ok(());
+  }
+  let publisher = match publishing_task.user_id {
+    Some(user_id) => db.get_user_public(user_id).await?.map(|user| user.name),
+    None => None,
+  };
+  let version = publishing_task.package_version.to_string();
+  for recipient in recipients {
+    let args = EmailArgs::PackagePublished {
+      name: Cow::Borrowed(&recipient.name),
+      scope: Cow::Borrowed(&publishing_task.package_scope),
+      package: Cow::Borrowed(&publishing_task.package_name),
+      version: Cow::Borrowed(&version),
+      publisher: publisher.as_deref().map(Cow::Borrowed),
+      registry_url: Cow::Borrowed(registry_url.as_str()),
+      registry_name: Cow::Borrowed(&email_sender.from_name),
+      support_email: Cow::Borrowed(&email_sender.from),
+    };
+    if let Err(err) = emails::enqueue(
+      db,
+      email_sender,
+      email_queue,
+      recipient.email,
+      args,
+      None,
+    )
+    .await
+    {
+      error!("failed to queue publish notification email: {:?}", err);
+    }
+  }
+  Ok(())
 }
 
 // `algolia_client` is unused while symbol indexing is
@@ -774,6 +841,7 @@ mod tests {
         t.db(),
         None,
         CachePurge(None),
+        None,
       )
     };
     run(0).await.unwrap_err();
@@ -811,6 +879,7 @@ mod tests {
       t.db(),
       None,
       CachePurge(None),
+      None,
     )
     .await
     .unwrap();
@@ -848,6 +917,7 @@ mod tests {
       t.db(),
       None,
       CachePurge(None),
+      None,
     )
     .await
     .unwrap();
@@ -970,6 +1040,7 @@ mod tests {
       t.db(),
       None,
       CachePurge(None),
+      None,
     )
     .await
     .unwrap();

@@ -6,11 +6,17 @@ import { define } from "../../util.ts";
 import { TicketModal } from "../../islands/TicketModal.tsx";
 import { DeleteAccount } from "./(_islands)/DeleteAccount.tsx";
 import { assertOk, path } from "../../utils/api.ts";
-import type { Scope, ScopeMember } from "../../utils/api_types.ts";
+import type {
+  NotificationSettings,
+  Scope,
+  ScopeMember,
+} from "../../utils/api_types.ts";
+import { Table, TableData, TableRow } from "../../components/Table.tsx";
 import { asset } from "fresh/runtime";
 
 export default define.page<typeof handler>(function AccountInvitesPage({
   data,
+  url,
 }) {
   // @ts-ignore this is possible, typescript just doesnt like it.
   const connectionsCount = !!data.user.githubId + !!data.user.gitlabId;
@@ -94,6 +100,91 @@ export default define.page<typeof handler>(function AccountInvitesPage({
           </div>
         </div>
         <div>
+          <h2 class="text-xl mb-2 font-bold">Email notifications</h2>
+          <p class="mt-2 text-secondary max-w-xl">
+            Get an email whenever a new version of a package is published to a
+            scope you are a member of.
+          </p>
+          <form method="POST" class="mt-4">
+            <input
+              type="hidden"
+              name="value"
+              value={String(!data.notifications.publishNotifications)}
+            />
+            <button
+              type="submit"
+              name="action"
+              value="publishNotifications"
+              class={data.notifications.publishNotifications
+                ? "button-danger"
+                : "button-primary"}
+            >
+              {data.notifications.publishNotifications ? "Disable" : "Enable"}
+              {" "}
+              for all scopes
+            </button>
+          </form>
+          {data.notifications.publishNotifications
+            ? data.notifications.scopes.length > 0 && (
+              <Table
+                class="mt-6 max-w-xl"
+                columns={[
+                  { title: "Scope", class: "w-auto" },
+                  { title: "Notifications", class: "w-auto" },
+                  { title: "", class: "w-0" },
+                ]}
+                currentUrl={url}
+              >
+                {data.notifications.scopes.map((scope) => (
+                  <TableRow key={scope.scope}>
+                    <TableData>
+                      <a
+                        class="text-jsr-cyan-700 hover:text-blue-400 hover:underline"
+                        href={`/@${scope.scope}`}
+                      >
+                        @{scope.scope}
+                      </a>
+                    </TableData>
+                    <TableData>
+                      {scope.publishNotifications ? "On" : "Off"}
+                    </TableData>
+                    <TableData>
+                      <form method="POST">
+                        <input type="hidden" name="scope" value={scope.scope} />
+                        <input
+                          type="hidden"
+                          name="value"
+                          value={String(!scope.publishNotifications)}
+                        />
+                        <button
+                          type="submit"
+                          name="action"
+                          value="scopePublishNotifications"
+                          class={`py-1 px-4 ${
+                            scope.publishNotifications
+                              ? "button-danger"
+                              : "button-primary"
+                          }`}
+                          title={`${
+                            scope.publishNotifications ? "Disable" : "Enable"
+                          } notifications for @${scope.scope}`}
+                        >
+                          {scope.publishNotifications ? "Disable" : "Enable"}
+                        </button>
+                      </form>
+                    </TableData>
+                  </TableRow>
+                ))}
+              </Table>
+            )
+            : (
+              <p class="mt-4 text-secondary max-w-xl">
+                Notifications are off for all scopes, including ones you join
+                later.
+              </p>
+            )}
+        </div>
+        <div>
           <h2 class="text-xl mb-2 font-bold">Delete account</h2>
           {data.user.deletionHold
             ? (
@@ -159,13 +250,15 @@ function Connection(
 
 export const handler = define.handlers({
   async GET(ctx) {
-    const [currentUser, scopesResp] = await Promise.all([
+    const [currentUser, scopesResp, notificationsResp] = await Promise.all([
       ctx.state.userPromise,
       ctx.state.api.get<Scope[]>(path`/user/scopes`),
+      ctx.state.api.get<NotificationSettings>(path`/user/notifications`),
     ]);
     if (currentUser instanceof Response) return currentUser;
     if (!currentUser) throw new HttpError(404, "No signed in user found.");
     assertOk(scopesResp);
+    assertOk(notificationsResp);
 
     const memberResponses = await Promise.all(
       scopesResp.data.map((s) =>
@@ -183,7 +276,30 @@ export const handler = define.handlers({
       data: {
         user: currentUser,
         scopes,
+        notifications: notificationsResp.data,
       },
     };
+  },
+  async POST(ctx) {
+    const form = await ctx.req.formData();
+    const action = String(form.get("action"));
+    const publishNotifications = form.get("value") === "true";
+    let res;
+    if (action === "publishNotifications") {
+      res = await ctx.state.api.patch<NotificationSettings>(
+        path`/user/notifications`,
+        { publishNotifications },
+      );
+    } else if (action === "scopePublishNotifications") {
+      const scope = String(form.get("scope"));
+      res = await ctx.state.api.patch<NotificationSettings>(
+        path`/user/notifications/${scope}`,
+        { publishNotifications },
+      );
+    } else {
+      throw new Error("Invalid action " + action);
+    }
+    assertOk(res);
+    return ctx.redirect("/account/settings", 303);
   },
 });

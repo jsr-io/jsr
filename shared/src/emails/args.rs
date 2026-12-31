@@ -24,6 +24,8 @@ const SUPPORT_TICKET_AUTO_REPLY_TXT: &str = "support_ticket_auto_reply.txt";
 const SUPPORT_TICKET_AUTO_REPLY_HTML: &str = "support_ticket_auto_reply.html";
 const SUPPORT_TICKET_OUTREACH_TXT: &str = "support_ticket_outreach.txt";
 const SUPPORT_TICKET_OUTREACH_HTML: &str = "support_ticket_outreach.html";
+const PACKAGE_PUBLISHED_TXT: &str = "package_published.txt";
+const PACKAGE_PUBLISHED_HTML: &str = "package_published.html";
 
 #[derive(Debug, Serialize)]
 #[serde(untagged)]
@@ -90,6 +92,16 @@ pub enum EmailArgs<'a> {
     registry_name: Cow<'a, str>,
     support_email: Cow<'a, str>,
   },
+  PackagePublished {
+    name: Cow<'a, str>,
+    scope: Cow<'a, ScopeName>,
+    package: Cow<'a, str>,
+    version: Cow<'a, str>,
+    publisher: Option<Cow<'a, str>>,
+    registry_url: Cow<'a, str>,
+    registry_name: Cow<'a, str>,
+    support_email: Cow<'a, str>,
+  },
 }
 
 impl EmailArgs<'_> {
@@ -101,6 +113,7 @@ impl EmailArgs<'_> {
       EmailArgs::SupportTicketMessage { .. } => SUPPORT_TICKET_MESSAGE_TXT,
       EmailArgs::SupportTicketAutoReply { .. } => SUPPORT_TICKET_AUTO_REPLY_TXT,
       EmailArgs::SupportTicketOutreach { .. } => SUPPORT_TICKET_OUTREACH_TXT,
+      EmailArgs::PackagePublished { .. } => PACKAGE_PUBLISHED_TXT,
     }
   }
 
@@ -114,6 +127,7 @@ impl EmailArgs<'_> {
         SUPPORT_TICKET_AUTO_REPLY_HTML
       }
       EmailArgs::SupportTicketOutreach { .. } => SUPPORT_TICKET_OUTREACH_HTML,
+      EmailArgs::PackagePublished { .. } => PACKAGE_PUBLISHED_HTML,
     }
   }
 }
@@ -169,6 +183,15 @@ impl Email for EmailArgs<'_> {
         ..
       } => {
         format!("[{ticket_number}] {}", subject.trim())
+      }
+      EmailArgs::PackagePublished {
+        scope,
+        package,
+        version,
+        registry_name,
+        ..
+      } => {
+        format!("@{scope}/{package}@{version} was published on {registry_name}")
       }
     }
   }
@@ -255,6 +278,14 @@ fn init_handlebars()
     SUPPORT_TICKET_OUTREACH_HTML,
     include_str!("./templates/support_ticket_outreach.html.hbs"),
   )?;
+  t.register_template_string(
+    PACKAGE_PUBLISHED_TXT,
+    include_str!("./templates/package_published.txt.hbs"),
+  )?;
+  t.register_template_string(
+    PACKAGE_PUBLISHED_HTML,
+    include_str!("./templates/package_published.html.hbs"),
+  )?;
 
   t.set_strict_mode(true);
 
@@ -292,5 +323,27 @@ mod tests {
       message(None).subject(),
       "[TICKET-20261002-78109] Support request"
     );
+  }
+
+  #[test]
+  fn package_published_renders() {
+    let scope = ScopeName::try_from("std").unwrap();
+    for publisher in [Some("Ada"), None] {
+      let args = EmailArgs::PackagePublished {
+        name: Cow::Borrowed("Grace"),
+        scope: Cow::Borrowed(&scope),
+        package: Cow::Borrowed("path"),
+        version: Cow::Borrowed("1.2.3"),
+        publisher: publisher.map(Cow::Borrowed),
+        registry_url: Cow::Borrowed("https://jsr.io/"),
+        registry_name: Cow::Borrowed("JSR"),
+        support_email: Cow::Borrowed("help@jsr.io"),
+      };
+      assert_eq!(args.subject(), "@std/path@1.2.3 was published on JSR");
+      let content = args.render().unwrap();
+      assert!(content.text.contains("https://jsr.io/@std/path@1.2.3"));
+      assert!(content.html.contains("https://jsr.io/account/settings"));
+      assert_eq!(content.text.contains("by Ada"), publisher.is_some());
+    }
   }
 }
