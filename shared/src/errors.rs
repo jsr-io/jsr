@@ -36,7 +36,7 @@ crate::errors!(
 
 impl From<anyhow::Error> for SharedError {
   fn from(error: anyhow::Error) -> SharedError {
-    eprintln!("internal server error: {:?}", error);
+    tracing::error!("internal server error: {:?}", error);
     SharedError::InternalServerError
   }
 }

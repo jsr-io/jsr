@@ -978,3 +978,76 @@ pub async fn to_web_response(
   let body = js_sys::Uint8Array::from(bytes.as_ref());
   web_sys::Response::new_with_opt_buffer_source_and_init(Some(&body), &init)
 }
+
+#[wasm_bindgen::prelude::wasm_bindgen]
+extern "C" {
+  #[wasm_bindgen(js_namespace = console, js_name = log)]
+  fn console_log(message: &str);
+  #[wasm_bindgen(js_namespace = console, js_name = warn)]
+  fn console_warn(message: &str);
+  #[wasm_bindgen(js_namespace = console, js_name = error)]
+  fn console_error(message: &str);
+}
+
+#[derive(Clone, Copy)]
+enum ConsoleLevel {
+  Log,
+  Warn,
+  Error,
+}
+
+pub struct ConsoleWriter {
+  level: ConsoleLevel,
+  buf: Vec<u8>,
+}
+
+impl io::Write for ConsoleWriter {
+  fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+    self.buf.extend_from_slice(buf);
+    Ok(buf.len())
+  }
+
+  fn flush(&mut self) -> io::Result<()> {
+    Ok(())
+  }
+}
+
+impl Drop for ConsoleWriter {
+  fn drop(&mut self) {
+    let message = String::from_utf8_lossy(&self.buf);
+    let message = message.trim_end_matches('\n');
+    if message.is_empty() {
+      return;
+    }
+    match self.level {
+      ConsoleLevel::Log => console_log(message),
+      ConsoleLevel::Warn => console_warn(message),
+      ConsoleLevel::Error => console_error(message),
+    }
+  }
+}
+
+pub struct MakeConsoleWriter;
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for MakeConsoleWriter {
+  type Writer = ConsoleWriter;
+
+  fn make_writer(&'a self) -> Self::Writer {
+    ConsoleWriter {
+      level: ConsoleLevel::Log,
+      buf: Vec::new(),
+    }
+  }
+
+  fn make_writer_for(&'a self, meta: &tracing::Metadata<'_>) -> Self::Writer {
+    let level = match *meta.level() {
+      tracing::Level::ERROR => ConsoleLevel::Error,
+      tracing::Level::WARN => ConsoleLevel::Warn,
+      _ => ConsoleLevel::Log,
+    };
+    ConsoleWriter {
+      level,
+      buf: Vec::new(),
+    }
+  }
+}
