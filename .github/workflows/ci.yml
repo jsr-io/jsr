@@ -73,10 +73,18 @@ jobs:
         run: deno task build
         working-directory: lb
 
-  api-wasm:
+  worker-wasm:
+    name: ${{ matrix.dir }}-wasm
     runs-on: ubuntu-22.04
     permissions:
       contents: read
+    strategy:
+      matrix:
+        include:
+          - dir: api
+            package: registry_api
+          - dir: tasks
+            package: registry_api_tasks
     steps:
       - name: Clone repository
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -89,49 +97,66 @@ jobs:
 
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
-          key: emscripten
+          key: emscripten-${{ matrix.dir }}
           cache-directories: ~/.cache/worker-build
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - uses: taiki-e/cache-cargo-install-action@9ee83daaa7b96a6fab930949ecf1122bba04a389 # v3.0.8
         with:
           tool: worker-build@0.9.0
 
-      - name: Build API Cloudflare Worker
+      - name: Build Cloudflare Worker
         run: ../tools/build-worker.sh
-        working-directory: api
-
-      - name: Build tasks Cloudflare Worker
-        run: ../tools/build-worker.sh
-        working-directory: tasks
+        working-directory: ${{ matrix.dir }}
 
       - name: Lint
         run: |
           cache=~/.cache/worker-build
           export PATH="$(echo $cache/emsdk-*/upstream/emscripten):$PATH"
           export EM_CONFIG="$(echo $cache/emscripten-*.config)"
-          cargo clippy -p registry_api -p registry_api_tasks --target wasm32-unknown-emscripten -- -D warnings
+          cargo clippy -p ${{ matrix.package }} --target wasm32-unknown-emscripten -- -D warnings
 
-      - name: Install Deno
-        uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed # v2.0.5
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ matrix.dir }}-wasm
+          path: |
+            ${{ matrix.dir }}/build/index.js
+            ${{ matrix.dir }}/build/index_bg.wasm
+
+  worker-smoke:
+    runs-on: ubuntu-22.04
+    needs: [worker-wasm]
+    permissions:
+      contents: read
+    steps:
+      - name: Clone repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
 
       - name: Setup postgres for the smoke test
         run: docker compose up -d postgres
 
-      - name: Smoke test
-        run: deno task smoke:worker
+      - name: Install Deno
+        uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed # v2.0.5
 
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - name: Download API Cloudflare Worker
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: api-wasm
-          path: |
-            api/build/index.js
-            api/build/index_bg.wasm
-            tasks/build/index.js
-            tasks/build/index_bg.wasm
+          path: api/build
+
+      - name: Download tasks Cloudflare Worker
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: tasks-wasm
+          path: tasks/build
+
+      - name: Smoke test
+        run: deno task smoke:worker
+        env:
+          JSR_WORKER_PREBUILT: "1"
 
   check:
     runs-on: ubuntu-22.04
-    if: github.event_name != 'push'
     steps:
       - name: Clone repository
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -142,6 +167,8 @@ jobs:
         uses: dsherret/rust-toolchain-file@3551321aa44dd44a0393eb3b6bdfbc5d25ecf621 # v1
 
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Format
         run: cargo fmt --all -- --check
@@ -151,7 +178,6 @@ jobs:
 
   test:
     runs-on: ubuntu-22.04
-    if: github.event_name != 'push'
     steps:
       - name: Clone repository
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -162,6 +188,8 @@ jobs:
         uses: dsherret/rust-toolchain-file@3551321aa44dd44a0393eb3b6bdfbc5d25ecf621 # v1
 
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Setup postgres for tests
         run: docker compose up -d
@@ -187,6 +215,7 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           key: release
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Build
         run: cargo build --release -p registry_api
@@ -201,7 +230,7 @@ jobs:
     if: github.event_name == 'merge_group' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'test-on-staging'))
     runs-on: ubuntu-24.04
     timeout-minutes: 60
-    needs: [api-wasm, api-setup]
+    needs: [worker-smoke, api-setup]
     environment:
       name: staging
       url: https://deno-registry-staging.net
@@ -238,10 +267,17 @@ jobs:
         run: deno task build
         working-directory: frontend
 
-      - name: Download API and tasks Cloudflare Workers
+      - name: Download API Cloudflare Worker
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: api-wasm
+          path: api/build
+
+      - name: Download tasks Cloudflare Worker
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: tasks-wasm
+          path: tasks/build
 
       - name: Download API setup binary
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
@@ -277,6 +313,33 @@ jobs:
         run: deno task e2e:staging
         env:
           JSR_E2E_BYPASS_TOKEN: ${{ secrets.E2E_BYPASS_TOKEN }}
+
+      - name: Reindex algolia docs search
+        env:
+          ALGOLIA_APP_ID: ${{ vars.ALGOLIA_APP_ID }}
+          ALGOLIA_WRITE_API_KEY: ${{ secrets.ALGOLIA_ADMIN_API_KEY }}
+          ALGOLIA_DOCS_INDEX: staging_docs
+        run: deno task tools:algolia:docs_reindex
+
+  # Not a required check, so merges don't wait on it.
+  staging-perf:
+    if: github.event_name == 'merge_group' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'test-on-staging'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    needs: [staging]
+    environment:
+      name: staging
+      url: https://deno-registry-staging.net
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: write
+    steps:
+      - name: Clone repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+
+      - name: Install Deno
+        uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed # v2.0.5
 
       - name: Run perf harness
         continue-on-error: true
@@ -330,18 +393,11 @@ jobs:
             gh api -X POST "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" -F body=@perf-comment.md > /dev/null
           fi
 
-      - name: Reindex algolia docs search
-        env:
-          ALGOLIA_APP_ID: ${{ vars.ALGOLIA_APP_ID }}
-          ALGOLIA_WRITE_API_KEY: ${{ secrets.ALGOLIA_ADMIN_API_KEY }}
-          ALGOLIA_DOCS_INDEX: staging_docs
-        run: deno task tools:algolia:docs_reindex
-
   prod:
     if: github.event_name == 'push' || github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
-    needs: [api-wasm, api-setup]
+    needs: [worker-smoke, api-setup]
     environment:
       name: prod
       url: https://jsr.io
@@ -376,10 +432,17 @@ jobs:
         run: deno task build
         working-directory: frontend
 
-      - name: Download API and tasks Cloudflare Workers
+      - name: Download API Cloudflare Worker
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: api-wasm
+          path: api/build
+
+      - name: Download tasks Cloudflare Worker
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: tasks-wasm
+          path: tasks/build
 
       - name: Download API setup binary
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0

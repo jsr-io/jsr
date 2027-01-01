@@ -424,7 +424,7 @@ stack locally:
 3. **Workers** — the LB, API and tasks Workers in one `wrangler dev` session,
    configured by their `wrangler.toml` files, with local R2 buckets, queues and
    a Hyperdrive binding to the local database. The API and tasks Workers are
-   built with a faster, unoptimized profile (`JSR_WORKER_DEV_BUILD=1`).
+   built with the same release settings as production.
 4. **Frontend** — the Fresh dev server, which the LB forwards page requests to
 
 Local hostnames (`jsr.test`, `api.jsr.test`, `npm.jsr.test`) are configured in
