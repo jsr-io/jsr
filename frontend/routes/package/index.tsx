@@ -8,6 +8,9 @@ import { DocsView } from "./(_components)/Docs.tsx";
 import { scopeIAM } from "../../utils/iam.ts";
 import type { PublishingTask } from "../../utils/api_types.ts";
 import { path } from "../../utils/api.ts";
+import { describePublishApproval } from "../../components/PublishApprovalFields.tsx";
+import TbClockHour3 from "tb-icons/TbClockHour3";
+import twas from "twas";
 
 const FRONTEND_ROOT = process.env.FRONTEND_ROOT ?? "http://jsr.test";
 
@@ -18,6 +21,9 @@ export default define.page<typeof handler>(function PackagePage(
 
   return (
     <div>
+      {data.stagedTasks.length > 0 && (
+        <AwaitingApproval tasks={data.stagedTasks} />
+      )}
       <PackageHeader
         package={data.package}
         selectedVersion={data.selectedVersion ?? undefined}
@@ -34,10 +40,6 @@ export default define.page<typeof handler>(function PackagePage(
         params={params as unknown as Params}
         latestVersion={data.package.latestVersion}
       />
-
-      {data.stagedTasks.length > 0 && (
-        <AwaitingApproval tasks={data.stagedTasks} />
-      )}
 
       {data.docs && data.selectedVersion
         ? (
@@ -77,22 +79,40 @@ export default define.page<typeof handler>(function PackagePage(
 
 function AwaitingApproval({ tasks }: { tasks: PublishingTask[] }) {
   return (
-    <div class="mt-6 rounded border-2 border-orange-200 dark:border-orange-900 bg-orange-50 dark:bg-orange-950 py-2 px-3">
-      <p class="font-semibold">Awaiting approval</p>
-      <ul class="mt-1">
-        {tasks.map((task) => (
-          <li key={task.id}>
-            <a class="link" href={`/status/${task.id}`}>
-              {task.packageVersion}
-            </a>
-            {task.user && (
-              <span class="text-secondary">
-                {` published by ${task.user.name}`}
+    <div class="mb-6 border border-jsr-yellow-500 dark:border-jsr-yellow-700 bg-jsr-yellow-50 dark:bg-jsr-yellow-900/30 rounded divide-y divide-jsr-yellow-200 dark:divide-jsr-yellow-800 dark:text-gray-200">
+      {tasks.map((task) => (
+        <div
+          key={task.id}
+          class="flex items-center justify-between max-md:flex-col gap-4 md:gap-2 py-3 px-4"
+        >
+          <div class="text-sm md:text-base flex items-center gap-4 md:gap-2">
+            <TbClockHour3
+              class="text-jsr-yellow-500 flex-none"
+              aria-hidden="true"
+            />
+            <span>
+              <span class="font-medium">
+                Version {task.packageVersion} is waiting for approval
+                {task.approvalPolicy &&
+                  ` from ${describePublishApproval(task.approvalPolicy)}`}.
               </span>
-            )}
-          </li>
-        ))}
-      </ul>
+              {task.user && (
+                <span class="text-secondary">
+                  {` Uploaded by ${task.user.name} ${
+                    twas(new Date(task.createdAt).getTime())
+                  }.`}
+                </span>
+              )}
+            </span>
+          </div>
+          <a
+            class="max-md:w-full max-md:text-center button-sm button-primary whitespace-nowrap"
+            href={`/status/${task.id}`}
+          >
+            Review
+          </a>
+        </div>
+      ))}
     </div>
   );
 }

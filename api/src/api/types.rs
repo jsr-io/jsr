@@ -784,6 +784,14 @@ pub struct ApiSourceLink {
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ApiStagedSource {
+  pub comrak_css: Cow<'static, str>,
+  pub script: Cow<'static, str>,
+  pub source: ApiSource,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ApiPackageVersionSource {
   pub version: ApiPackageVersion,
   pub comrak_css: Cow<'static, str>,

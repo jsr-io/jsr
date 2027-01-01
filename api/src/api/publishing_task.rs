@@ -16,10 +16,13 @@ use shared::emails;
 use shared::emails::EmailArgs;
 use shared::emails::EmailQueue;
 use shared::emails::EmailSender;
+use shared::errors::SharedError;
+use shared::ids::PackagePath;
 use shared::models::PublishApprovers;
 use shared::models::PublishDecision;
 use shared::models::PublishingTask;
 use shared::models::PublishingTaskStatus;
+use shared::s3::Buckets;
 use tracing::Instrument;
 use tracing::Span;
 use tracing::error;
@@ -38,6 +41,8 @@ use super::ApiPublishApproval;
 use super::ApiPublishApprovals;
 use super::ApiPublishDecisionRequest;
 use super::ApiPublishingTask;
+use super::ApiSource;
+use super::ApiStagedSource;
 
 pub const CLIENT_FEATURES_HEADER: &str = "x-jsr-client-features";
 
@@ -66,6 +71,12 @@ pub fn publishing_task_router() -> Router {
     .route(
       "/{publishing_task_id}/approval",
       post(util::auth(util::json(decide_handler))),
+    )
+    .route(
+      "/{publishing_task_id}/approval/source",
+      get(util::no_store(util::auth(util::json(
+        get_staged_source_handler,
+      )))),
     )
     .route(
       "/{publishing_task_id}/discard",
@@ -199,6 +210,99 @@ pub async fn get_approval_handler(
     has_provenance,
     can_decide,
     can_discard,
+  })
+}
+
+#[instrument(
+  name = "GET /api/publishing_tasks/:publishing_task_id/approval/source",
+  skip(req),
+  fields(publishing_task_id, path)
+)]
+pub async fn get_staged_source_handler(
+  req: Request<Body>,
+) -> ApiResult<ApiStagedSource> {
+  let publishing_task_id = req.param_uuid("publishing_task_id")?;
+  let path = req.query("path").cloned().unwrap_or("/".to_string());
+  Span::current()
+    .record("publishing_task_id", field::display(&publishing_task_id));
+  Span::current().record("path", field::display(&path));
+
+  let db = req.data::<Database>().unwrap();
+  let buckets = req.data::<Buckets>().unwrap();
+
+  let (task, _) = db
+    .get_publishing_task(publishing_task_id)
+    .await?
+    .ok_or(ApiError::PublishNotFound)?;
+  req
+    .iam()
+    .check_scope_write_access(&task.package_scope)
+    .await?;
+
+  let staged = db
+    .get_staged_version(task.id)
+    .await?
+    .ok_or(ApiError::PackagePathNotFound)?;
+
+  let path_buf = std::path::PathBuf::from(&path);
+  let source = if staged.files.iter().any(|file| *file.path == *path) {
+    let package_path = PackagePath::try_from(path.as_str()).map_err(|err| {
+      let msg = format!("failed to parse path parameter 'path': {err}").into();
+      SharedError::MalformedRequest { msg }
+    })?;
+    let file = buckets
+      .modules_bucket
+      .download(
+        shared::s3_paths::file_path(
+          &task.package_scope,
+          &task.package_name,
+          &task.package_version,
+          &package_path,
+        )
+        .into(),
+      )
+      .await?
+      .ok_or(ApiError::PackagePathNotFound)?;
+    let (size, text, truncated) = super::package::source_text(&file);
+    let rendered = if super::package::is_markdown(&path_buf) {
+      let repo = db
+        .get_package(&task.package_scope, &task.package_name)
+        .await?
+        .and_then(|(_, repo, _)| repo);
+      text.and_then(|md| {
+        crate::docs::render_markdown_file(
+          md,
+          &task.package_scope,
+          &task.package_name,
+          &task.package_version,
+          repo,
+          &path,
+        )
+      })
+    } else {
+      None
+    };
+    ApiSource::File {
+      size,
+      content: text.map(str::to_owned),
+      links: Vec::new(),
+      rendered,
+      truncated,
+    }
+  } else {
+    super::package::source_dir(
+      staged
+        .files
+        .iter()
+        .map(|file| (&*file.path, file.size as usize)),
+      &path_buf,
+    )?
+  };
+
+  Ok(ApiStagedSource {
+    comrak_css: Cow::Borrowed(deno_doc::html::comrak::COMRAK_STYLESHEET),
+    script: Cow::Borrowed(deno_doc::html::SCRIPT_JS),
+    source,
   })
 }
 
@@ -397,6 +501,8 @@ async fn after_decision(
 
 #[cfg(test)]
 mod tests {
+  use crate::api::ApiSource;
+  use crate::api::ApiStagedSource;
   use crate::util::test::ApiResultExt;
   use crate::util::test::TestSetup;
   use hyper::StatusCode;
@@ -777,6 +883,37 @@ mod tests {
       .unwrap();
     let task: ApiPublishingTask = resp.expect_ok().await;
     assert_eq!(task.status, ApiPublishingTaskStatus::Rejected);
+  }
+
+  #[tokio::test]
+  async fn staged_source_lists_files() {
+    let mut t = setup(1, PublishApprovers::Admins).await;
+    let id = staged_task(&t, "1.0.0").await;
+
+    let mut resp = t
+      .http()
+      .get(format!("/api/publishing_tasks/{id}/approval/source"))
+      .call()
+      .await
+      .unwrap();
+    let source: ApiStagedSource = resp.expect_ok().await;
+    let ApiSource::Dir { entries } = source.source else {
+      panic!("expected a directory listing");
+    };
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].name, "mod.ts");
+
+    let mut resp = t
+      .http()
+      .get(format!(
+        "/api/publishing_tasks/{id}/approval/source?path=/nope"
+      ))
+      .call()
+      .await
+      .unwrap();
+    resp
+      .expect_err_code(StatusCode::NOT_FOUND, "packagePathNotFound")
+      .await;
   }
 
   #[tokio::test]

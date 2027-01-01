@@ -2267,6 +2267,50 @@ paths:
               schema:
                 $ref: "#/components/schemas/Error"
 
+  /publishing_tasks/{id}/approval/source:
+    get:
+      summary: Get staged version source
+      description: Returns the source of a file or a directory listing for a version that was staged for approval. Available to scope members.
+      operationId: getStagedPublishingTaskSource
+      parameters:
+        - name: id
+          in: path
+          description: The ID of the publishing task
+          required: true
+          schema:
+            type: string
+        - name: path
+          in: query
+          description: The file path to retrieve. Defaults to "/" (root directory listing).
+          required: false
+          schema:
+            type: string
+            default: /
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  comrakCss:
+                    type: string
+                  script:
+                    type: string
+                  source:
+                    $ref: "#/components/schemas/Source"
+                required:
+                  - comrakCss
+                  - script
+                  - source
+        "404":
+          description: Path not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
   /publishing_tasks/{id}/discard:
     post:
       summary: Discard a staged version

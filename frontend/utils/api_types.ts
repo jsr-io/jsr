@@ -272,6 +272,12 @@ export interface PackageVersionSource {
   source: SourceDir | SourceFile;
 }
 
+export interface StagedSource {
+  comrakCss: string;
+  script: string;
+  source: SourceDir | SourceFile;
+}
+
 export interface Authorization {
   code: string;
   permissions: Permission[] | null;
