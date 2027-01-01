@@ -6,11 +6,11 @@
   "licenseId": "BSD-Systemics",
   "crossRef": [
     {
-      "match": "true",
+      "match": "N/A",
       "url": "https://metacpan.org/release/DPARIS/Crypt-DES-2.07/source/COPYRIGHT",
       "isValid": true,
-      "isLive": true,
-      "timestamp": "2026-11-25T23:40:14Z",
+      "isLive": false,
+      "timestamp": "2026-12-27T19:29:23Z",
       "isWayBackLink": false,
       "order": 0
     }

@@ -7,22 +7,22 @@
   "licenseId": "Zlib",
   "crossRef": [
     {
-      "match": "N/A",
-      "url": "https://opensource.org/license/Zlib",
-      "isValid": true,
-      "isLive": true,
-      "timestamp": "2026-11-25T23:39:43Z",
-      "isWayBackLink": false,
-      "order": 1
-    },
-    {
       "match": "true",
       "url": "http://www.zlib.net/zlib_license.html",
       "isValid": true,
       "isLive": true,
-      "timestamp": "2026-11-25T23:39:43Z",
+      "timestamp": "2026-12-27T19:29:25Z",
       "isWayBackLink": false,
       "order": 0
+    },
+    {
+      "match": "N/A",
+      "url": "https://opensource.org/license/Zlib",
+      "isValid": true,
+      "isLive": true,
+      "timestamp": "2026-12-27T19:29:25Z",
+      "isWayBackLink": false,
+      "order": 1
     }
   ],
   "seeAlso": [

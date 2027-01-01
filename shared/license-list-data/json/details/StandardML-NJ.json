@@ -9,11 +9,11 @@
   "licenseId": "StandardML-NJ",
   "crossRef": [
     {
-      "match": "N/A",
+      "match": "true",
       "url": "https://www.smlnj.org/license.html",
       "isValid": true,
-      "isLive": false,
-      "timestamp": "2026-11-25T23:41:16Z",
+      "isLive": true,
+      "timestamp": "2026-12-27T19:31:06Z",
       "isWayBackLink": false,
       "order": 0
     }

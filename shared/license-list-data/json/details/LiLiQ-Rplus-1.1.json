@@ -8,31 +8,31 @@
   "licenseId": "LiLiQ-Rplus-1.1",
   "crossRef": [
     {
-      "match": "N/A",
-      "url": "https://www.forge.gouv.qc.ca/participez/licence-logicielle/licence-libre-du-quebec-liliq-en-francais/licence-libre-du-quebec-reciprocite-forte-liliq-r-v1-1/",
+      "match": "false",
+      "url": "https://forge.gouv.qc.ca/licence/liliq-r+/",
       "isValid": true,
-      "isLive": false,
-      "timestamp": "2026-11-25T23:37:34Z",
+      "isLive": true,
+      "timestamp": "2026-12-27T19:30:59Z",
       "isWayBackLink": false,
-      "order": 0
+      "order": 2
     },
     {
       "match": "false",
       "url": "http://opensource.org/license/LiLiQ-Rplus-1.1",
       "isValid": true,
       "isLive": true,
-      "timestamp": "2026-11-25T23:37:34Z",
+      "timestamp": "2026-12-27T19:30:59Z",
       "isWayBackLink": false,
       "order": 1
     },
     {
-      "match": "false",
-      "url": "https://forge.gouv.qc.ca/licence/liliq-r+/",
+      "match": "N/A",
+      "url": "https://www.forge.gouv.qc.ca/participez/licence-logicielle/licence-libre-du-quebec-liliq-en-francais/licence-libre-du-quebec-reciprocite-forte-liliq-r-v1-1/",
       "isValid": true,
-      "isLive": true,
-      "timestamp": "2026-11-25T23:37:35Z",
+      "isLive": false,
+      "timestamp": "2026-12-27T19:31:00Z",
       "isWayBackLink": false,
-      "order": 2
+      "order": 0
     }
   ],
   "seeAlso": [

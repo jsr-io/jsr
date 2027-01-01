@@ -6,11 +6,11 @@
   "licenseId": "dvipdfm",
   "crossRef": [
     {
-      "match": "N/A",
+      "match": "false",
       "url": "https://fedoraproject.org/wiki/Licensing/dvipdfm",
       "isValid": true,
-      "isLive": false,
-      "timestamp": "2026-11-25T23:34:55Z",
+      "isLive": true,
+      "timestamp": "2026-12-27T19:31:31Z",
       "isWayBackLink": false,
       "order": 0
     }

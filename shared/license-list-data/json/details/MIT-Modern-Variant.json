@@ -9,19 +9,10 @@
   "crossRef": [
     {
       "match": "false",
-      "url": "https://fedoraproject.org/wiki/Licensing:MIT#Modern_Variants",
-      "isValid": true,
-      "isLive": true,
-      "timestamp": "2026-11-25T23:32:52Z",
-      "isWayBackLink": false,
-      "order": 0
-    },
-    {
-      "match": "false",
       "url": "https://pirlwww.lpl.arizona.edu/resources/guide/software/PerlTk/Tixlic.html",
       "isValid": true,
       "isLive": true,
-      "timestamp": "2026-11-25T23:32:53Z",
+      "timestamp": "2026-12-27T19:32:39Z",
       "isWayBackLink": false,
       "order": 2
     },
@@ -30,9 +21,18 @@
       "url": "https://ptolemy.berkeley.edu/copyright.htm",
       "isValid": true,
       "isLive": true,
-      "timestamp": "2026-11-25T23:32:53Z",
+      "timestamp": "2026-12-27T19:32:39Z",
       "isWayBackLink": false,
       "order": 1
+    },
+    {
+      "match": "false",
+      "url": "https://fedoraproject.org/wiki/Licensing:MIT#Modern_Variants",
+      "isValid": true,
+      "isLive": true,
+      "timestamp": "2026-12-27T19:32:40Z",
+      "isWayBackLink": false,
+      "order": 0
     }
   ],
   "seeAlso": [

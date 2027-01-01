@@ -9,22 +9,22 @@
   "licenseId": "Apache-1.1",
   "crossRef": [
     {
-      "match": "N/A",
-      "url": "https://opensource.org/license/apache-1.1",
-      "isValid": true,
-      "isLive": true,
-      "timestamp": "2026-11-25T23:35:26Z",
-      "isWayBackLink": false,
-      "order": 1
-    },
-    {
       "match": "false",
       "url": "http://apache.org/licenses/LICENSE-1.1",
       "isValid": true,
       "isLive": true,
-      "timestamp": "2026-11-25T23:35:26Z",
+      "timestamp": "2026-12-27T19:27:51Z",
       "isWayBackLink": false,
       "order": 0
+    },
+    {
+      "match": "N/A",
+      "url": "https://opensource.org/license/apache-1.1",
+      "isValid": true,
+      "isLive": true,
+      "timestamp": "2026-12-27T19:27:52Z",
+      "isWayBackLink": false,
+      "order": 1
     }
   ],
   "seeAlso": [
