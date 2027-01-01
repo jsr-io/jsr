@@ -1734,8 +1734,6 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
       "name" => "packages.name",
       // "repository",
       "is_archived" => "packages.is_archived",
-      "file_size_limit" => "packages.file_size_limit",
-      "total_size_limit" => "packages.total_size_limit",
       "when_featured" => "packages.when_featured",
       "updated_at" => "packages.updated_at",
       "created_at" => "packages.created_at",

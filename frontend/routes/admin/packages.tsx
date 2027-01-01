@@ -27,16 +27,7 @@ export default define.page<typeof handler>(function Packages({ data, url }) {
           { title: "Repository", class: "w-0" },
           { title: "Archived", class: "w-0", fieldName: "is_archived" },
           { title: "Featured", class: "w-0", fieldName: "when_featured" },
-          {
-            title: "File Size Limit",
-            class: "w-0",
-            fieldName: "file_size_limit",
-          },
-          {
-            title: "Total Size Limit",
-            class: "w-0",
-            fieldName: "total_size_limit",
-          },
+          { title: "Size Limits", class: "w-0" },
           {
             title: "Updated",
             class: "w-0",
@@ -101,10 +92,11 @@ export default define.page<typeof handler>(function Packages({ data, url }) {
             >
               {pkg.whenFeatured && twas(new Date(pkg.whenFeatured).getTime())}
             </TableData>
-            <TableData title={`${pkg.quotas.fileSizeLimit} bytes`}>
+            <TableData
+              title={`${pkg.quotas.fileSizeLimit} / ${pkg.quotas.totalSizeLimit} bytes`}
+            >
               {formatSize(pkg.quotas.fileSizeLimit)}
-            </TableData>
-            <TableData title={`${pkg.quotas.totalSizeLimit} bytes`}>
+              {" / "}
               {formatSize(pkg.quotas.totalSizeLimit)}
             </TableData>
             <TableData
