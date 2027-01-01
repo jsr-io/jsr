@@ -73,8 +73,8 @@ pub struct MainRouterOptions {
   registry_metadata_cache: crate::api::RegistryMetadataCache,
   dependent_count_cache: shared::db::DependentCountCache,
   package_downloads_cache: crate::api::PackageDownloadsCache,
-  github_client: auth::github::Oauth2Client,
-  gitlab_client: auth::gitlab::Oauth2Client,
+  github_client: Option<auth::github::Oauth2Client>,
+  gitlab_client: Option<auth::gitlab::Oauth2Client>,
   algolia_client: Option<AlgoliaClient>,
   email_sender: Option<EmailSender>,
   registry_url: Url,
@@ -351,17 +351,19 @@ async fn build_options(
   let turnstile =
     Turnstile(config.turnstile_secret_key.map(TurnstileClient::new));
 
-  let github_client = auth::github::Oauth2Client::new(
-    &config.registry_url,
-    config.github_client_id,
-    config.github_client_secret,
-  );
+  let github_client = config
+    .github_client_id
+    .zip(config.github_client_secret)
+    .map(|(id, secret)| {
+      auth::github::Oauth2Client::new(&config.registry_url, id, secret)
+    });
 
-  let gitlab_client = auth::gitlab::Oauth2Client::new(
-    &config.registry_url,
-    config.gitlab_client_id,
-    config.gitlab_client_secret,
-  );
+  let gitlab_client = config
+    .gitlab_client_id
+    .zip(config.gitlab_client_secret)
+    .map(|(id, secret)| {
+      auth::gitlab::Oauth2Client::new(&config.registry_url, id, secret)
+    });
 
   let algolia_client = if let Some(algolia_app_id) = config.algolia_app_id {
     Some(AlgoliaClient::new(

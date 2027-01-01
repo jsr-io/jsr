@@ -61,19 +61,19 @@ pub struct Config {
 
   #[clap(long = "github_client_id", env = "GITHUB_CLIENT_ID")]
   /// The GitHub Client ID
-  pub github_client_id: String,
+  pub github_client_id: Option<String>,
 
   #[clap(long = "github_client_secret", env = "GITHUB_CLIENT_SECRET")]
   /// The GitHub Client Secret
-  pub github_client_secret: String,
+  pub github_client_secret: Option<String>,
 
   #[clap(long = "gitlab_client_id", env = "GITLAB_CLIENT_ID")]
   /// The GitLab Client ID
-  pub gitlab_client_id: String,
+  pub gitlab_client_id: Option<String>,
 
   #[clap(long = "gitlab_client_secret", env = "GITLAB_CLIENT_SECRET")]
   /// The GitLab Client Secret
-  pub gitlab_client_secret: String,
+  pub gitlab_client_secret: Option<String>,
 
   #[clap(long = "algolia_app_id", env = "ALGOLIA_APP_ID")]
   /// The Algolia application id
