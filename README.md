@@ -86,7 +86,8 @@ making changes to the API.
 
 - Set up `api/.env` file:
   1. Create a GitHub App (https://github.com/settings/apps/new)
-     - Callback URL: "http://jsr.test/login/callback"
+     - Callback URLs: "http://jsr.test/login/callback/github" and
+       "http://jsr.test/connect/callback/github"
      - Check "Request user authorization (OAuth) during installation"
      - Disable "Webhook"
      - Set "Account permissions" > "Email addresses" to "Read-only"
