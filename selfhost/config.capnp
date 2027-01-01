@@ -28,17 +28,8 @@ const config :Workerd.Config = (
           ( name = "index_bg.wasm", wasm = embed "../api/build/index_bg.wasm" ),
         ],
         compatibilityDate = "2026-09-02",
-        compatibilityFlags = ["nodejs_compat"],
-        bindings = [
-          .commonVars0, .commonVars1, .commonVars2, .commonVars3, .commonVars4,
-          .commonVars5, .commonVars6, .commonVars7, .commonVars8, .commonVars9,
-          .commonVars10, .commonVars11, .commonVars12, .commonVars13, .commonVars14,
-          .commonVars15, .commonVars16, .commonVars17, .commonVars18, .commonVars19,
-          .commonVars20,
-          .hyperdrive, .r2Publishing, .r2Modules, .r2Docs, .r2Npm, .r2TicketAttachments,
-          .publishQueue, .emailQueue,
-          ( name = "TASKS", service = "tasks" ),
-        ],
+        bindings = .backendBindings,
+        cacheApiOutbound = "cache",
       )
     ),
 
@@ -49,18 +40,8 @@ const config :Workerd.Config = (
           ( name = "index_bg.wasm", wasm = embed "../tasks/build/index_bg.wasm" ),
         ],
         compatibilityDate = "2026-09-02",
-        compatibilityFlags = ["nodejs_compat"],
-        bindings = [
-          .commonVars0, .commonVars1, .commonVars2, .commonVars3, .commonVars4,
-          .commonVars5, .commonVars6, .commonVars7, .commonVars8, .commonVars9,
-          .commonVars10, .commonVars11, .commonVars12, .commonVars13, .commonVars14,
-          .commonVars15, .commonVars16, .commonVars17, .commonVars18, .commonVars19,
-          .commonVars20,
-          .hyperdrive, .r2Publishing, .r2Modules, .r2Docs, .r2Npm, .r2TicketAttachments,
-          .publishQueue, .emailQueue,
-          ( name = "NPM_TARBALL_BUILD_QUEUE", queue = ( name = "queues", props = ( json = "{\"queue\": \"jsr-npm-tarball-build\"}" ) ) ),
-          ( name = "SELF", service = "tasks" ),
-        ],
+        bindings = .backendBindings,
+        cacheApiOutbound = "cache",
       )
     ),
 
@@ -80,7 +61,14 @@ const config :Workerd.Config = (
           ( name = "NO_COLOR", text = "true" ),
           ( name = "FRONTEND_ROOT", fromEnvironment = "REGISTRY_URL" ),
           ( name = "API_ROOT", fromEnvironment = "API_URL" ),
+          ( name = "ALGOLIA_APP_ID", fromEnvironment = "ALGOLIA_APP_ID" ),
+          ( name = "ALGOLIA_PACKAGES_SEARCH_API_KEY", fromEnvironment = "ALGOLIA_PACKAGES_SEARCH_API_KEY" ),
+          ( name = "ALGOLIA_PACKAGES_INDEX", fromEnvironment = "ALGOLIA_PACKAGES_INDEX" ),
+          ( name = "ALGOLIA_DOCS_SEARCH_API_KEY", fromEnvironment = "ALGOLIA_DOCS_SEARCH_API_KEY" ),
+          ( name = "ALGOLIA_DOCS_INDEX", fromEnvironment = "ALGOLIA_DOCS_INDEX" ),
+          ( name = "TURNSTILE_SITE_KEY", fromEnvironment = "TURNSTILE_SITE_KEY" ),
         ],
+        cacheApiOutbound = "cache",
       )
     ),
     ( name = "frontend-assets",
@@ -98,7 +86,7 @@ const config :Workerd.Config = (
         bindings = [ ( name = "BLOBS", service = "r2-blobs" ) ],
       )
     ),
-    ( name = "r2-blobs", bucket = ( path = "r2", localDisk = "state" ) ),
+    ( name = "r2-blobs", bucket = ( path = "r2", localDisk = "data" ) ),
 
     ( name = "queues",
       worker = (
@@ -107,16 +95,15 @@ const config :Workerd.Config = (
         compatibilityFlags = ["service_binding_extra_handlers"],
         bindings = [
           ( name = "SHARD", durableObjectNamespace = "QueueShard" ),
-          ( name = "CONSUMERS", json = "{\"jsr-publish\": {\"consumer\": \"tasks\", \"maxBatchSize\": 1, \"maxBatchTimeout\": 1, \"maxRetries\": 30}, \"jsr-npm-tarball-build\": {\"consumer\": \"tasks\", \"maxBatchSize\": 1, \"maxBatchTimeout\": 1, \"maxRetries\": 30}, \"jsr-email\": {\"consumer\": \"tasks\", \"maxBatchSize\": 1, \"maxBatchTimeout\": 1, \"maxRetries\": 10}}" ),
+          ( name = "CONSUMERS", json = embed "queues.json" ),
           ( name = "tasks", service = "tasks" ),
         ],
         durableObjectNamespaces = [
           ( className = "QueueShard", uniqueKey = "QueueShard", enableSql = true ),
         ],
-        durableObjectStorage = ( localDisk = "queues-state" ),
+        durableObjectStorage = ( localDisk = "data" ),
       )
     ),
-    ( name = "queues-state", disk = ( path = "data/queues", writable = true ) ),
 
     ( name = "cron",
       worker = (
@@ -125,57 +112,52 @@ const config :Workerd.Config = (
         compatibilityFlags = ["service_binding_extra_handlers"],
         bindings = [
           ( name = "SCHEDULE", durableObjectNamespace = "Schedule" ),
-          ( name = "CRONS", json = "{\"tasks\": [\"*/5 * * * *\", \"*/15 * * * *\", \"15 * * * *\", \"0 0 * * *\", \"0 3 * * *\", \"0 4 * * *\"]}" ),
+          ( name = "CRONS", json = embed "crons.json" ),
           ( name = "tasks", service = "tasks" ),
         ],
         durableObjectNamespaces = [
           ( className = "Schedule", uniqueKey = "Schedule", enableSql = true ),
         ],
-        durableObjectStorage = ( localDisk = "cron-state" ),
+        durableObjectStorage = ( localDisk = "data" ),
       )
     ),
-    ( name = "cron-state", disk = ( path = "data/cron", writable = true ) ),
 
-    ( name = "state", disk = ( path = "data", writable = true ) ),
+    ( name = "data", disk = ( path = "data", writable = true ) ),
     ( name = "cache", cache = ( path = "data/cache" ) ),
-    ( name = "postgres", external = ( address = "127.0.0.1:5433", tcp = () ) ),
+    ( name = "postgres", external = ( address = "127.0.0.1:5432", tcp = () ) ),
   ],
 
   sockets = [ ( name = "http", address = "*:8787", http = (), service = "lb" ) ],
 );
 
-const hyperdrive :Workerd.Worker.Binding = (
-  name = "HYPERDRIVE",
-  hyperdrive = ( designator = "postgres", database = "registry", user = "user", password = "password", scheme = "postgresql" ),
-);
-
-const r2Publishing :Workerd.Worker.Binding = ( name = "R2_publishing", r2Bucket = ( name = "r2", props = ( json = "{\"bucket\": \"publishing\"}" ) ) );
-const r2Modules :Workerd.Worker.Binding = ( name = "R2_modules", r2Bucket = ( name = "r2", props = ( json = "{\"bucket\": \"modules\"}" ) ) );
-const r2Docs :Workerd.Worker.Binding = ( name = "R2_docs", r2Bucket = ( name = "r2", props = ( json = "{\"bucket\": \"docs\"}" ) ) );
-const r2Npm :Workerd.Worker.Binding = ( name = "R2_npm", r2Bucket = ( name = "r2", props = ( json = "{\"bucket\": \"npm\"}" ) ) );
-const r2TicketAttachments :Workerd.Worker.Binding = ( name = "R2_ticket_attachments", r2Bucket = ( name = "r2", props = ( json = "{\"bucket\": \"ticket-attachments\"}" ) ) );
-
-const publishQueue :Workerd.Worker.Binding = ( name = "PUBLISH_QUEUE", queue = ( name = "queues", props = ( json = "{\"queue\": \"jsr-publish\"}" ) ) );
-const emailQueue :Workerd.Worker.Binding = ( name = "EMAIL_QUEUE", queue = ( name = "queues", props = ( json = "{\"queue\": \"jsr-email\"}" ) ) );
-
-const commonVars0 :Workerd.Worker.Binding = ( name = "NO_COLOR", text = "true" );
-const commonVars1 :Workerd.Worker.Binding = ( name = "S3_REGION", text = "auto" );
-const commonVars2 :Workerd.Worker.Binding = ( name = "S3_ENDPOINT", text = "http://unused" );
-const commonVars3 :Workerd.Worker.Binding = ( name = "S3_ACCESS_KEY", text = "unused" );
-const commonVars4 :Workerd.Worker.Binding = ( name = "S3_SECRET_KEY", text = "unused" );
-const commonVars5 :Workerd.Worker.Binding = ( name = "REGISTRY_URL", fromEnvironment = "REGISTRY_URL" );
-const commonVars6 :Workerd.Worker.Binding = ( name = "NPM_URL", fromEnvironment = "NPM_URL" );
-const commonVars7 :Workerd.Worker.Binding = ( name = "GITHUB_CLIENT_ID", fromEnvironment = "GITHUB_CLIENT_ID" );
-const commonVars8 :Workerd.Worker.Binding = ( name = "GITHUB_CLIENT_SECRET", fromEnvironment = "GITHUB_CLIENT_SECRET" );
-const commonVars9 :Workerd.Worker.Binding = ( name = "GITLAB_CLIENT_ID", fromEnvironment = "GITLAB_CLIENT_ID" );
-const commonVars10 :Workerd.Worker.Binding = ( name = "GITLAB_CLIENT_SECRET", fromEnvironment = "GITLAB_CLIENT_SECRET" );
-const commonVars11 :Workerd.Worker.Binding = ( name = "FALLBACK_REGISTRY_URL", fromEnvironment = "FALLBACK_REGISTRY_URL" );
-const commonVars12 :Workerd.Worker.Binding = ( name = "ALGOLIA_APP_ID", fromEnvironment = "ALGOLIA_APP_ID" );
-const commonVars13 :Workerd.Worker.Binding = ( name = "ALGOLIA_WRITE_API_KEY", fromEnvironment = "ALGOLIA_WRITE_API_KEY" );
-const commonVars14 :Workerd.Worker.Binding = ( name = "ALGOLIA_PACKAGES_INDEX", fromEnvironment = "ALGOLIA_PACKAGES_INDEX" );
-const commonVars15 :Workerd.Worker.Binding = ( name = "ALGOLIA_SYMBOLS_INDEX", fromEnvironment = "ALGOLIA_SYMBOLS_INDEX" );
-const commonVars16 :Workerd.Worker.Binding = ( name = "TURNSTILE_SECRET_KEY", fromEnvironment = "TURNSTILE_SECRET_KEY" );
-const commonVars17 :Workerd.Worker.Binding = ( name = "EMAIL_FROM", fromEnvironment = "EMAIL_FROM" );
-const commonVars18 :Workerd.Worker.Binding = ( name = "EMAIL_FROM_NAME", fromEnvironment = "EMAIL_FROM_NAME" );
-const commonVars19 :Workerd.Worker.Binding = ( name = "SERVICE_ACCOUNT_TOKEN", fromEnvironment = "SERVICE_ACCOUNT_TOKEN" );
-const commonVars20 :Workerd.Worker.Binding = ( name = "DEPLOYMENT_ENVIRONMENT", text = "self-hosted" );
+const backendBindings :List(Workerd.Worker.Binding) = [
+  ( name = "NO_COLOR", text = "true" ),
+  ( name = "S3_REGION", text = "auto" ),
+  ( name = "S3_ENDPOINT", text = "http://unused" ),
+  ( name = "S3_ACCESS_KEY", text = "unused" ),
+  ( name = "S3_SECRET_KEY", text = "unused" ),
+  ( name = "REGISTRY_URL", fromEnvironment = "REGISTRY_URL" ),
+  ( name = "NPM_URL", fromEnvironment = "NPM_URL" ),
+  ( name = "FALLBACK_REGISTRY_URL", fromEnvironment = "FALLBACK_REGISTRY_URL" ),
+  ( name = "GITHUB_CLIENT_ID", fromEnvironment = "GITHUB_CLIENT_ID" ),
+  ( name = "GITHUB_CLIENT_SECRET", fromEnvironment = "GITHUB_CLIENT_SECRET" ),
+  ( name = "GITLAB_CLIENT_ID", fromEnvironment = "GITLAB_CLIENT_ID" ),
+  ( name = "GITLAB_CLIENT_SECRET", fromEnvironment = "GITLAB_CLIENT_SECRET" ),
+  ( name = "ALGOLIA_APP_ID", fromEnvironment = "ALGOLIA_APP_ID" ),
+  ( name = "ALGOLIA_WRITE_API_KEY", fromEnvironment = "ALGOLIA_WRITE_API_KEY" ),
+  ( name = "ALGOLIA_PACKAGES_INDEX", fromEnvironment = "ALGOLIA_PACKAGES_INDEX" ),
+  ( name = "ALGOLIA_SYMBOLS_INDEX", fromEnvironment = "ALGOLIA_SYMBOLS_INDEX" ),
+  ( name = "TURNSTILE_SECRET_KEY", fromEnvironment = "TURNSTILE_SECRET_KEY" ),
+  ( name = "HYPERDRIVE",
+    hyperdrive = ( designator = "postgres", database = "registry", user = "user", password = "password", scheme = "postgresql" ) ),
+  ( name = "R2_publishing", r2Bucket = ( name = "r2", props = ( json = "{\"bucket\": \"publishing\"}" ) ) ),
+  ( name = "R2_modules", r2Bucket = ( name = "r2", props = ( json = "{\"bucket\": \"modules\"}" ) ) ),
+  ( name = "R2_docs", r2Bucket = ( name = "r2", props = ( json = "{\"bucket\": \"docs\"}" ) ) ),
+  ( name = "R2_npm", r2Bucket = ( name = "r2", props = ( json = "{\"bucket\": \"npm\"}" ) ) ),
+  ( name = "R2_ticket_attachments", r2Bucket = ( name = "r2", props = ( json = "{\"bucket\": \"ticket-attachments\"}" ) ) ),
+  ( name = "PUBLISH_QUEUE", queue = ( name = "queues", props = ( json = "{\"queue\": \"jsr-publish\"}" ) ) ),
+  ( name = "NPM_TARBALL_BUILD_QUEUE", queue = ( name = "queues", props = ( json = "{\"queue\": \"jsr-npm-tarball-build\"}" ) ) ),
+  ( name = "EMAIL_QUEUE", queue = ( name = "queues", props = ( json = "{\"queue\": \"jsr-email\"}" ) ) ),
+  ( name = "TASKS", service = "tasks" ),
+  ( name = "SELF", service = "tasks" ),
+];

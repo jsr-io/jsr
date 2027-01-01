@@ -1,0 +1,5 @@
+{
+  "jsr-publish": { "consumer": "tasks", "maxBatchSize": 1, "maxBatchTimeout": 1, "maxRetries": 30 },
+  "jsr-npm-tarball-build": { "consumer": "tasks", "maxBatchSize": 1, "maxBatchTimeout": 1, "maxRetries": 30 },
+  "jsr-email": { "consumer": "tasks", "maxBatchSize": 1, "maxBatchTimeout": 1, "maxRetries": 10 }
+}

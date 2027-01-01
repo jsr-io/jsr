@@ -7,7 +7,7 @@ services:
       POSTGRES_PASSWORD: password
       POSTGRES_DB: registry
     ports:
-      - 5433:5432
+      - 5432:5432
     volumes:
       - postgres:/var/lib/postgresql/data
 
