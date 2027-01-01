@@ -5,6 +5,7 @@
 // the frontend code needs via `utils/worker_env.ts`, then delegate to
 // the Fresh app. See that module for why this is a globalThis hop
 // rather than a regular module-level setter.
+import "./utils/unset_env.ts";
 import server from "./_fresh/server.js";
 import { setWorkerEnv } from "./utils/worker_env.ts";
 import { withAuthCacheHeaders } from "./utils/auth_cache.ts";
