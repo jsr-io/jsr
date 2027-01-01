@@ -2496,7 +2496,6 @@ components:
         count:
           type: integer
           minimum: 1
-          maximum: 20
         approvers:
           type: string
           enum: ["admins", "members"]

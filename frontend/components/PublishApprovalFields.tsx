@@ -15,7 +15,6 @@ export function PublishApprovalFields(
           type="number"
           name="approvalCount"
           min={1}
-          max={20}
           required
           value={policy?.count ?? 1}
           class="input-container input block w-full py-2 px-4"

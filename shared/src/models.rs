@@ -128,11 +128,9 @@ pub struct PublishApprovalPolicy {
   pub exclude_author: bool,
 }
 
-pub const MAX_PUBLISH_APPROVAL_COUNT: u32 = 20;
-
 impl PublishApprovalPolicy {
   pub fn is_valid(&self) -> bool {
-    (1..=MAX_PUBLISH_APPROVAL_COUNT).contains(&self.count)
+    self.count >= 1
   }
 }
 
