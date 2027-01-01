@@ -1,0 +1,12 @@
+.git
+.claude
+.wrangler
+target
+**/node_modules
+frontend/_fresh
+lb/dist
+api/build
+tasks/build
+tools/bin
+selfhost/data
+selfhost/.env

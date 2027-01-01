@@ -118,7 +118,7 @@ const config :Workerd.Config = (
 
     ( name = "data", disk = ( path = "data", writable = true ) ),
     ( name = "cache", cache = ( path = "data/cache" ) ),
-    ( name = "postgres", external = ( address = "127.0.0.1:5432", tcp = () ) ),
+    ( name = "postgres", external = ( address = "postgres:5432", tcp = () ) ),
   ],
 
   sockets = [ ( name = "http", address = "*:8787", http = (), service = "lb" ) ],
