@@ -49,7 +49,6 @@ crc32fast.workspace = true
 tokio-stream = "0.1"
 comrak = { version = "0.56.0", default-features = false }
 ammonia = "4.0.0"
-handlebars = "5.0.0"
 x509-parser = { version = "0.18", features = ["verify"] }
 sitemap-rs = "0.2.1"
 mail-parser = "1.0.1"

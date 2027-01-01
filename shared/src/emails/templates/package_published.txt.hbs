@@ -1,0 +1,17 @@
+{{#*inline "text_inner"}}
+Hey {{ name }},
+
+Version {{ version }} of @{{ scope }}/{{ package }} was just published on {{ registry_name }}{{#if publisher}} by {{ publisher }}{{/if}}.
+
+{{ registry_url }}@{{ scope }}/{{ package }}@{{ version }}
+
+If you did not expect this release, review the package's versions and contact {{ registry_name }} support at {{ support_email }}.
+
+You're receiving this because you're a member of the @{{ scope }} scope. You can turn these emails off for this scope, or for all scopes, in your account settings:
+
+{{ registry_url }}account/settings
+
+Cheers,
+{{ registry_name }}
+{{/inline}}
+{{> base.txt }}
