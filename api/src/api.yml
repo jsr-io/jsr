@@ -3113,7 +3113,15 @@ components:
         status:
           type: string
           description: The status of the publishing task.
-          enum: ["pending", "processing", "processed", "staged", "success", "failure", "rejected"]
+          enum: [
+            "pending",
+            "processing",
+            "processed",
+            "staged",
+            "success",
+            "failure",
+            "rejected",
+          ]
           description: |
             `staged` means the version was uploaded and is awaiting approval. `rejected` means it was rejected and will not be published. Clients that don't send `X-JSR-Client-Features: staged-publishing` see both as `failure`.
         error:
