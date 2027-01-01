@@ -22,12 +22,17 @@ use crate::models::DependencyKind;
 use crate::models::DownloadKind;
 use crate::models::ExportsMap;
 use crate::models::NpmBinEntries;
+use crate::models::PackagePublishApproval;
 use crate::models::PackageVersionMeta;
 use crate::models::Permissions;
+use crate::models::PublishApprovalPolicy;
+use crate::models::PublishDecision;
 use crate::models::PublishingTaskError;
 use crate::models::PublishingTaskStatus;
 use crate::models::ReadmeSource;
 use crate::models::RuntimeCompat;
+use crate::models::StagedVersion;
+use crate::models::TaskApprovalPolicy;
 use crate::models::TicketEventKind;
 use crate::models::TicketKind;
 use crate::models::TicketMessageDirection;
@@ -118,6 +123,10 @@ json_type!(PublishingTaskError);
 json_type!(Permissions);
 json_type!(RuntimeCompat);
 json_type!(NpmBinEntries);
+json_type!(PublishApprovalPolicy);
+json_type!(PackagePublishApproval);
+json_type!(TaskApprovalPolicy);
+json_type!(StagedVersion);
 
 impl<'a> FromSql<'a> for PackageVersionMeta {
   fn from_sql(ty: &Type, raw: &'a [u8]) -> Result<Self, BoxError> {
@@ -214,8 +223,14 @@ pg_enum!(PublishingTaskStatus, "task_status", {
   Pending => "pending",
   Processing => "processing",
   Processed => "processed",
+  Staged => "staged",
   Success => "success",
   Failure => "failure",
+  Rejected => "rejected",
+});
+pg_enum!(PublishDecision, "text", {
+  Approve => "approve",
+  Reject => "reject",
 });
 pg_enum!(ReadmeSource, "package_readme_source", {
   Readme => "readme",

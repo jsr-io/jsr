@@ -1,0 +1,25 @@
+{{#*inline "html_inner"}}
+<h1 style="margin-top: 0; text-align: left; font-size: 24px; font-weight: 700; color: #333333">
+  Hey {{ name }},
+</h1>
+{{#if approved}}
+<p style="margin-top: 15px; font-size: 16px; line-height: 24px; color: #52525b">
+  Version <b>{{ version }}</b> of <b>@{{ scope }}/{{ package }}</b> was approved and is now published on {{ registry_name }}.
+</p>
+<p style="margin-bottom: 15px; font-size: 16px; line-height: 24px; color: #52525b">
+  <a href="{{ registry_url }}@{{ scope }}/{{ package }}@{{ version }}" style="color: #2563eb">{{ registry_url }}@{{ scope }}/{{ package }}@{{ version }}</a>
+</p>
+{{else}}
+<p style="margin-top: 15px; font-size: 16px; line-height: 24px; color: #52525b">
+  Version <b>{{ version }}</b> of <b>@{{ scope }}/{{ package }}</b> was rejected{{#if decided_by}} by {{ decided_by }}{{/if}} and will not be published. This version number can't be used again, so publish a new version instead.
+</p>
+<p style="margin-bottom: 15px; font-size: 16px; line-height: 24px; color: #52525b">
+  <a href="{{ registry_url }}status/{{ task_id }}" style="color: #2563eb">{{ registry_url }}status/{{ task_id }}</a>
+</p>
+{{/if}}
+<p style="margin-bottom: 5px; margin-top: 8px; font-size: 16px; line-height: 24px; color: #52525b">
+  Cheers,
+  <br>{{ registry_name }}
+</p>
+{{/inline}}
+{{> base.html}}

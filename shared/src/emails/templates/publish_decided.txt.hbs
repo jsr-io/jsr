@@ -1,0 +1,15 @@
+{{#*inline "text_inner"}}
+Hey {{ name }},
+
+{{#if approved}}Version {{ version }} of @{{ scope }}/{{ package }} was approved and is now published on {{ registry_name }}.
+
+{{ registry_url }}@{{ scope }}/{{ package }}@{{ version }}
+{{else}}Version {{ version }} of @{{ scope }}/{{ package }} was rejected{{#if decided_by}} by {{ decided_by }}{{/if}} and will not be published. This version number can't be used again, so publish a new version instead.
+
+{{ registry_url }}status/{{ task_id }}
+{{/if}}
+
+Cheers,
+{{ registry_name }}
+{{/inline}}
+{{> base.txt }}

@@ -821,6 +821,13 @@ impl Database {
       .execute(&self.pool)
       .await?;
 
+    query(r#"UPDATE publishing_tasks
+      SET staged = jsonb_set(staged, '{rekorLogId}', to_jsonb($1::text), true)
+      WHERE package_scope = $2 AND package_name = $3 AND package_version = $4 AND status = 'staged'
+        AND staged IS NOT NULL AND staged->>'rekorLogId' IS NULL AND staged_at > now() - '2 minute'::interval"#, &[&rekor_log_id, &package_scope, &package_name, &version])
+      .execute(&self.pool)
+      .await?;
+
     Ok(())
   }
 
@@ -1179,6 +1186,49 @@ impl Database {
     Ok(package)
   }
 
+  #[instrument(
+    name = "Database::update_package_publish_approval",
+    skip(self),
+    err
+  )]
+  pub async fn update_package_publish_approval(
+    &self,
+    actor_id: &Uuid,
+    is_sudo: bool,
+    scope: &ScopeName,
+    name: &PackageName,
+    publish_approval: Option<&PackagePublishApproval>,
+  ) -> Result<Package> {
+    let mut conn = self.pool.get().await?;
+    let tx = conn.transaction().await?;
+
+    audit_log(
+      &tx,
+      actor_id,
+      is_sudo,
+      "package_update_publish_approval",
+      json!({
+          "scope": scope,
+          "name": name,
+          "publish_approval": publish_approval,
+      }),
+    )
+    .await?;
+
+    let package = query_as::<Package>(concatcp!("UPDATE packages
+      SET publish_approval = $3
+      WHERE scope = $1 AND name = $2
+      RETURNING ", PACKAGE_SELECT, r#",
+        (SELECT COUNT(created_at) FROM package_versions WHERE scope = packages.scope AND name = packages.name) as "version_count",
+        (SELECT version FROM package_versions WHERE scope = packages.scope AND name = packages.name AND is_yanked = false ORDER BY (version NOT LIKE '%-%') DESC, version DESC LIMIT 1) as "latest_version""#), &[&scope, &name, &publish_approval])
+      .fetch_one(&tx)
+      .await?;
+
+    tx.commit().await?;
+
+    Ok(package)
+  }
+
   #[instrument(name = "Database::create_scope", skip(self), err)]
   pub async fn create_scope(
     &self,
@@ -1209,7 +1259,7 @@ impl Database {
 
     let scope = query_as::<Scope>(concatcp!("WITH ins_scope AS (
             INSERT INTO scopes (scope, creator) VALUES ($1, $2)
-            RETURNING scope, description, creator, package_limit, new_package_per_week_limit, publish_attempts_per_week_limit, verify_oidc_actor, require_publishing_from_ci, updated_at, created_at
+            RETURNING scope, description, creator, package_limit, new_package_per_week_limit, publish_attempts_per_week_limit, verify_oidc_actor, require_publishing_from_ci, publish_approval, updated_at, created_at
         ),
         ins_member AS (
             INSERT INTO scope_members (scope, user_id, is_admin)
@@ -1314,6 +1364,7 @@ impl Database {
       scopes.publish_attempts_per_week_limit as "scope_publish_attempts_per_week_limit",
       scopes.verify_oidc_actor as "scope_verify_oidc_actor",
       scopes.require_publishing_from_ci as "scope_require_publishing_from_ci",
+      scopes.publish_approval as "scope_publish_approval",
       scopes.updated_at as "scope_updated_at",
       scopes.created_at as "scope_created_at",
       users.id as "user_id", users.name as "user_name", users.avatar_url as "user_avatar_url", users.github_id as "user_github_id",
@@ -1516,6 +1567,45 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
         SCOPE_SELECT
       ),
       &[&require_publishing_from_ci, &scope],
+    )
+    .fetch_one(&tx)
+    .await?;
+
+    tx.commit().await?;
+
+    Ok(scope)
+  }
+
+  #[instrument(name = "Database::scope_set_publish_approval", skip(self), err)]
+  pub async fn scope_set_publish_approval(
+    &self,
+    actor_id: &Uuid,
+    is_sudo: bool,
+    scope: &ScopeName,
+    publish_approval: Option<&PublishApprovalPolicy>,
+  ) -> Result<Scope> {
+    let mut conn = self.pool.get().await?;
+    let tx = conn.transaction().await?;
+
+    audit_log(
+      &tx,
+      actor_id,
+      is_sudo,
+      "scope_set_publish_approval",
+      json!({
+        "scope": scope,
+        "publish_approval": publish_approval,
+      }),
+    )
+    .await?;
+
+    let scope = query_as::<Scope>(
+      concatcp!(
+        "UPDATE scopes SET publish_approval = $1 WHERE scope = $2
+        RETURNING ",
+        SCOPE_SELECT
+      ),
+      &[&publish_approval, &scope],
     )
     .fetch_one(&tx)
     .await?;
@@ -2097,60 +2187,14 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
     let mut conn = self.pool.get().await?;
     let tx = conn.transaction().await?;
 
-    query(r#"INSERT INTO package_versions (scope, name, version, user_id, readme_path, exports, uses_npm, meta, license)
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)"#, &[&new_package_version.scope, &new_package_version.name, &new_package_version.version, &new_package_version.user_id, &new_package_version.readme_path, &new_package_version.exports, &new_package_version.uses_npm, &new_package_version.meta, &new_package_version.license])
-      .execute(&tx)
-      .await?;
-
-    if !new_package_files.is_empty() {
-      let scopes = new_package_files
-        .iter()
-        .map(|f| f.scope)
-        .collect::<Vec<_>>();
-      let names = new_package_files.iter().map(|f| f.name).collect::<Vec<_>>();
-      let versions = new_package_files
-        .iter()
-        .map(|f| f.version)
-        .collect::<Vec<_>>();
-      let paths = new_package_files.iter().map(|f| f.path).collect::<Vec<_>>();
-      let sizes = new_package_files.iter().map(|f| f.size).collect::<Vec<_>>();
-      let checksums = new_package_files
-        .iter()
-        .map(|f| f.checksum)
-        .collect::<Vec<_>>();
-      query(r#"INSERT INTO package_files (scope, name, version, path, size, checksum)
-        SELECT * FROM UNNEST($1::TEXT[], $2::TEXT[], $3::TEXT[], $4::TEXT[], $5::INT4[], $6::TEXT[])"#, &[&scopes, &names, &versions, &paths, &sizes, &checksums])
-        .execute(&tx)
-        .await?;
-    }
-
-    if !new_package_version_dependencies.is_empty() {
-      let deps = new_package_version_dependencies;
-      let scopes = deps.iter().map(|d| d.package_scope).collect::<Vec<_>>();
-      let names = deps.iter().map(|d| d.package_name).collect::<Vec<_>>();
-      let versions = deps.iter().map(|d| d.package_version).collect::<Vec<_>>();
-      let kinds = deps.iter().map(|d| d.dependency_kind).collect::<Vec<_>>();
-      let dependency_names =
-        deps.iter().map(|d| d.dependency_name).collect::<Vec<_>>();
-      let constraints = deps
-        .iter()
-        .map(|d| d.dependency_constraint)
-        .collect::<Vec<_>>();
-      let paths = deps.iter().map(|d| d.dependency_path).collect::<Vec<_>>();
-      let fallback_urls = deps
-        .iter()
-        .map(|d| d.dependency_fallback_url)
-        .collect::<Vec<_>>();
-      query(r#"INSERT INTO package_version_dependencies (package_scope, package_name, package_version, dependency_kind, dependency_name, dependency_constraint, dependency_path, dependency_fallback_url)
-        SELECT * FROM UNNEST($1::TEXT[], $2::TEXT[], $3::TEXT[], $4::dependency_kind[], $5::TEXT[], $6::TEXT[], $7::TEXT[], $8::TEXT[])"#, &[&scopes, &names, &versions, &kinds, &dependency_names, &constraints, &paths, &fallback_urls])
-        .execute(&tx)
-        .await?;
-    }
-
-    query(r#"INSERT INTO npm_tarballs (scope, name, version, revision, sha1, sha512, size, bin)
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8)"#, &[&new_npm_tarball.scope, &new_npm_tarball.name, &new_npm_tarball.version, &new_npm_tarball.revision, &new_npm_tarball.sha1, &new_npm_tarball.sha512, &new_npm_tarball.size, &new_npm_tarball.bin])
-      .execute(&tx)
-      .await?;
+    insert_package_version_rows(
+      &tx,
+      &new_package_version,
+      new_package_files,
+      new_package_version_dependencies,
+      &new_npm_tarball,
+    )
+    .await?;
 
     let task = query_as::<PublishingTask>(
       concatcp!(
@@ -2425,6 +2469,7 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
       scopes.publish_attempts_per_week_limit,
       scopes.verify_oidc_actor,
       scopes.require_publishing_from_ci,
+      scopes.publish_approval,
       scopes.updated_at,
       scopes.created_at
       FROM scopes
@@ -3029,20 +3074,29 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
       }
     }
 
+    let package_approval = query_scalar::<Option<PackagePublishApproval>>(
+      "SELECT publish_approval FROM packages WHERE scope = $1 AND name = $2",
+      &[&task.package_scope, &task.package_name],
+    )
+    .fetch_optional(&tx)
+    .await?
+    .flatten();
+    let scope_approval = query_scalar::<Option<PublishApprovalPolicy>>(
+      "SELECT publish_approval FROM scopes WHERE scope = $1",
+      &[&task.package_scope],
+    )
+    .fetch_optional(&tx)
+    .await?
+    .flatten();
+    let approval_policy = resolve_publish_approval(
+      package_approval.as_ref(),
+      scope_approval.as_ref(),
+    );
+
     let task = query(concatcp!("WITH task AS (
-          INSERT INTO publishing_tasks (user_id, package_scope, package_name, package_version, config_file)
-          VALUES ($1, $2, $3, $4, $5)
-          RETURNING
-            id,
-            status,
-            error,
-            user_id,
-            package_scope,
-            package_name,
-            package_version,
-            config_file,
-            created_at,
-            updated_at
+          INSERT INTO publishing_tasks (user_id, package_scope, package_name, package_version, config_file, approval_policy)
+          VALUES ($1, $2, $3, $4, $5, $6)
+          RETURNING *
         )
         SELECT
           task.id as \"task_id\",
@@ -3053,11 +3107,14 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
           task.package_name as \"task_package_name\",
           task.package_version as \"task_package_version\",
           task.config_file as \"task_config_file\",
+          task.approval_policy as \"task_approval_policy\",
+          task.tarball_hash as \"task_tarball_hash\",
+          task.staged_at as \"task_staged_at\",
           task.created_at as \"task_created_at\",
           task.updated_at as \"task_updated_at\",
         ", USER_PUBLIC_SELECT_JOINED, "
         FROM task
-        LEFT JOIN users ON task.user_id = users.id"), &[&task.user_id, &task.package_scope, &task.package_name, &task.package_version, &task.config_file])
+        LEFT JOIN users ON task.user_id = users.id"), &[&task.user_id, &task.package_scope, &task.package_name, &task.package_version, &task.config_file, &approval_policy])
       .map(|r| {
         let task = PublishingTask::from_row_prefixed(r, "task_")?;
 
@@ -3331,6 +3388,282 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
     tx.commit().await?;
 
     Ok(task)
+  }
+
+  #[instrument(
+    name = "Database::set_publishing_task_tarball_hash",
+    skip(self),
+    err
+  )]
+  pub async fn set_publishing_task_tarball_hash(
+    &self,
+    id: Uuid,
+    tarball_hash: &str,
+  ) -> Result<()> {
+    query(
+      "UPDATE publishing_tasks SET tarball_hash = $2 WHERE id = $1",
+      &[&id, &tarball_hash],
+    )
+    .execute(&self.pool)
+    .await?;
+    Ok(())
+  }
+
+  #[instrument(
+    name = "Database::stage_publishing_task",
+    skip(self, staged),
+    err
+  )]
+  pub async fn stage_publishing_task(
+    &self,
+    id: Uuid,
+    staged: &StagedVersion,
+  ) -> Result<PublishingTask> {
+    query_as::<PublishingTask>(
+      concatcp!(
+        "UPDATE publishing_tasks
+      SET status = 'staged', staged = $2, staged_at = now()
+      WHERE id = $1 AND status = 'processing'
+      RETURNING ",
+        PUBLISHING_TASK_SELECT
+      ),
+      &[&id, staged],
+    )
+    .fetch_one(&self.pool)
+    .await
+  }
+
+  #[instrument(name = "Database::get_staged_version", skip(self), err)]
+  pub async fn get_staged_version(
+    &self,
+    id: Uuid,
+  ) -> Result<Option<StagedVersion>> {
+    Ok(
+      query_scalar::<Option<StagedVersion>>(
+        "SELECT staged FROM publishing_tasks WHERE id = $1",
+        &[&id],
+      )
+      .fetch_optional(&self.pool)
+      .await?
+      .flatten(),
+    )
+  }
+
+  #[instrument(
+    name = "Database::list_staged_publishing_tasks_for_package",
+    skip(self),
+    err
+  )]
+  pub async fn list_staged_publishing_tasks_for_package(
+    &self,
+    scope: &ScopeName,
+    name: &PackageName,
+  ) -> Result<Vec<(PublishingTask, Option<UserPublic>)>> {
+    query(concatcp!("SELECT
+        ", PUBLISHING_TASK_SELECT_JOINED, ",
+        ", USER_PUBLIC_SELECT_JOINED, "
+      FROM publishing_tasks
+      LEFT JOIN users on publishing_tasks.user_id = users.id
+      WHERE publishing_tasks.package_scope = $1 AND publishing_tasks.package_name = $2 AND publishing_tasks.status = 'staged'
+      ORDER BY publishing_tasks.created_at DESC"), &[scope, name])
+      .map(|r| {
+        let task = PublishingTask::from_row_prefixed(r, "task_")?;
+        let user = UserPublic::from_row_optional(r, "user_", "id")?;
+        Ok((task, user))
+      })
+      .fetch_all(&self.pool)
+      .await
+  }
+
+  #[instrument(name = "Database::list_publish_approvals", skip(self), err)]
+  pub async fn list_publish_approvals(
+    &self,
+    task_id: Uuid,
+  ) -> Result<Vec<(PublishApproval, UserPublic)>> {
+    query(
+      concatcp!(
+        "SELECT publish_approvals.task_id, publish_approvals.user_id, publish_approvals.decision, publish_approvals.tarball_hash, publish_approvals.created_at, publish_approvals.updated_at, ",
+        USER_PUBLIC_SELECT_JOINED,
+        "
+      FROM publish_approvals
+      JOIN users ON users.id = publish_approvals.user_id
+      WHERE publish_approvals.task_id = $1
+      ORDER BY publish_approvals.created_at ASC"
+      ),
+      &[&task_id],
+    )
+    .map(|r| {
+      let approval = PublishApproval::from_row(r)?;
+      let user = UserPublic::from_row_prefixed(r, "user_")?;
+      Ok((approval, user))
+    })
+    .fetch_all(&self.pool)
+    .await
+  }
+
+  #[instrument(
+    name = "Database::list_publish_approvers",
+    skip(self, policy),
+    err
+  )]
+  pub async fn list_publish_approvers(
+    &self,
+    scope: &ScopeName,
+    policy: &TaskApprovalPolicy,
+    author: Option<Uuid>,
+  ) -> Result<Vec<PublishApprover>> {
+    let members = policy.approvers == PublishApprovers::Members;
+    query(
+      "SELECT users.id, users.name, users.email FROM scope_members
+      JOIN users ON users.id = scope_members.user_id
+      WHERE scope_members.scope = $1
+        AND ($2 OR scope_members.is_admin)
+        AND (NOT $3 OR users.id IS DISTINCT FROM $4)
+        AND NOT users.is_blocked
+      ORDER BY users.name ASC",
+      &[scope, &members, &policy.exclude_author, &author],
+    )
+    .map(|r| {
+      Ok(PublishApprover {
+        user_id: r.try_get("id")?,
+        name: r.try_get("name")?,
+        email: r.try_get("email")?,
+      })
+    })
+    .fetch_all(&self.pool)
+    .await
+  }
+
+  #[instrument(name = "Database::decide_publish_approval", skip(self), err)]
+  pub async fn decide_publish_approval(
+    &self,
+    task_id: Uuid,
+    user_id: Uuid,
+    decision: PublishDecision,
+  ) -> Result<PublishDecisionResult> {
+    let mut conn = self.pool.get().await?;
+    let tx = conn.transaction().await?;
+
+    let Some(task) = query_as::<PublishingTask>(
+      concatcp!(
+        "SELECT ",
+        PUBLISHING_TASK_SELECT,
+        " FROM publishing_tasks WHERE id = $1 FOR UPDATE"
+      ),
+      &[&task_id],
+    )
+    .fetch_optional(&tx)
+    .await?
+    else {
+      return Ok(PublishDecisionResult::NotFound);
+    };
+
+    if task.status != PublishingTaskStatus::Staged {
+      return Ok(PublishDecisionResult::NotStaged(task));
+    }
+    let (Some(policy), Some(tarball_hash)) =
+      (task.approval_policy.clone(), task.tarball_hash.clone())
+    else {
+      return Ok(PublishDecisionResult::NotStaged(task));
+    };
+
+    let members = policy.approvers == PublishApprovers::Members;
+    let eligible = query_scalar::<bool>(
+      "SELECT EXISTS (
+        SELECT 1 FROM scope_members
+        JOIN users ON users.id = scope_members.user_id
+        WHERE scope_members.scope = $1 AND scope_members.user_id = $2
+          AND ($3 OR scope_members.is_admin)
+          AND (NOT $4 OR scope_members.user_id IS DISTINCT FROM $5)
+          AND NOT users.is_blocked
+      )",
+      &[
+        &task.package_scope,
+        &user_id,
+        &members,
+        &policy.exclude_author,
+        &task.user_id,
+      ],
+    )
+    .fetch_one(&tx)
+    .await?;
+    if !eligible {
+      return Ok(PublishDecisionResult::NotEligible);
+    }
+
+    query(
+      "INSERT INTO publish_approvals (task_id, user_id, decision, tarball_hash)
+      VALUES ($1, $2, $3, $4)
+      ON CONFLICT (task_id, user_id)
+      DO UPDATE SET decision = EXCLUDED.decision, tarball_hash = EXCLUDED.tarball_hash",
+      &[&task_id, &user_id, &decision, &tarball_hash],
+    )
+    .execute(&tx)
+    .await?;
+
+    let task =
+      evaluate_publish_approvals(&tx, task, &policy, &tarball_hash).await?;
+
+    tx.commit().await?;
+
+    Ok(PublishDecisionResult::Decided(task))
+  }
+
+  #[instrument(
+    name = "Database::discard_staged_publishing_task",
+    skip(self),
+    err
+  )]
+  pub async fn discard_staged_publishing_task(
+    &self,
+    task_id: Uuid,
+    user_id: Uuid,
+  ) -> Result<PublishDecisionResult> {
+    let mut conn = self.pool.get().await?;
+    let tx = conn.transaction().await?;
+
+    let Some(task) = query_as::<PublishingTask>(
+      concatcp!(
+        "SELECT ",
+        PUBLISHING_TASK_SELECT,
+        " FROM publishing_tasks WHERE id = $1 FOR UPDATE"
+      ),
+      &[&task_id],
+    )
+    .fetch_optional(&tx)
+    .await?
+    else {
+      return Ok(PublishDecisionResult::NotFound);
+    };
+    if task.status != PublishingTaskStatus::Staged {
+      return Ok(PublishDecisionResult::NotStaged(task));
+    }
+
+    query(
+      "INSERT INTO publish_approvals (task_id, user_id, decision, tarball_hash)
+      VALUES ($1, $2, 'reject', COALESCE($3, ''))
+      ON CONFLICT (task_id, user_id)
+      DO UPDATE SET decision = 'reject', tarball_hash = EXCLUDED.tarball_hash",
+      &[&task_id, &user_id, &task.tarball_hash],
+    )
+    .execute(&tx)
+    .await?;
+
+    let task = query_as::<PublishingTask>(
+      concatcp!(
+        "UPDATE publishing_tasks SET status = 'rejected'
+      WHERE id = $1 AND status = 'staged'
+      RETURNING ",
+        PUBLISHING_TASK_SELECT
+      ),
+      &[&task_id],
+    )
+    .fetch_one(&tx)
+    .await?;
+
+    tx.commit().await?;
+
+    Ok(PublishDecisionResult::Decided(task))
   }
 
   /// Claim publishing tasks that have been stuck in a non-terminal state
@@ -5390,6 +5723,175 @@ async fn ticket_event(
   Ok(())
 }
 
+async fn evaluate_publish_approvals(
+  tx: &Transaction<'_>,
+  task: PublishingTask,
+  policy: &TaskApprovalPolicy,
+  tarball_hash: &str,
+) -> Result<PublishingTask> {
+  let members = policy.approvers == PublishApprovers::Members;
+  let (approvals, rejections) = query(
+    "SELECT
+      COUNT(*) FILTER (WHERE publish_approvals.decision = 'approve') AS approvals,
+      COUNT(*) FILTER (WHERE publish_approvals.decision = 'reject') AS rejections
+    FROM publish_approvals
+    JOIN scope_members ON scope_members.scope = $2 AND scope_members.user_id = publish_approvals.user_id
+    JOIN users ON users.id = publish_approvals.user_id
+    WHERE publish_approvals.task_id = $1
+      AND publish_approvals.tarball_hash = $3
+      AND ($4 OR scope_members.is_admin)
+      AND (NOT $5 OR publish_approvals.user_id IS DISTINCT FROM $6)
+      AND NOT users.is_blocked",
+    &[
+      &task.id,
+      &task.package_scope,
+      &tarball_hash,
+      &members,
+      &policy.exclude_author,
+      &task.user_id,
+    ],
+  )
+  .map(|r| {
+    Ok((
+      r.try_get::<_, i64>("approvals")?,
+      r.try_get::<_, i64>("rejections")?,
+    ))
+  })
+  .fetch_one(tx)
+  .await?;
+
+  if rejections > 0 {
+    return query_as::<PublishingTask>(
+      concatcp!(
+        "UPDATE publishing_tasks SET status = 'rejected'
+      WHERE id = $1 AND status = 'staged'
+      RETURNING ",
+        PUBLISHING_TASK_SELECT
+      ),
+      &[&task.id],
+    )
+    .fetch_one(tx)
+    .await;
+  }
+
+  if approvals < policy.count as i64 {
+    return Ok(task);
+  }
+
+  let staged = query_scalar::<Option<StagedVersion>>(
+    "SELECT staged FROM publishing_tasks WHERE id = $1",
+    &[&task.id],
+  )
+  .fetch_one(tx)
+  .await?
+  .ok_or(super::query::Error::RowNotFound)?;
+  let rows = staged.rows(
+    &task.package_scope,
+    &task.package_name,
+    &task.package_version,
+    task.user_id.as_ref(),
+  );
+  insert_package_version_rows(
+    tx,
+    &rows.version,
+    &rows.files,
+    &rows.dependencies,
+    &rows.npm_tarball,
+  )
+  .await?;
+  if let Some(rekor_log_id) = &staged.rekor_log_id {
+    query(
+      "UPDATE package_versions SET rekor_log_id = $4
+      WHERE scope = $1 AND name = $2 AND version = $3",
+      &[
+        &task.package_scope,
+        &task.package_name,
+        &task.package_version,
+        rekor_log_id,
+      ],
+    )
+    .execute(tx)
+    .await?;
+  }
+
+  query_as::<PublishingTask>(
+    concatcp!(
+      "UPDATE publishing_tasks SET status = 'processed'
+    WHERE id = $1 AND status = 'staged'
+    RETURNING ",
+      PUBLISHING_TASK_SELECT
+    ),
+    &[&task.id],
+  )
+  .fetch_one(tx)
+  .await
+}
+
+async fn insert_package_version_rows(
+  tx: &Transaction<'_>,
+  new_package_version: &NewPackageVersion<'_>,
+  new_package_files: &[NewPackageFile<'_>],
+  new_package_version_dependencies: &[NewPackageVersionDependency<'_>],
+  new_npm_tarball: &NewNpmTarball<'_>,
+) -> Result<()> {
+  query(r#"INSERT INTO package_versions (scope, name, version, user_id, readme_path, exports, uses_npm, meta, license)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)"#, &[&new_package_version.scope, &new_package_version.name, &new_package_version.version, &new_package_version.user_id, &new_package_version.readme_path, &new_package_version.exports, &new_package_version.uses_npm, &new_package_version.meta, &new_package_version.license])
+      .execute(tx)
+      .await?;
+
+  if !new_package_files.is_empty() {
+    let scopes = new_package_files
+      .iter()
+      .map(|f| f.scope)
+      .collect::<Vec<_>>();
+    let names = new_package_files.iter().map(|f| f.name).collect::<Vec<_>>();
+    let versions = new_package_files
+      .iter()
+      .map(|f| f.version)
+      .collect::<Vec<_>>();
+    let paths = new_package_files.iter().map(|f| f.path).collect::<Vec<_>>();
+    let sizes = new_package_files.iter().map(|f| f.size).collect::<Vec<_>>();
+    let checksums = new_package_files
+      .iter()
+      .map(|f| f.checksum)
+      .collect::<Vec<_>>();
+    query(r#"INSERT INTO package_files (scope, name, version, path, size, checksum)
+        SELECT * FROM UNNEST($1::TEXT[], $2::TEXT[], $3::TEXT[], $4::TEXT[], $5::INT4[], $6::TEXT[])"#, &[&scopes, &names, &versions, &paths, &sizes, &checksums])
+        .execute(tx)
+        .await?;
+  }
+
+  if !new_package_version_dependencies.is_empty() {
+    let deps = new_package_version_dependencies;
+    let scopes = deps.iter().map(|d| d.package_scope).collect::<Vec<_>>();
+    let names = deps.iter().map(|d| d.package_name).collect::<Vec<_>>();
+    let versions = deps.iter().map(|d| d.package_version).collect::<Vec<_>>();
+    let kinds = deps.iter().map(|d| d.dependency_kind).collect::<Vec<_>>();
+    let dependency_names =
+      deps.iter().map(|d| d.dependency_name).collect::<Vec<_>>();
+    let constraints = deps
+      .iter()
+      .map(|d| d.dependency_constraint)
+      .collect::<Vec<_>>();
+    let paths = deps.iter().map(|d| d.dependency_path).collect::<Vec<_>>();
+    let fallback_urls = deps
+      .iter()
+      .map(|d| d.dependency_fallback_url)
+      .collect::<Vec<_>>();
+    query(r#"INSERT INTO package_version_dependencies (package_scope, package_name, package_version, dependency_kind, dependency_name, dependency_constraint, dependency_path, dependency_fallback_url)
+        SELECT * FROM UNNEST($1::TEXT[], $2::TEXT[], $3::TEXT[], $4::dependency_kind[], $5::TEXT[], $6::TEXT[], $7::TEXT[], $8::TEXT[])"#, &[&scopes, &names, &versions, &kinds, &dependency_names, &constraints, &paths, &fallback_urls])
+        .execute(tx)
+        .await?;
+  }
+
+  query(r#"INSERT INTO npm_tarballs (scope, name, version, revision, sha1, sha512, size, bin)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8)"#, &[&new_npm_tarball.scope, &new_npm_tarball.name, &new_npm_tarball.version, &new_npm_tarball.revision, &new_npm_tarball.sha1, &new_npm_tarball.sha512, &new_npm_tarball.size, &new_npm_tarball.bin])
+      .execute(tx)
+      .await?;
+
+  Ok(())
+}
+
 async fn audit_log(
   tx: &Transaction<'_>,
   actor_id: &Uuid,
@@ -5432,6 +5934,21 @@ pub struct StalePublishingTasks {
   pub claimed: Vec<Uuid>,
   pub abandoned: Vec<Uuid>,
   pub crashed: Vec<Uuid>,
+}
+
+#[derive(Debug)]
+pub enum PublishDecisionResult {
+  NotFound,
+  NotStaged(PublishingTask),
+  NotEligible,
+  Decided(PublishingTask),
+}
+
+#[derive(Debug)]
+pub struct PublishApprover {
+  pub user_id: Uuid,
+  pub name: String,
+  pub email: Option<String>,
 }
 
 #[derive(Debug)]

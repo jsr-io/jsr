@@ -31,6 +31,7 @@ export interface FullUser extends User {
 export interface Scope {
   scope: string;
   description: string | null;
+  publishApproval: PublishApprovalPolicy | null;
   updatedAt: string;
   createdAt: string;
 }
@@ -40,6 +41,25 @@ export interface FullScope extends Scope {
   quotas: ScopeQuota;
   ghActionsVerifyActor: boolean;
   requirePublishingFromCI: boolean;
+}
+
+export type PublishApprovers = "admins" | "members";
+
+export interface PublishApprovalPolicy {
+  count: number;
+  approvers: PublishApprovers;
+  excludeAuthor?: boolean;
+}
+
+export type PackagePublishApproval = PublishApprovalPolicy | {
+  required: false;
+};
+
+export interface TaskApprovalPolicy {
+  count: number;
+  approvers: PublishApprovers;
+  excludeAuthor: boolean;
+  source: "package" | "scope";
 }
 
 export interface ScopeQuota {
@@ -79,8 +99,10 @@ export type PublishingTaskStatus =
   | "pending"
   | "processing"
   | "processed"
+  | "staged"
   | "success"
-  | "failure";
+  | "failure"
+  | "rejected";
 
 export interface PublishingTask {
   id: string;
@@ -90,8 +112,29 @@ export interface PublishingTask {
   packageScope: string;
   packageName: string;
   packageVersion: string;
+  approvalPolicy: TaskApprovalPolicy | null;
+  tarballHash: string | null;
+  stagedAt: string | null;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface PublishApproval {
+  user: User;
+  decision: "approve" | "reject";
+  tarballHash: string;
+  eligible: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface PublishApprovals {
+  task: PublishingTask;
+  decisions: PublishApproval[];
+  files: { path: string; size: number; checksum: string | null }[];
+  hasProvenance: boolean;
+  canDecide: boolean;
+  canDiscard: boolean;
 }
 
 export interface GithubRepository {
@@ -143,6 +186,7 @@ export interface Package {
   whenFeatured: string | null;
   isArchived: boolean;
   readmeSource: ReadmeSource;
+  publishApproval: PackagePublishApproval | null;
   /** Null for packages with no published version, and for packages whose
    * latest version predates this count being recorded. */
   symbolCount: number | null;

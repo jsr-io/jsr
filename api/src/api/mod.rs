@@ -21,6 +21,7 @@ use axum::Router;
 use axum::body::Body;
 use axum::middleware;
 use axum::routing::get;
+use axum::routing::post;
 use hyper::Response;
 use package::global_list_handler;
 use package::global_metrics_handler;
@@ -69,6 +70,17 @@ pub fn api_router() -> Router {
       // non-terminal status would make it hang until the entry expired.
       "/publish_status/{publishing_task_id}",
       get(util::no_store(util::json(publishing_task::get_handler))),
+    )
+    .route(
+      "/publish_status/{publishing_task_id}/approval",
+      get(util::no_store(util::auth(util::json(
+        publishing_task::get_approval_handler,
+      ))))
+      .post(util::auth(util::json(publishing_task::decide_handler))),
+    )
+    .route(
+      "/publish_status/{publishing_task_id}/discard",
+      post(util::auth(util::json(publishing_task::discard_handler))),
     )
     .nest("/tickets", tickets_router())
     .route("/.well-known/openapi", get(openapi_handler));

@@ -21,7 +21,18 @@ const statusVerb: Record<PublishingTaskStatus, string> = {
   "failure": "failed",
   "processed": "is processing",
   "processing": "is processing",
+  "staged": "is awaiting approval",
+  "rejected": "was rejected",
 };
+
+function isDone(status: PublishingTaskStatus) {
+  return status === "success" || status === "failure" ||
+    status === "staged" || status === "rejected";
+}
+
+function isFailed(status: PublishingTaskStatus) {
+  return status === "failure" || status === "rejected";
+}
 
 export function PackagePublishStatus(props: {
   name: string;
@@ -43,7 +54,7 @@ export function PackagePublishStatus(props: {
           loading: false,
           task,
         };
-        if (task?.status === "success" || task?.status === "failure") break;
+        if (task && isDone(task.status)) break;
         await new Promise((resolve) => setTimeout(resolve, 4000));
       }
     })().catch((e) => console.error("polling error", scope, name, version, e));
@@ -69,20 +80,26 @@ export function PackagePublishStatus(props: {
     <>
       <p
         class={`flex items-center gap-1 max-w-2xl ${
-          task.status === "failure"
+          isFailed(task.status)
             ? "text-red-700"
             : task.status === "success"
             ? "text-green-700"
+            : task.status === "staged"
+            ? "text-orange-700"
             : "text-blue-700"
         }`}
       >
-        {task.status === "failure"
+        {isFailed(task.status)
           ? (
             <TbAlertCircle class="size-5 stroke-red-700 bg-red-200 rounded-full p-0.5 stroke-2" />
           )
           : task.status === "success"
           ? (
             <TbCheck class="size-5 stroke-green-700 stroke-2 bg-green-200 rounded-full p-0.5" />
+          )
+          : task.status === "staged"
+          ? (
+            <TbClockHour3 class="size-5 stroke-orange-700 bg-orange-200 rounded-full p-0.5 stroke-2" />
           )
           : (
             <TbClockHour3 class="size-5 stroke-blue-700 bg-blue-200 rounded-full p-0.5 animate-pulse stroke-2" />
@@ -134,7 +151,13 @@ export function OverallStatus(
   );
 
   const anyFailed = computed(() =>
-    props.packages.find((p) => p.status.value.task?.status === "failure") !==
+    props.packages.find((p) => {
+      const status = p.status.value.task?.status;
+      return status !== undefined && isFailed(status);
+    }) !== undefined
+  );
+  const anyStaged = computed(() =>
+    props.packages.find((p) => p.status.value.task?.status === "staged") !==
       undefined
   );
   const success = computed(() =>
@@ -165,6 +188,12 @@ export function OverallStatus(
         ? "A package has failed publishing. The publishing task in the terminal may be able to provide more information about the issue."
         : success.value
         ? "All packages were published successfully."
+        : anyStaged.value &&
+            props.packages.every((p) => {
+              const status = p.status.value.task?.status;
+              return status === "success" || status === "staged";
+            })
+        ? "Some versions need approval from scope members before they can be installed."
         : anyLoading.value
         ? <span class="italic">Loading publishing status...</span>
         : "Waiting for some packages to complete publishing."}
@@ -174,6 +203,13 @@ export function OverallStatus(
 
 export function PackageLink(props: { status: Signal<VersionPublishStatus> }) {
   const task = props.status.value.task;
+  if (task?.status === "staged" || task?.status === "rejected") {
+    return (
+      <a href={`/status/${task.id}`} class="link text-base font-medium ml-4">
+        {task.status === "staged" ? "Review and approve" : "View details"}
+      </a>
+    );
+  }
   if (task?.status === "success") {
     return (
       <a

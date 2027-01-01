@@ -6,6 +6,8 @@ import { PackageNav, Params } from "./(_components)/PackageNav.tsx";
 import { PackageHeader } from "./(_components)/PackageHeader.tsx";
 import { DocsView } from "./(_components)/Docs.tsx";
 import { scopeIAM } from "../../utils/iam.ts";
+import type { PublishingTask } from "../../utils/api_types.ts";
+import { path } from "../../utils/api.ts";
 
 const FRONTEND_ROOT = process.env.FRONTEND_ROOT ?? "http://jsr.test";
 
@@ -32,6 +34,10 @@ export default define.page<typeof handler>(function PackagePage(
         params={params as unknown as Params}
         latestVersion={data.package.latestVersion}
       />
+
+      {data.stagedTasks.length > 0 && (
+        <AwaitingApproval tasks={data.stagedTasks} />
+      )}
 
       {data.docs && data.selectedVersion
         ? (
@@ -69,6 +75,28 @@ export default define.page<typeof handler>(function PackagePage(
   );
 });
 
+function AwaitingApproval({ tasks }: { tasks: PublishingTask[] }) {
+  return (
+    <div class="mt-6 rounded border-2 border-orange-200 dark:border-orange-900 bg-orange-50 dark:bg-orange-950 py-2 px-3">
+      <p class="font-semibold">Awaiting approval</p>
+      <ul class="mt-1">
+        {tasks.map((task) => (
+          <li key={task.id}>
+            <a class="link" href={`/status/${task.id}`}>
+              {task.packageVersion}
+            </a>
+            {task.user && (
+              <span class="text-secondary">
+                {` published by ${task.user.name}`}
+              </span>
+            )}
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
 export const handler = define.handlers({
   async GET(ctx) {
     const res = await packageDataWithDocs(
@@ -96,7 +124,17 @@ export const handler = define.handlers({
       downloads,
     } = res as DocsData;
 
-    if (scopeMember && pkg.versionCount === 0) {
+    let stagedTasks: PublishingTask[] = [];
+    if (scopeMember) {
+      const tasksResp = await ctx.state.api.get<PublishingTask[]>(
+        path`/scopes/${pkg.scope}/packages/${pkg.name}/publishing_tasks`,
+      );
+      if (tasksResp.ok) {
+        stagedTasks = tasksResp.data.filter((task) => task.status === "staged");
+      }
+    }
+
+    if (scopeMember && pkg.versionCount === 0 && stagedTasks.length === 0) {
       return new Response(null, {
         status: 303,
         headers: {
@@ -123,6 +161,7 @@ export const handler = define.handlers({
         selectedVersion,
         docs,
         member: scopeMember,
+        stagedTasks,
       },
       headers: { ...(ctx.params.version ? { "X-Robots-Tag": "noindex" } : {}) },
     };

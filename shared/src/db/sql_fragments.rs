@@ -28,17 +28,17 @@ pub const USER_SELECT_FULL: &str = r#"id, name, email, avatar_url, updated_at, c
   ) = 'outbound'
 ) END) as "newer_ticket_messages_count" "#;
 
-pub const SCOPE_SELECT: &str = r#"scope, description, creator, package_limit, new_package_per_week_limit, publish_attempts_per_week_limit, verify_oidc_actor, require_publishing_from_ci, updated_at, created_at"#;
+pub const SCOPE_SELECT: &str = r#"scope, description, creator, package_limit, new_package_per_week_limit, publish_attempts_per_week_limit, verify_oidc_actor, require_publishing_from_ci, publish_approval, updated_at, created_at"#;
 
-pub const PACKAGE_SELECT: &str = r#"scope, name, description, github_repository_id, runtime_compat, readme_source::text AS readme_source, when_featured, is_archived, updated_at, created_at"#;
+pub const PACKAGE_SELECT: &str = r#"scope, name, description, github_repository_id, runtime_compat, readme_source::text AS readme_source, when_featured, is_archived, publish_approval, updated_at, created_at"#;
 
-pub const PACKAGE_SELECT_JOINED: &str = r#"packages.scope "package_scope", packages.name "package_name", packages.description "package_description", packages.github_repository_id "package_github_repository_id", packages.runtime_compat "package_runtime_compat", packages.readme_source::text "package_readme_source", packages.when_featured "package_when_featured", packages.is_archived "package_is_archived", packages.updated_at "package_updated_at", packages.created_at "package_created_at",
+pub const PACKAGE_SELECT_JOINED: &str = r#"packages.scope "package_scope", packages.name "package_name", packages.description "package_description", packages.github_repository_id "package_github_repository_id", packages.runtime_compat "package_runtime_compat", packages.readme_source::text "package_readme_source", packages.when_featured "package_when_featured", packages.is_archived "package_is_archived", packages.publish_approval "package_publish_approval", packages.updated_at "package_updated_at", packages.created_at "package_created_at",
 (SELECT COUNT(created_at) FROM package_versions WHERE scope = packages.scope AND name = packages.name) as "package_version_count",
 (SELECT version FROM package_versions WHERE scope = packages.scope AND name = packages.name AND is_yanked = false ORDER BY (version NOT LIKE '%-%') DESC, version DESC LIMIT 1) as "package_latest_version",
 (SELECT meta FROM package_versions WHERE scope = packages.scope AND name = packages.name AND is_yanked = false ORDER BY (version NOT LIKE '%-%') DESC, version DESC LIMIT 1) as "package_version_meta""#;
 
 // Base package columns without version aggregates (for use with lateral joins in list queries)
-pub const PACKAGE_BASE_SELECT_JOINED: &str = r#"packages.scope "package_scope", packages.name "package_name", packages.description "package_description", packages.github_repository_id "package_github_repository_id", packages.runtime_compat "package_runtime_compat", packages.readme_source::text "package_readme_source", packages.when_featured "package_when_featured", packages.is_archived "package_is_archived", packages.updated_at "package_updated_at", packages.created_at "package_created_at""#;
+pub const PACKAGE_BASE_SELECT_JOINED: &str = r#"packages.scope "package_scope", packages.name "package_name", packages.description "package_description", packages.github_repository_id "package_github_repository_id", packages.runtime_compat "package_runtime_compat", packages.readme_source::text "package_readme_source", packages.when_featured "package_when_featured", packages.is_archived "package_is_archived", packages.publish_approval "package_publish_approval", packages.updated_at "package_updated_at", packages.created_at "package_created_at""#;
 
 // Version aggregate columns from lateral join aliases (SELECT clause)
 pub const PACKAGE_VERSION_AGG_SELECT: &str = r#"COALESCE(pv_count.cnt, 0) as "package_version_count", pv_latest.version as "package_latest_version", pv_latest.meta as "package_version_meta""#;
@@ -48,7 +48,7 @@ pub const PACKAGE_VERSION_LATERAL_JOINS: &str = r#"LEFT JOIN LATERAL (SELECT COU
 
 pub const GITHUB_REPOSITORY_SELECT_JOINED: &str = r#"github_repositories.id "github_repository_id", github_repositories.owner "github_repository_owner", github_repositories.name "github_repository_name", github_repositories.updated_at "github_repository_updated_at", github_repositories.created_at "github_repository_created_at""#;
 
-pub const SCOPE_SELECT_JOINED: &str = r#"scopes.scope as "scope_scope", scopes.description as "scope_description", scopes.creator as "scope_creator", scopes.package_limit as "scope_package_limit", scopes.new_package_per_week_limit as "scope_new_package_per_week_limit", scopes.publish_attempts_per_week_limit as "scope_publish_attempts_per_week_limit", scopes.verify_oidc_actor as "scope_verify_oidc_actor", scopes.require_publishing_from_ci as "scope_require_publishing_from_ci", scopes.updated_at as "scope_updated_at", scopes.created_at as "scope_created_at""#;
+pub const SCOPE_SELECT_JOINED: &str = r#"scopes.scope as "scope_scope", scopes.description as "scope_description", scopes.creator as "scope_creator", scopes.package_limit as "scope_package_limit", scopes.new_package_per_week_limit as "scope_new_package_per_week_limit", scopes.publish_attempts_per_week_limit as "scope_publish_attempts_per_week_limit", scopes.verify_oidc_actor as "scope_verify_oidc_actor", scopes.require_publishing_from_ci as "scope_require_publishing_from_ci", scopes.publish_approval as "scope_publish_approval", scopes.updated_at as "scope_updated_at", scopes.created_at as "scope_created_at""#;
 
 pub const SCOPE_USAGE_SELECT: &str = r#"(SELECT COUNT(created_at) FROM packages WHERE packages.scope = scopes.scope) AS "usage_package",
 (SELECT COUNT(created_at) FROM packages WHERE packages.scope = scopes.scope AND created_at > now() - '1 week'::interval) AS "usage_new_package_per_week",
@@ -76,7 +76,7 @@ pub const SCOPE_INVITE_SELECT: &str =
 
 pub const TOKEN_SELECT: &str = r#"id, hash, user_id, type::text AS type, description, expires_at, permissions, updated_at, created_at"#;
 
-pub const PUBLISHING_TASK_SELECT: &str = r#"id, status::text AS status, error, user_id, package_scope, package_name, package_version, config_file, created_at, updated_at"#;
+pub const PUBLISHING_TASK_SELECT: &str = r#"id, status::text AS status, error, user_id, package_scope, package_name, package_version, config_file, approval_policy, tarball_hash, staged_at, created_at, updated_at"#;
 
 pub const OAUTH_STATE_SELECT: &str = "csrf_token, pkce_code_verifier, redirect_url, user_id, updated_at, created_at";
 
@@ -91,7 +91,7 @@ pub const NPM_TARBALL_SELECT: &str = r#"scope, name, version, revision, sha1, sh
 
 pub const PACKAGE_VERSION_DEPENDENCY_SELECT: &str = r#"package_scope, package_name, package_version, dependency_kind::text AS dependency_kind, dependency_name, dependency_constraint, dependency_path, dependency_fallback_url, updated_at, created_at"#;
 
-pub const PUBLISHING_TASK_SELECT_JOINED: &str = r#"publishing_tasks.id as "task_id", publishing_tasks.status::text as "task_status", publishing_tasks.error as "task_error", publishing_tasks.user_id as "task_user_id", publishing_tasks.package_scope as "task_package_scope", publishing_tasks.package_name as "task_package_name", publishing_tasks.package_version as "task_package_version", publishing_tasks.config_file as "task_config_file", publishing_tasks.created_at as "task_created_at", publishing_tasks.updated_at as "task_updated_at""#;
+pub const PUBLISHING_TASK_SELECT_JOINED: &str = r#"publishing_tasks.id as "task_id", publishing_tasks.status::text as "task_status", publishing_tasks.error as "task_error", publishing_tasks.user_id as "task_user_id", publishing_tasks.package_scope as "task_package_scope", publishing_tasks.package_name as "task_package_name", publishing_tasks.package_version as "task_package_version", publishing_tasks.config_file as "task_config_file", publishing_tasks.approval_policy as "task_approval_policy", publishing_tasks.tarball_hash as "task_tarball_hash", publishing_tasks.staged_at as "task_staged_at", publishing_tasks.created_at as "task_created_at", publishing_tasks.updated_at as "task_updated_at""#;
 
 pub const SCOPE_INVITE_SELECT_JOINED: &str = r#"scope_invites.scope as "scope_invite_scope", scope_invites.target_user_id as "scope_invite_target_user_id", scope_invites.requesting_user_id as "scope_invite_requesting_user_id", scope_invites.updated_at as "scope_invite_updated_at", scope_invites.created_at as "scope_invite_created_at",
         target_user.id as "target_user_id", target_user.name as "target_user_name", target_user.avatar_url as "target_user_avatar_url", target_user.github_id as "target_user_github_id", target_user.gitlab_id as "target_user_gitlab_id", target_user.updated_at as "target_user_updated_at", target_user.created_at as "target_user_created_at",
@@ -176,6 +176,7 @@ from_row!(Scope {
   publish_attempts_per_week_limit,
   verify_oidc_actor,
   require_publishing_from_ci,
+  publish_approval,
   updated_at,
   created_at,
 });
@@ -206,6 +207,7 @@ from_row!(Package {
   when_featured,
   is_archived,
   readme_source,
+  publish_approval,
 });
 
 from_row!(GithubRepository {
@@ -286,6 +288,18 @@ from_row!(PublishingTask {
   package_version,
   config_file,
   user_id,
+  approval_policy,
+  tarball_hash,
+  staged_at,
+  created_at,
+  updated_at,
+});
+
+from_row!(PublishApproval {
+  task_id,
+  user_id,
+  decision,
+  tarball_hash,
   created_at,
   updated_at,
 });

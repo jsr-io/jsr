@@ -39,7 +39,12 @@ const CORS_CONFIG: Record<BackendForCors, CORSConfig> = {
   api: {
     allowOrigins: "*",
     allowMethods: ["HEAD", "GET", "POST", "PUT", "PATCH", "DELETE"],
-    allowHeaders: ["Authorization", "X-Cloud-Trace-Context", "Content-Type"],
+    allowHeaders: [
+      "Authorization",
+      "X-Cloud-Trace-Context",
+      "Content-Type",
+      "X-JSR-Client-Features",
+    ],
     exposeHeaders: "*",
     maxAge: 3600,
   },

@@ -654,6 +654,25 @@ pub async fn update_handler(mut req: Request<Body>) -> ApiResult<ApiPackage> {
 
       Ok(ApiPackage::from((package, repo, meta)))
     }
+    ApiUpdatePackageRequest::PublishApproval(publish_approval) => {
+      if let Some(shared::models::PackagePublishApproval::Policy(policy)) =
+        &publish_approval
+        && !policy.is_valid()
+      {
+        return Err(ApiError::InvalidPublishApprovalPolicy);
+      }
+      let package = db
+        .update_package_publish_approval(
+          &user.id,
+          sudo,
+          &scope,
+          &package_name,
+          publish_approval.as_ref(),
+        )
+        .await?;
+
+      Ok(ApiPackage::from((package, repo, meta)))
+    }
     ApiUpdatePackageRequest::ReadmeSource(source) => {
       let package = db
         .update_package_source(
@@ -1054,6 +1073,9 @@ pub async fn version_publish_handler(
   let buckets = req.data::<Buckets>().unwrap().clone();
   let publish_queue = req.data::<PublishQueue>().unwrap().0.clone();
   let task_dispatch = req.data::<TaskDispatch>().unwrap().clone();
+  let registry_url = req.data::<RegistryUrl>().unwrap().0.clone();
+  let supports_staged =
+    super::publishing_task::supports_staged_publishing(&req);
 
   let iam = req.iam();
   let (access_restriction, user_id) = iam
@@ -1082,7 +1104,10 @@ pub async fn version_publish_handler(
     CreatePublishingTaskResult::Created(publishing_task) => publishing_task,
     CreatePublishingTaskResult::Exists(task) => {
       return Err(ApiError::DuplicateVersionPublish {
-        task: Box::new(task.into()),
+        task: Box::new(
+          ApiPublishingTask::from(task)
+            .for_client(supports_staged, registry_url.as_str()),
+        ),
       });
     }
     CreatePublishingTaskResult::WeeklyPublishAttemptsLimitExceeded(limit) => {
@@ -1161,6 +1186,9 @@ pub async fn version_publish_handler(
     // Otherwise, we can just propagate the error.
     upload_result?;
 
+    db.set_publishing_task_tarball_hash(publishing_task.id, &hash)
+      .await?;
+
     if let Some(queue) = publish_queue {
       let body = serde_json::to_vec(&publishing_task.id).unwrap();
       queue.send(body.into()).await?;
@@ -1185,7 +1213,10 @@ pub async fn version_publish_handler(
     return Err(err);
   }
 
-  Ok((publishing_task, user).into())
+  Ok(
+    ApiPublishingTask::from((publishing_task, user))
+      .for_client(supports_staged, registry_url.as_str()),
+  )
 }
 
 /// Mark a publishing task that never reached the publish queue as failed, so

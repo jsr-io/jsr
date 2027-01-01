@@ -197,6 +197,24 @@ async fn update_handler(
       db.scope_set_description(&user.id, sudo, &scope, description)
         .await?
     }
+    ApiUpdateScopeRequest::PublishApproval(policy) => {
+      let (user, sudo) = iam.check_scope_admin_access(&scope).await?;
+      if let Some(policy) = &policy
+        && !policy.is_valid()
+      {
+        return Err(ApiError::InvalidPublishApprovalPolicy);
+      }
+      let updated = db
+        .scope_set_publish_approval(&user.id, sudo, &scope, policy.as_ref())
+        .await?;
+      let registry_url = &req.data::<RegistryUrl>().unwrap().0;
+      req
+        .data::<shared::external::cloudflare::CachePurge>()
+        .unwrap()
+        .purge(shared::s3_paths::scope_api_cache_urls(registry_url, &scope))
+        .await;
+      updated
+    }
   };
 
   let user = db

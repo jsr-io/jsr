@@ -1,0 +1,15 @@
+{{#*inline "text_inner"}}
+Hey {{ name }},
+
+Version {{ version }} of @{{ scope }}/{{ package }} was published{{#if publisher}} by {{ publisher }}{{/if}} and is waiting for approval before it can be installed.
+
+Review the files and approve or reject it here:
+
+{{ registry_url }}status/{{ task_id }}
+
+If you did not expect this release, reject it and contact {{ registry_name }} support at {{ support_email }}.
+
+Cheers,
+{{ registry_name }}
+{{/inline}}
+{{> base.txt }}

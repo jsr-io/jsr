@@ -196,6 +196,7 @@ export class API {
       }
     }
     const headers = new Headers();
+    headers.set("X-JSR-Client-Features", "staged-publishing");
     if (this.#token && !req.anonymous) {
       headers.append("Authorization", `Bearer ${this.#token}`);
     }

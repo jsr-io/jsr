@@ -13,6 +13,11 @@ import { assertOk, path } from "../../../utils/api.ts";
 import { QuotaCard } from "../../../components/QuotaCard.tsx";
 import { scopeIAM } from "../../../utils/iam.ts";
 import { TicketModal } from "../../../islands/TicketModal.tsx";
+import {
+  describePublishApproval,
+  PublishApprovalFields,
+  publishApprovalFromForm,
+} from "../../../components/PublishApprovalFields.tsx";
 
 export default define.page<typeof handler>(function ScopeSettingsPage(
   { data, state },
@@ -25,6 +30,7 @@ export default define.page<typeof handler>(function ScopeSettingsPage(
       <ScopeQuotas scope={data.scope} user={state.user!} />
       <GitHubActionsSecurity scope={data.scope} />
       <RequirePublishingFromCI scope={data.scope} />
+      <RequirePublishApproval scope={data.scope} />
       <DeleteScope scope={data.scope} />
     </div>
   );
@@ -226,6 +232,61 @@ function RequirePublishingFromCI({ scope }: { scope: FullScope }) {
   );
 }
 
+function RequirePublishApproval({ scope }: { scope: FullScope }) {
+  const policy = scope.publishApproval;
+  return (
+    <div class="mb-12 mt-12">
+      <h2 class="text-lg sm:text-xl font-semibold">
+        Require approval for new versions
+      </h2>
+      <p class="mt-2 text-secondary max-w-2xl">
+        New versions are uploaded as usual, but can't be installed until enough
+        scope members approve them on JSR. A leaked token or a compromised CI
+        workflow can then no longer publish an installable version on its own.
+        The publisher can't approve their own version, and a single rejection
+        stops the version for good.
+      </p>
+      <p class="mt-4 text-secondary max-w-2xl">
+        This setting is currently{" "}
+        <span class="font-semibold">{policy ? "enabled" : "disabled"}</span>.
+        {" "}
+        {policy
+          ? `New versions need approval from ${
+            describePublishApproval(policy)
+          }. Packages can override this in their own settings.`
+          : "New versions become installable as soon as they are published, unless a package requires approval in its own settings."}
+      </p>
+      <form
+        class="mt-8 max-w-4xl flex flex-col items-start gap-4"
+        method="POST"
+      >
+        <PublishApprovalFields policy={policy} />
+        <div class="flex flex-wrap gap-4">
+          <button
+            name="action"
+            value="enablePublishApproval"
+            class="button-primary"
+            type="submit"
+          >
+            {policy ? "Save changes" : "Require approval"}
+          </button>
+          {policy && (
+            <button
+              name="action"
+              value="disablePublishApproval"
+              class="button-danger"
+              type="submit"
+              formNoValidate
+            >
+              Stop requiring approval
+            </button>
+          )}
+        </div>
+      </form>
+    </div>
+  );
+}
+
 interface CardButtonProps {
   title: ComponentChildren;
   description: ComponentChildren;
@@ -342,6 +403,25 @@ export const handler = define.handlers({
         const res = await ctx.state.api.patch(
           path`/scopes/${scope}`,
           { requirePublishingFromCI: value },
+        );
+        if (!res.ok && res.code === "scopeNotFound") {
+          throw new HttpError(404, "The scope was not found.");
+        }
+        assertOk(res);
+        return new Response(null, {
+          status: 303,
+          headers: { Location: `/@${scope}/~/settings` },
+        });
+      }
+      case "enablePublishApproval":
+      case "disablePublishApproval": {
+        const res = await ctx.state.api.patch(
+          path`/scopes/${scope}`,
+          {
+            publishApproval: action === "enablePublishApproval"
+              ? publishApprovalFromForm(form)
+              : null,
+          },
         );
         if (!res.ok && res.code === "scopeNotFound") {
           throw new HttpError(404, "The scope was not found.");

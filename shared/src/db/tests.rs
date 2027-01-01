@@ -149,6 +149,8 @@ async fn claim_stale_publishing_tasks() {
     ("3.0.0", PublishingTaskStatus::Processed),
     ("4.0.0", PublishingTaskStatus::Success),
     ("5.0.0", PublishingTaskStatus::Failure),
+    ("6.0.0", PublishingTaskStatus::Staged),
+    ("7.0.0", PublishingTaskStatus::Rejected),
   ] {
     let version: Version = version_str.try_into().unwrap();
     let CreatePublishingTaskResult::Created((pt, _)) = db
@@ -179,6 +181,15 @@ async fn claim_stale_publishing_tasks() {
         PublishingTaskStatus::Success,
       ],
       PublishingTaskStatus::Failure => &[PublishingTaskStatus::Failure],
+      PublishingTaskStatus::Staged => &[
+        PublishingTaskStatus::Processing,
+        PublishingTaskStatus::Staged,
+      ],
+      PublishingTaskStatus::Rejected => &[
+        PublishingTaskStatus::Processing,
+        PublishingTaskStatus::Staged,
+        PublishingTaskStatus::Rejected,
+      ],
     };
     let mut prev = PublishingTaskStatus::Pending;
     for next in path {
@@ -2008,4 +2019,304 @@ async fn publish_notification_recipients() {
     scopes,
     [("other".to_string(), true), ("scope".to_string(), true)]
   );
+}
+
+fn staged_version() -> StagedVersion {
+  StagedVersion {
+    readme_path: None,
+    exports: ExportsMap::mock(),
+    uses_npm: false,
+    meta: Default::default(),
+    license: "MIT".to_string(),
+    files: vec![StagedFile {
+      path: "/mod.ts".try_into().unwrap(),
+      size: 10,
+      checksum: Some("sha256-abc".to_string()),
+    }],
+    dependencies: vec![StagedDependency {
+      kind: DependencyKind::Npm,
+      name: "chalk".to_string(),
+      constraint: "^5".to_string(),
+      path: "".to_string(),
+      fallback_url: None,
+    }],
+    npm_tarball: StagedNpmTarball {
+      revision: NPM_TARBALL_REVISION as i32,
+      sha1: "sha1".to_string(),
+      sha512: "sha512".to_string(),
+      size: 1,
+      bin: Default::default(),
+    },
+    rekor_log_id: None,
+  }
+}
+
+#[tokio::test]
+async fn staged_publishing() {
+  let db = EphemeralDatabase::create().await;
+
+  let author = db
+    .insert_user(NewUser {
+      name: "author",
+      ..Default::default()
+    })
+    .await
+    .unwrap();
+  let admin = db
+    .insert_user(NewUser {
+      name: "admin",
+      ..Default::default()
+    })
+    .await
+    .unwrap();
+  let member = db
+    .insert_user(NewUser {
+      name: "member",
+      ..Default::default()
+    })
+    .await
+    .unwrap();
+  let scope: ScopeName = "scope".try_into().unwrap();
+  let package: PackageName = "package".try_into().unwrap();
+  let config_file: PackagePath = "/jsr.json".try_into().unwrap();
+  db.create_scope(
+    &author.id,
+    false,
+    &scope,
+    author.id,
+    &ScopeDescription::default(),
+  )
+  .await
+  .unwrap();
+  db.add_user_to_scope(NewScopeMember {
+    scope: &scope,
+    user_id: admin.id,
+    is_admin: true,
+  })
+  .await
+  .unwrap();
+  db.add_user_to_scope(NewScopeMember {
+    scope: &scope,
+    user_id: member.id,
+    is_admin: false,
+  })
+  .await
+  .unwrap();
+  db.create_package(&scope, &package).await.unwrap();
+
+  let scope_policy = PublishApprovalPolicy {
+    count: 1,
+    approvers: PublishApprovers::Admins,
+    exclude_author: true,
+  };
+  db.scope_set_publish_approval(&author.id, false, &scope, Some(&scope_policy))
+    .await
+    .unwrap();
+
+  let create = |version: &'static str| {
+    let db = &db;
+    let scope = &scope;
+    let package = &package;
+    let config_file = &config_file;
+    let author = author.id;
+    async move {
+      let version: Version = version.try_into().unwrap();
+      let CreatePublishingTaskResult::Created((task, _)) = db
+        .create_publishing_task(NewPublishingTask {
+          user_id: Some(author),
+          package_scope: scope,
+          package_name: package,
+          package_version: &version,
+          config_file,
+        })
+        .await
+        .unwrap()
+      else {
+        unreachable!()
+      };
+      db.set_publishing_task_tarball_hash(task.id, "sha256-tarball")
+        .await
+        .unwrap();
+      db.update_publishing_task_status(
+        None,
+        task.id,
+        PublishingTaskStatus::Pending,
+        PublishingTaskStatus::Processing,
+        None,
+      )
+      .await
+      .unwrap();
+      db.stage_publishing_task(task.id, &staged_version())
+        .await
+        .unwrap()
+    }
+  };
+
+  let task = create("1.0.0").await;
+  assert_eq!(task.status, PublishingTaskStatus::Staged);
+  let policy = task.approval_policy.clone().unwrap();
+  assert_eq!(policy.source, ApprovalPolicySource::Scope);
+  assert_eq!(policy.count, 1);
+
+  db.scope_set_publish_approval(&author.id, false, &scope, None)
+    .await
+    .unwrap();
+  let (task, _) = db.get_publishing_task(task.id).await.unwrap().unwrap();
+  assert_eq!(task.approval_policy, Some(policy));
+
+  let version: Version = "1.0.0".try_into().unwrap();
+  assert!(
+    db.get_package_version(&scope, &package, &version)
+      .await
+      .unwrap()
+      .is_none()
+  );
+
+  let res = db
+    .decide_publish_approval(task.id, author.id, PublishDecision::Approve)
+    .await
+    .unwrap();
+  assert!(matches!(res, PublishDecisionResult::NotEligible));
+  let res = db
+    .decide_publish_approval(task.id, member.id, PublishDecision::Approve)
+    .await
+    .unwrap();
+  assert!(matches!(res, PublishDecisionResult::NotEligible));
+
+  db.insert_provenance_statement(&scope, &package, &version, "rekor-1")
+    .await
+    .unwrap();
+  assert_eq!(
+    db.get_staged_version(task.id)
+      .await
+      .unwrap()
+      .unwrap()
+      .rekor_log_id
+      .as_deref(),
+    Some("rekor-1")
+  );
+
+  let PublishDecisionResult::Decided(task) = db
+    .decide_publish_approval(task.id, admin.id, PublishDecision::Approve)
+    .await
+    .unwrap()
+  else {
+    unreachable!()
+  };
+  assert_eq!(task.status, PublishingTaskStatus::Processed);
+  let pv = db
+    .get_package_version(&scope, &package, &version)
+    .await
+    .unwrap()
+    .unwrap();
+  assert_eq!(pv.user_id, Some(author.id));
+  assert_eq!(pv.rekor_log_id.as_deref(), Some("rekor-1"));
+  assert!(pv.meta.has_provenance);
+  let files = db
+    .list_package_files(&scope, &package, &version)
+    .await
+    .unwrap();
+  assert_eq!(files.len(), 1);
+  let deps = db
+    .list_package_version_dependencies(&scope, &package, &version)
+    .await
+    .unwrap();
+  assert_eq!(deps.len(), 1);
+  assert_eq!(
+    db.list_npm_tarballs_for_version(&scope, &package, &version)
+      .await
+      .unwrap()
+      .len(),
+    1
+  );
+
+  let res = db
+    .decide_publish_approval(task.id, admin.id, PublishDecision::Reject)
+    .await
+    .unwrap();
+  assert!(matches!(res, PublishDecisionResult::NotStaged(_)));
+
+  let package_policy = PackagePublishApproval::Policy(PublishApprovalPolicy {
+    count: 2,
+    approvers: PublishApprovers::Members,
+    exclude_author: true,
+  });
+  db.update_package_publish_approval(
+    &author.id,
+    false,
+    &scope,
+    &package,
+    Some(&package_policy),
+  )
+  .await
+  .unwrap();
+  let task = create("2.0.0").await;
+  let policy = task.approval_policy.clone().unwrap();
+  assert_eq!(policy.source, ApprovalPolicySource::Package);
+  assert_eq!(policy.count, 2);
+
+  let PublishDecisionResult::Decided(task) = db
+    .decide_publish_approval(task.id, member.id, PublishDecision::Approve)
+    .await
+    .unwrap()
+  else {
+    unreachable!()
+  };
+  assert_eq!(task.status, PublishingTaskStatus::Staged);
+  let PublishDecisionResult::Decided(task) = db
+    .decide_publish_approval(task.id, member.id, PublishDecision::Reject)
+    .await
+    .unwrap()
+  else {
+    unreachable!()
+  };
+  assert_eq!(task.status, PublishingTaskStatus::Rejected);
+  assert!(
+    db.get_package_version(&scope, &package, &"2.0.0".try_into().unwrap())
+      .await
+      .unwrap()
+      .is_none()
+  );
+
+  let res = db
+    .create_publishing_task(NewPublishingTask {
+      user_id: Some(author.id),
+      package_scope: &scope,
+      package_name: &package,
+      package_version: &"2.0.0".try_into().unwrap(),
+      config_file: &config_file,
+    })
+    .await
+    .unwrap();
+  assert!(matches!(res, CreatePublishingTaskResult::Exists(_)));
+
+  db.update_package_publish_approval(
+    &author.id,
+    false,
+    &scope,
+    &package,
+    Some(&PackagePublishApproval::Off(PublishApprovalOff {
+      required: NotRequired,
+    })),
+  )
+  .await
+  .unwrap();
+  db.scope_set_publish_approval(&author.id, false, &scope, Some(&scope_policy))
+    .await
+    .unwrap();
+  let version: Version = "3.0.0".try_into().unwrap();
+  let CreatePublishingTaskResult::Created((task, _)) = db
+    .create_publishing_task(NewPublishingTask {
+      user_id: Some(author.id),
+      package_scope: &scope,
+      package_name: &package,
+      package_version: &version,
+      config_file: &config_file,
+    })
+    .await
+    .unwrap()
+  else {
+    unreachable!()
+  };
+  assert_eq!(task.approval_policy, None);
 }
