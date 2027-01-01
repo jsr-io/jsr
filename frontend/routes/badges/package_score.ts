@@ -4,6 +4,7 @@ import { accepts } from "@std/http/negotiation";
 import { Package } from "../../utils/api_types.ts";
 import { assertOk, path } from "../../utils/api.ts";
 import { define } from "../../util.ts";
+import { shieldsBadge } from "../../utils/badge.ts";
 import { primaryColor, secondaryColor } from "../../utils/colors.ts";
 
 export const handler = define.handlers({
@@ -33,31 +34,7 @@ export const handler = define.handlers({
         color: primaryColor,
       });
     } else {
-      const url = new URL("https://jsr.io" + ctx.url.pathname + ctx.url.search);
-
-      const shieldsUrl = new URL("https://img.shields.io/endpoint");
-      shieldsUrl.search = url.search;
-      shieldsUrl.searchParams.set("url", url.href);
-      shieldsUrl.searchParams.set("logo", "jsr");
-      shieldsUrl.searchParams.set("logoSize", "auto");
-      shieldsUrl.searchParams.set("cacheSeconds", "300");
-
-      if (!ctx.url.searchParams.has("logoColor")) {
-        shieldsUrl.searchParams.set("logoColor", primaryColor);
-      }
-
-      const res = await fetch(shieldsUrl);
-
-      return new Response(res.body, {
-        status: res.status,
-        headers: {
-          "access-control-allow-origin": res.headers.get(
-            "access-control-allow-origin",
-          )!,
-          "cache-control": res.headers.get("cache-control")!,
-          "content-type": res.headers.get("content-type")!,
-        },
-      });
+      return shieldsBadge(ctx.url);
     }
   },
 });
