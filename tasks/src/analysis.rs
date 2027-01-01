@@ -536,6 +536,20 @@ fn entrypoints_missing_module_doc(
       continue;
     }
 
+    // Modules that export a single documented symbol count as having module-level
+    // docs (jsr-io/jsr#183).
+    let mut exported_symbols = document.symbols.iter().filter(|symbol| {
+      symbol.declarations.iter().any(|decl| {
+        decl.declaration_kind != deno_doc::node::DeclarationKind::Private
+      })
+    });
+    if let (Some(symbol), None) =
+      (exported_symbols.next(), exported_symbols.next())
+      && symbol_has_doc(symbol, documents_by_url)
+    {
+      continue;
+    }
+
     let name = url_to_export
       .get(specifier.as_str())
       .cloned()
@@ -545,6 +559,34 @@ fn entrypoints_missing_module_doc(
 
   missing.truncate(MAX_ENTRYPOINTS_WITHOUT_DOCS);
   missing
+}
+
+fn symbol_has_doc(
+  symbol: &deno_doc::node::Symbol,
+  documents_by_url: &ParseOutput,
+) -> bool {
+  symbol.declarations.iter().any(|decl| {
+    if decl.declaration_kind == deno_doc::node::DeclarationKind::Private {
+      return false;
+    }
+    if !decl.js_doc.is_empty() {
+      return true;
+    }
+    if let deno_doc::node::DeclarationDef::Reference(ref_def) = &decl.def
+      && let Ok(target_url) = ModuleSpecifier::parse(&ref_def.target.filename)
+      && let Some(target_doc) = documents_by_url.get(&target_url)
+    {
+      return target_doc.symbols.iter().any(|target_sym| {
+        target_sym.declarations.iter().any(|target_decl| {
+          target_decl.location == ref_def.target
+            && target_decl.declaration_kind
+              != deno_doc::node::DeclarationKind::Private
+            && !target_decl.js_doc.is_empty()
+        })
+      });
+    }
+    false
+  })
 }
 
 fn percentage_of_symbols_with_docs(documents_by_url: &ParseOutput) -> f32 {
@@ -1616,5 +1658,192 @@ mod tests {
       super::entrypoints_missing_module_doc(&output, None, false, &exports);
 
     assert!(missing.is_empty(), "JSON modules should be skipped");
+  }
+
+  #[test]
+  fn entrypoints_missing_docs_allows_single_documented_symbol() {
+    let private_symbol = make_symbol(
+      "helper",
+      vec![deno_doc::node::Declaration {
+        location: make_location(),
+        declaration_kind: deno_doc::node::DeclarationKind::Private,
+        js_doc: make_js_doc(None),
+        def: make_fn_decl(true),
+      }],
+    );
+    let documented_export = make_symbol(
+      "assert",
+      vec![make_declaration(
+        make_js_doc(Some("Asserts a condition.")),
+        make_fn_decl(true),
+      )],
+    );
+    let doc =
+      make_document(make_js_doc(None), vec![private_symbol, documented_export]);
+
+    let mut output = indexmap::IndexMap::new();
+    output.insert(
+      deno_ast::ModuleSpecifier::parse("file:///assert.ts").unwrap(),
+      doc,
+    );
+
+    let exports = shared::models::ExportsMap::new(indexmap::indexmap! {
+      "./assert".to_string() => "./assert.ts".to_string(),
+    });
+
+    let missing =
+      super::entrypoints_missing_module_doc(&output, None, false, &exports);
+
+    assert!(
+      missing.is_empty(),
+      "Single documented exported symbol should count as module doc, got: {:?}",
+      missing
+    );
+  }
+
+  #[test]
+  fn entrypoints_missing_docs_requires_doc_on_single_symbol() {
+    let undocumented_export = make_symbol(
+      "assert",
+      vec![make_declaration(make_js_doc(None), make_fn_decl(true))],
+    );
+    let doc = make_document(make_js_doc(None), vec![undocumented_export]);
+
+    let mut output = indexmap::IndexMap::new();
+    output.insert(
+      deno_ast::ModuleSpecifier::parse("file:///assert.ts").unwrap(),
+      doc,
+    );
+
+    let exports = shared::models::ExportsMap::new(indexmap::indexmap! {
+      "./assert".to_string() => "./assert.ts".to_string(),
+    });
+
+    let missing =
+      super::entrypoints_missing_module_doc(&output, None, false, &exports);
+
+    assert_eq!(missing, vec!["./assert".to_string()]);
+  }
+
+  #[test]
+  fn entrypoints_missing_docs_requires_module_doc_for_multiple_symbols() {
+    let first = make_symbol(
+      "foo",
+      vec![make_declaration(
+        make_js_doc(Some("Foo doc.")),
+        make_fn_decl(true),
+      )],
+    );
+    let second = make_symbol(
+      "bar",
+      vec![make_declaration(
+        make_js_doc(Some("Bar doc.")),
+        make_fn_decl(true),
+      )],
+    );
+    let doc = make_document(make_js_doc(None), vec![first, second]);
+
+    let mut output = indexmap::IndexMap::new();
+    output.insert(
+      deno_ast::ModuleSpecifier::parse("file:///mod.ts").unwrap(),
+      doc,
+    );
+
+    let exports = shared::models::ExportsMap::new(indexmap::indexmap! {
+      ".".to_string() => "./mod.ts".to_string(),
+    });
+
+    let missing =
+      super::entrypoints_missing_module_doc(&output, None, false, &exports);
+
+    assert_eq!(missing, vec![".".to_string()]);
+  }
+
+  #[test]
+  fn entrypoints_missing_docs_allows_single_documented_reexport() {
+    let target_location = deno_doc::Location {
+      filename: "file:///internal.ts".into(),
+      line: 1,
+      col: 0,
+      byte_index: 0,
+    };
+
+    let internal_symbol = make_symbol(
+      "assert",
+      vec![deno_doc::node::Declaration {
+        location: target_location.clone(),
+        declaration_kind: deno_doc::node::DeclarationKind::Export,
+        js_doc: make_js_doc(Some("Asserts a condition.")),
+        def: make_fn_decl(true),
+      }],
+    );
+    let internal_doc =
+      make_document(make_js_doc(Some("Internal")), vec![internal_symbol]);
+
+    let reexport_symbol = make_symbol(
+      "assert",
+      vec![make_declaration(
+        make_js_doc(None),
+        deno_doc::node::DeclarationDef::Reference(
+          deno_doc::node::ReferenceDef {
+            target: target_location,
+          },
+        ),
+      )],
+    );
+    let mod_doc = make_document(make_js_doc(None), vec![reexport_symbol]);
+
+    let mut output = indexmap::IndexMap::new();
+    output.insert(
+      deno_ast::ModuleSpecifier::parse("file:///internal.ts").unwrap(),
+      internal_doc,
+    );
+    output.insert(
+      deno_ast::ModuleSpecifier::parse("file:///assert.ts").unwrap(),
+      mod_doc,
+    );
+
+    let exports = shared::models::ExportsMap::new(indexmap::indexmap! {
+      "./assert".to_string() => "./assert.ts".to_string(),
+    });
+
+    let missing =
+      super::entrypoints_missing_module_doc(&output, None, false, &exports);
+
+    assert!(
+      missing.is_empty(),
+      "Single documented re-exported symbol should count as module doc, got: {:?}",
+      missing
+    );
+  }
+
+  #[test]
+  fn entrypoints_missing_docs_allows_single_documented_overloaded_fn() {
+    let symbol = make_symbol(
+      "func",
+      vec![
+        make_declaration(
+          make_js_doc(Some("String variant.")),
+          make_fn_decl(false),
+        ),
+        make_declaration(make_js_doc(None), make_fn_decl(true)),
+      ],
+    );
+    let doc = make_document(make_js_doc(None), vec![symbol]);
+
+    let mut output = indexmap::IndexMap::new();
+    output.insert(
+      deno_ast::ModuleSpecifier::parse("file:///func.ts").unwrap(),
+      doc,
+    );
+
+    let exports = shared::models::ExportsMap::new(indexmap::indexmap! {
+      "./func".to_string() => "./func.ts".to_string(),
+    });
+
+    let missing =
+      super::entrypoints_missing_module_doc(&output, None, false, &exports);
+
+    assert!(missing.is_empty());
   }
 }
