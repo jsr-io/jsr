@@ -235,7 +235,7 @@ shared::errors!(
   },
   InvalidPublishApprovalPolicy {
     status: BAD_REQUEST,
-    "The number of required approvals must be between 1 and 20.",
+    "The number of required approvals must be at least 1.",
   },
   InvalidBearerToken {
     status: UNAUTHORIZED,
