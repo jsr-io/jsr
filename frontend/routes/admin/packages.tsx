@@ -92,12 +92,9 @@ export default define.page<typeof handler>(function Packages({ data, url }) {
             >
               {pkg.whenFeatured && twas(new Date(pkg.whenFeatured).getTime())}
             </TableData>
-            <TableData
-              title={`${pkg.quotas.fileSizeLimit} / ${pkg.quotas.totalSizeLimit} bytes`}
-            >
-              {formatSize(pkg.quotas.fileSizeLimit)}
-              {" / "}
-              {formatSize(pkg.quotas.totalSizeLimit)}
+            <TableData>
+              <div>File: {formatSize(pkg.quotas.fileSizeLimit)}</div>
+              <div>Total: {formatSize(pkg.quotas.totalSizeLimit)}</div>
             </TableData>
             <TableData
               title={new Date(pkg.updatedAt).toISOString().slice(0, 10)}
@@ -120,15 +117,17 @@ export default define.page<typeof handler>(function Packages({ data, url }) {
                 fields={[
                   {
                     name: "fileSizeLimit",
-                    label: "File Size Limit (bytes)",
+                    label: "File Size Limit (MB)",
                     type: "number",
                     value: pkg.quotas.fileSizeLimit,
+                    scale: 1024 * 1024,
                   },
                   {
                     name: "totalSizeLimit",
-                    label: "Total Size Limit (bytes)",
+                    label: "Total Size Limit (MB)",
                     type: "number",
                     value: pkg.quotas.totalSizeLimit,
+                    scale: 1024 * 1024,
                   },
                 ]}
               />
