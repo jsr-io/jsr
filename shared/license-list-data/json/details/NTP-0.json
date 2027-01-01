@@ -8,11 +8,11 @@
   "licenseId": "NTP-0",
   "crossRef": [
     {
-      "match": "N/A",
+      "match": "false",
       "url": "https://github.com/tytso/e2fsprogs/blob/master/lib/et/et_name.c",
       "isValid": true,
-      "isLive": false,
-      "timestamp": "2026-11-25T23:31:17Z",
+      "isLive": true,
+      "timestamp": "2026-12-27T19:29:57Z",
       "isWayBackLink": false,
       "order": 0
     }

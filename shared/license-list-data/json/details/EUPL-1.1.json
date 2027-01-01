@@ -10,30 +10,30 @@
   "crossRef": [
     {
       "match": "N/A",
-      "url": "https://opensource.org/license/EUPL-1.1",
+      "url": "https://joinup.ec.europa.eu/software/page/eupl/licence-eupl",
       "isValid": true,
-      "isLive": true,
-      "timestamp": "2026-11-25T23:36:35Z",
+      "isLive": false,
+      "timestamp": "2026-12-27T19:22:37Z",
       "isWayBackLink": false,
-      "order": 2
+      "order": 0
     },
     {
       "match": "N/A",
       "url": "https://joinup.ec.europa.eu/sites/default/files/custom-page/attachment/eupl1.1.-licence-en_0.pdf",
       "isValid": true,
       "isLive": false,
-      "timestamp": "2026-11-25T23:36:36Z",
+      "timestamp": "2026-12-27T19:22:37Z",
       "isWayBackLink": false,
       "order": 1
     },
     {
       "match": "N/A",
-      "url": "https://joinup.ec.europa.eu/software/page/eupl/licence-eupl",
+      "url": "https://opensource.org/license/EUPL-1.1",
       "isValid": true,
-      "isLive": false,
-      "timestamp": "2026-11-25T23:36:36Z",
+      "isLive": true,
+      "timestamp": "2026-12-27T19:22:37Z",
       "isWayBackLink": false,
-      "order": 0
+      "order": 2
     }
   ],
   "seeAlso": [

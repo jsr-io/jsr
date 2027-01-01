@@ -7,28 +7,10 @@
   "crossRef": [
     {
       "match": "true",
-      "url": "https://fedoraproject.org/wiki/Licensing/TCL",
-      "isValid": true,
-      "isLive": true,
-      "timestamp": "2026-11-25T23:35:27Z",
-      "isWayBackLink": false,
-      "order": 3
-    },
-    {
-      "match": "false",
-      "url": "http://www.tcl.tk/software/tcltk/license.html",
-      "isValid": true,
-      "isLive": true,
-      "timestamp": "2026-11-25T23:35:28Z",
-      "isWayBackLink": false,
-      "order": 2
-    },
-    {
-      "match": "true",
       "url": "https://www.tcl-lang.org/software/tcltk/license.html",
       "isValid": true,
       "isLive": true,
-      "timestamp": "2026-11-25T23:35:30Z",
+      "timestamp": "2026-12-27T19:26:01Z",
       "isWayBackLink": false,
       "order": 1
     },
@@ -37,9 +19,27 @@
       "url": "https://core.tcl-lang.org/tcl/artifact/4e9de7724f48cff19005312340a7f21ac741b94b",
       "isValid": true,
       "isLive": true,
-      "timestamp": "2026-11-25T23:35:30Z",
+      "timestamp": "2026-12-27T19:26:01Z",
       "isWayBackLink": false,
       "order": 0
+    },
+    {
+      "match": "true",
+      "url": "https://fedoraproject.org/wiki/Licensing/TCL",
+      "isValid": true,
+      "isLive": true,
+      "timestamp": "2026-12-27T19:26:02Z",
+      "isWayBackLink": false,
+      "order": 3
+    },
+    {
+      "match": "true",
+      "url": "http://www.tcl.tk/software/tcltk/license.html",
+      "isValid": true,
+      "isLive": true,
+      "timestamp": "2026-12-27T19:26:02Z",
+      "isWayBackLink": false,
+      "order": 2
     }
   ],
   "seeAlso": [

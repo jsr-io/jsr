@@ -9,21 +9,21 @@
   "crossRef": [
     {
       "match": "false",
-      "url": "https://www.digital.go.jp/en/resources/open_data/public_data_license_v1.0",
-      "isValid": true,
-      "isLive": true,
-      "timestamp": "2026-11-25T23:40:18Z",
-      "isWayBackLink": false,
-      "order": 1
-    },
-    {
-      "match": "false",
       "url": "https://www.digital.go.jp/resources/open_data/public_data_license_v1.0",
       "isValid": true,
       "isLive": true,
-      "timestamp": "2026-11-25T23:40:18Z",
+      "timestamp": "2026-12-27T19:26:06Z",
       "isWayBackLink": false,
       "order": 0
+    },
+    {
+      "match": "false",
+      "url": "https://www.digital.go.jp/en/resources/open_data/public_data_license_v1.0",
+      "isValid": true,
+      "isLive": true,
+      "timestamp": "2026-12-27T19:26:06Z",
+      "isWayBackLink": false,
+      "order": 1
     }
   ],
   "seeAlso": [

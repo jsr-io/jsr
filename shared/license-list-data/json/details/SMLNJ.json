@@ -7,11 +7,11 @@
   "licenseId": "SMLNJ",
   "crossRef": [
     {
-      "match": "N/A",
+      "match": "true",
       "url": "https://www.smlnj.org/license.html",
       "isValid": true,
-      "isLive": false,
-      "timestamp": "2026-11-25T23:42:49Z",
+      "isLive": true,
+      "timestamp": "2026-12-27T19:32:39Z",
       "isWayBackLink": false,
       "order": 0
     }
