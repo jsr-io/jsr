@@ -1,5 +1,4 @@
 // Copyright 2024 the JSR authors. All rights reserved. MIT license.
-use shared::MAX_PUBLISH_TARBALL_SIZE;
 use shared::db::DbError;
 use shared::util::Fetch;
 use std::collections::HashMap;
@@ -63,10 +62,6 @@ use shared::s3_paths::package_metadata;
 use shared::s3_paths::version_metadata;
 use shared::util::LicenseStore;
 
-const MAX_FILE_SIZE: u64 = 20 * 1024 * 1024; // 20 MB
-const MAX_TOTAL_FILE_SIZE: u64 = 20 * 1024 * 1024; // 20 MB
-const HIGH_MAX_FILE_SIZE: u64 = 20 * 1024 * 1024; // 40 MB
-const HIGH_MAX_TOTAL_FILE_SIZE: u64 = 20 * 1024 * 1024; // 40 MB
 const MAX_CONCURRENT_UPLOADS: usize = 64;
 
 static MEDIA_INFER: OnceLock<infer::Infer> = OnceLock::new();
@@ -250,6 +245,16 @@ pub async fn process_tarball(
   fallback_registry_url: Option<Url>,
   publishing_task: &PublishingTask,
 ) -> Result<ProcessTarballOutput, PublishError> {
+  let (package, _, _) = db
+    .get_package(
+      &publishing_task.package_scope,
+      &publishing_task.package_name,
+    )
+    .await?
+    .ok_or(PublishError::MissingPackage)?;
+  let max_file_size = package.file_size_limit as u64;
+  let max_total_file_size = package.total_size_limit as u64;
+
   let tarball_path = shared::s3_paths::bucket_tarball_path(publishing_task.id);
   let compressed = buckets
     .publishing_bucket
@@ -257,11 +262,11 @@ pub async fn process_tarball(
     .await
     .map_err(PublishError::S3DownloadError)?
     .ok_or(PublishError::MissingTarball)?;
-  if compressed.len() as u64 > MAX_PUBLISH_TARBALL_SIZE {
+  if compressed.len() as u64 > max_total_file_size {
     return Err(PublishError::InvalidTarball(io::Error::other(format!(
       "tarball is {} bytes, over the {} byte limit",
       compressed.len(),
-      MAX_PUBLISH_TARBALL_SIZE
+      max_total_file_size
     ))));
   }
 
@@ -273,22 +278,6 @@ pub async fn process_tarball(
   let mut case_insensitive_paths = HashSet::<CaseInsensitivePackagePath>::new();
   let mut file_infos = Vec::new();
   let mut total_file_size = 0;
-
-  // TODO: make these configurable through quota fields on the package
-  let max_file_size = if *publishing_task.package_scope == "llamaindex"
-    && *publishing_task.package_name == "core"
-  {
-    HIGH_MAX_FILE_SIZE
-  } else {
-    MAX_FILE_SIZE
-  };
-  let max_total_file_size = if *publishing_task.package_scope == "llamaindex"
-    && *publishing_task.package_name == "core"
-  {
-    HIGH_MAX_TOTAL_FILE_SIZE
-  } else {
-    MAX_TOTAL_FILE_SIZE
-  };
 
   for res in entries {
     let mut entry = res.map_err(from_tarball_io_error)?;
@@ -785,6 +774,9 @@ pub enum PublishError {
   #[error("invalid tarball: {0}")]
   InvalidTarball(io::Error),
 
+  #[error("package not found")]
+  MissingPackage,
+
   #[error("database error")]
   DatabaseError(#[from] DbError),
 
@@ -965,6 +957,7 @@ impl PublishError {
       PublishError::DatabaseError(_) => None,
       PublishError::UnexpectedError(_) => None,
       PublishError::MissingTarball => Some("missingTarball"),
+      PublishError::MissingPackage => Some("packageNotFound"),
       PublishError::InvalidTarball(_) => Some("invalidTarball"),
       PublishError::LinkInTarball { .. } => Some("linkInTarball"),
       PublishError::InvalidEntryType { .. } => Some("invalidEntryType"),

@@ -1,13 +1,18 @@
 // Copyright 2024 the JSR authors. All rights reserved. MIT license.
 import { Table, TableData, TableRow } from "../../components/Table.tsx";
 import { assertOk, path } from "../../utils/api.ts";
-import { List, Package } from "../../utils/api_types.ts";
+import { FullPackage, List } from "../../utils/api_types.ts";
 import { AdminNav } from "./(_components)/AdminNav.tsx";
 import { URLQuerySearch } from "./(_components)/URLQuerySearch.tsx";
 import { define } from "../../util.ts";
 import twas from "twas";
 import { AdminCopyButton } from "./(_islands)/AdminCopyButton.tsx";
 import { RecomputeVersionMeta } from "./(_islands)/RecomputeVersionMeta.tsx";
+import { EditModal } from "./(_islands)/EditModal.tsx";
+
+function formatSize(bytes: number) {
+  return `${Math.round(bytes / 1024 / 1024 * 100) / 100}MB`;
+}
 
 export default define.page<typeof handler>(function Packages({ data, url }) {
   return (
@@ -22,6 +27,7 @@ export default define.page<typeof handler>(function Packages({ data, url }) {
           { title: "Repository", class: "w-0" },
           { title: "Archived", class: "w-0", fieldName: "is_archived" },
           { title: "Featured", class: "w-0", fieldName: "when_featured" },
+          { title: "Size Limits", class: "w-0" },
           {
             title: "Updated",
             class: "w-0",
@@ -86,6 +92,10 @@ export default define.page<typeof handler>(function Packages({ data, url }) {
             >
               {pkg.whenFeatured && twas(new Date(pkg.whenFeatured).getTime())}
             </TableData>
+            <TableData>
+              <div>File: {formatSize(pkg.quotas.fileSizeLimit)}</div>
+              <div>Total: {formatSize(pkg.quotas.totalSizeLimit)}</div>
+            </TableData>
             <TableData
               title={new Date(pkg.updatedAt).toISOString().slice(0, 10)}
               align="right"
@@ -98,8 +108,29 @@ export default define.page<typeof handler>(function Packages({ data, url }) {
             >
               {twas(new Date(pkg.createdAt).getTime())}
             </TableData>
-            <TableData align="right">
+            <TableData align="right" flex>
               <RecomputeVersionMeta scope={pkg.scope} pkg={pkg.name} />
+              <EditModal
+                style="primary"
+                path={path`/admin/packages/${pkg.scope}/${pkg.name}`}
+                title={`Edit package '@${pkg.scope}/${pkg.name}'`}
+                fields={[
+                  {
+                    name: "fileSizeLimit",
+                    label: "File Size Limit (MB)",
+                    type: "number",
+                    value: pkg.quotas.fileSizeLimit,
+                    scale: 1024 * 1024,
+                  },
+                  {
+                    name: "totalSizeLimit",
+                    label: "Total Size Limit (MB)",
+                    type: "number",
+                    value: pkg.quotas.totalSizeLimit,
+                    scale: 1024 * 1024,
+                  },
+                ]}
+              />
             </TableData>
           </TableRow>
         ))}
@@ -115,12 +146,15 @@ export const handler = define.handlers({
     const page = +(ctx.url.searchParams.get("page") || 1);
     const limit = +(ctx.url.searchParams.get("limit") || 20);
 
-    const resp = await ctx.state.api.get<List<Package>>(path`/admin/packages`, {
-      query,
-      sortBy,
-      page,
-      limit,
-    });
+    const resp = await ctx.state.api.get<List<FullPackage>>(
+      path`/admin/packages`,
+      {
+        query,
+        sortBy,
+        page,
+        limit,
+      },
+    );
     assertOk(resp);
 
     return {

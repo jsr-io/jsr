@@ -121,17 +121,17 @@ by replacing `assert` with `with`.
 
 ### `fileTooLarge`
 
-The package being published contains a file that is too large. JSR only allows
-files that are less than 4MB in size. You can fix this error by removing the
-file from your package or by excluding it in your config file.
+The package being published contains a file that is too large. By default JSR
+only allows files that are less than 20MB in size. You can fix this error by
+removing the file from your package or by excluding it in your config file.
 
 [Learn more about limits](/docs/quotas-and-limits#other-limits).
 
 ### `packageTooLarge`
 
-The package being published is too large. JSR only allows packages that are less
-than 20MB in size. You can fix this error by removing large files from your
-package or by excluding them in your config file.
+The package being published is too large. By default JSR only allows packages
+that are less than 20MB in size. You can fix this error by removing large files
+from your package or by excluding them in your config file.
 
 [Learn more about limits](/docs/quotas-and-limits#other-limits).
 

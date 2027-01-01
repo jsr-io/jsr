@@ -444,6 +444,34 @@ impl From<PackageWithGitHubRepoAndMeta> for ApiPackage {
   }
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApiPackageQuotas {
+  pub file_size_limit: i64,
+  pub total_size_limit: i64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApiFullPackage {
+  #[serde(flatten)]
+  pub package: ApiPackage,
+  pub quotas: ApiPackageQuotas,
+}
+
+impl From<PackageWithGitHubRepoAndMeta> for ApiFullPackage {
+  fn from(value: PackageWithGitHubRepoAndMeta) -> Self {
+    let quotas = ApiPackageQuotas {
+      file_size_limit: value.0.file_size_limit,
+      total_size_limit: value.0.total_size_limit,
+    };
+    Self {
+      package: value.into(),
+      quotas,
+    }
+  }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ApiCreatePackageRequest {
@@ -762,6 +790,13 @@ pub struct ApiAdminUpdateScopeRequest {
   pub package_limit: Option<i32>,
   pub new_package_per_week_limit: Option<i32>,
   pub publish_attempts_per_week_limit: Option<i32>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApiAdminUpdatePackageRequest {
+  pub file_size_limit: Option<i64>,
+  pub total_size_limit: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]

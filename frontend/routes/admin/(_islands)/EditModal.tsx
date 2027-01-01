@@ -25,6 +25,7 @@ interface BooleanField extends FieldBase {
 interface NumberField extends FieldBase {
   type: "number";
   value?: number;
+  scale?: number;
 }
 
 interface TextField extends FieldBase {
@@ -55,7 +56,14 @@ export function EditModal(
   const open = useSignal(false);
   const status = useSignal<"pending" | "submitting">("pending");
   const state = useSignal(
-    Object.fromEntries(fields.map((field) => [field.name, field.value])),
+    Object.fromEntries(
+      fields.map((field) => [
+        field.name,
+        field.type === "number" && field.scale && field.value !== undefined
+          ? field.value / field.scale
+          : field.value,
+      ]),
+    ),
   );
   const buttonRef = useRef<HTMLButtonElement>(null);
   const ref = useRef<HTMLFormElement>(null);
@@ -118,7 +126,10 @@ export function EditModal(
             const data: any = {};
 
             for (const field of fields) {
-              const val = state.value[field.name];
+              let val = state.value[field.name];
+              if (field.type === "number" && field.scale) {
+                val = Math.round((val as number) * field.scale);
+              }
 
               if (method === "patch" && field.value !== undefined) {
                 if (field.value !== val) {
@@ -217,6 +228,7 @@ export function EditModal(
                       input = (
                         <input
                           type="number"
+                          step={field.scale ? "any" : undefined}
                           name={field.name}
                           required={field.required}
                           class={BASE_INPUT_STYLING}

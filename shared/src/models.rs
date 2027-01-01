@@ -202,6 +202,8 @@ pub struct Package {
   pub when_featured: Option<DateTime<Utc>>,
   pub is_archived: bool,
   pub readme_source: ReadmeSource,
+  pub file_size_limit: i64,
+  pub total_size_limit: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

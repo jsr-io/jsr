@@ -59,6 +59,10 @@ pub fn admin_router() -> Router {
     )
     .route("/packages", get(util::auth(util::json(list_packages))))
     .route(
+      "/packages/{scope}/{package}",
+      patch(util::auth(util::json(patch_package))),
+    )
+    .route(
       "/packages/{scope}/{package}/{version}/recompute_meta",
       post(util::auth(util::json(recompute_package_version_meta))),
     )
@@ -384,7 +388,7 @@ pub async fn assign_scope(mut req: Request<Body>) -> ApiResult<ApiScope> {
 #[instrument(name = "GET /api/admin/packages", skip(req))]
 pub async fn list_packages(
   req: Request<Body>,
-) -> ApiResult<ApiList<ApiPackage>> {
+) -> ApiResult<ApiList<ApiFullPackage>> {
   let iam = req.iam();
   iam.check_admin_access()?;
 
@@ -402,6 +406,61 @@ pub async fn list_packages(
     items: packages.into_iter().map(|package| package.into()).collect(),
     total,
   })
+}
+
+#[instrument(
+  name = "PATCH /api/admin/packages/:scope/:package",
+  skip(req),
+  fields(scope, package)
+)]
+pub async fn patch_package(
+  mut req: Request<Body>,
+) -> ApiResult<ApiFullPackage> {
+  let scope = req.param_scope()?;
+  let package = req.param_package()?;
+  Span::current().record("scope", field::display(&scope));
+  Span::current().record("package", field::display(&package));
+
+  let ApiAdminUpdatePackageRequest {
+    file_size_limit,
+    total_size_limit,
+  } = decode_json(&mut req).await?;
+
+  let iam = req.iam();
+  let staff = iam.check_admin_access()?;
+
+  let db = req.data::<Database>().unwrap();
+
+  if file_size_limit.is_none() && total_size_limit.is_none() {
+    return Err(ApiError::MalformedRequest {
+      msg: "missing 'fileSizeLimit' or 'totalSizeLimit' parameter".into(),
+    });
+  }
+
+  if file_size_limit.is_some_and(|limit| limit < 0)
+    || total_size_limit.is_some_and(|limit| limit < 0)
+  {
+    return Err(ApiError::MalformedRequest {
+      msg: "size limits must not be negative".into(),
+    });
+  }
+
+  if !db.package_exists(&scope, &package).await? {
+    return Err(ApiError::PackageNotFound);
+  }
+
+  let package = db
+    .update_package_size_limits(
+      &staff.id,
+      &scope,
+      &package,
+      file_size_limit,
+      total_size_limit,
+    )
+    .await?
+    .ok_or(ApiError::PackageNotFound)?;
+
+  Ok(package.into())
 }
 
 /// Re-runs the package analysis for a published version and stores the
@@ -622,6 +681,7 @@ pub async fn list_audit_logs(
 
 #[cfg(test)]
 mod tests {
+  use crate::api::ApiFullPackage;
   use crate::api::ApiFullScope;
   use crate::api::ApiFullUser;
   use crate::api::ApiList;
@@ -631,6 +691,7 @@ mod tests {
   use crate::util::test::TestSetup;
   use hyper::StatusCode;
   use serde_json::json;
+  use shared::ids::PackageName;
   use shared::models::PackagePublishPermission;
   use shared::models::Permission;
   use shared::models::Permissions;
@@ -818,6 +879,72 @@ mod tests {
     assert_eq!(res_scope.quotas.package_limit, 101);
     assert_eq!(res_scope.quotas.new_package_per_week_limit, 101);
     assert_eq!(res_scope.quotas.publish_attempts_per_week_limit, 101);
+  }
+
+  #[tokio::test]
+  async fn package_size_limits() {
+    let mut t = TestSetup::new().await;
+    let name = PackageName::try_from("foo").unwrap();
+    t.db().create_package(&t.scope.scope, &name).await.unwrap();
+
+    let path = format!("/api/admin/packages/{}/foo", t.scope.scope);
+    let token = t.staff_user.token.clone();
+    let res = t
+      .http()
+      .patch(&path)
+      .body_json(json!({ "fileSizeLimit": 1000 }))
+      .token(Some(&token))
+      .call()
+      .await
+      .unwrap()
+      .expect_ok::<ApiFullPackage>()
+      .await;
+    assert_eq!(res.quotas.file_size_limit, 1000);
+    assert_eq!(res.quotas.total_size_limit, 20 * 1024 * 1024);
+
+    let res = t
+      .http()
+      .get("/api/admin/packages")
+      .token(Some(&token))
+      .call()
+      .await
+      .unwrap()
+      .expect_ok::<ApiList<ApiFullPackage>>()
+      .await;
+    assert_eq!(res.items[0].package.name, name);
+    assert_eq!(res.items[0].quotas.file_size_limit, 1000);
+
+    t.http()
+      .patch(&path)
+      .body_json(json!({ "totalSizeLimit": -1 }))
+      .token(Some(&token))
+      .call()
+      .await
+      .unwrap()
+      .expect_err_code(StatusCode::BAD_REQUEST, "malformedRequest")
+      .await;
+
+    let user_token = t.user1.token.clone();
+    t.http()
+      .patch(&path)
+      .body_json(json!({ "fileSizeLimit": 1 }))
+      .token(Some(&user_token))
+      .call()
+      .await
+      .unwrap()
+      .expect_err_code(StatusCode::FORBIDDEN, "actorNotAuthorized")
+      .await;
+
+    let missing_path = format!("/api/admin/packages/{}/missing", t.scope.scope);
+    t.http()
+      .patch(missing_path)
+      .body_json(json!({ "fileSizeLimit": 1 }))
+      .token(Some(&token))
+      .call()
+      .await
+      .unwrap()
+      .expect_err_code(StatusCode::NOT_FOUND, "packageNotFound")
+      .await;
   }
 
   #[tokio::test]

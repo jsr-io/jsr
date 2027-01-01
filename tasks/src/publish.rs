@@ -1347,6 +1347,83 @@ mod tests {
     assert_eq!(error.code, "fileTooLarge");
   }
 
+  fn big_file_tarball() -> Bytes {
+    let mut tar_bytes = Vec::new();
+    let mut tar = tar::Builder::new(&mut tar_bytes);
+    let mut append = |path: &str, content: &[u8]| {
+      let mut header = tar::Header::new_gnu();
+      header.set_size(content.len() as u64);
+      header.set_mode(0o644);
+      header.set_cksum();
+      tar.append_data(&mut header, path, content).unwrap();
+    };
+    append("mod.ts", b"export const a = 1;\n");
+    append("big.txt", &vec![0; 21 * 1024 * 1024]);
+    let config = json!({
+      "name": "@scope/foo",
+      "version": "1.2.3",
+      "license": "MIT",
+      "exports": "./mod.ts",
+    });
+    append("jsr.json", serde_json::to_vec(&config).unwrap().as_slice());
+    tar.finish().unwrap();
+    drop(tar);
+
+    let mut gz_bytes = Vec::new();
+    let mut encoder = GzEncoder::new(&mut gz_bytes, Compression::default());
+    encoder.write_all(&tar_bytes).unwrap();
+    encoder.finish().unwrap();
+    Bytes::from(gz_bytes)
+  }
+
+  async fn publish_with_size_limits(
+    tarball: Bytes,
+    file_size_limit: Option<i64>,
+    total_size_limit: Option<i64>,
+  ) -> PublishingTask {
+    let t = TestSetup::new().await;
+    let name = PackageName::try_from("foo").unwrap();
+    t.db().create_package(&t.scope.scope, &name).await.unwrap();
+    t.db()
+      .update_package_size_limits(
+        &t.staff_user.user.id,
+        &t.scope.scope,
+        &name,
+        file_size_limit,
+        total_size_limit,
+      )
+      .await
+      .unwrap()
+      .unwrap();
+    process_tarball_setup(&t, tarball).await
+  }
+
+  #[tokio::test]
+  async fn file_over_lowered_file_size_limit() {
+    let task =
+      publish_with_size_limits(create_mock_tarball("ok"), Some(10), None).await;
+    assert_eq!(task.status, PublishingTaskStatus::Failure, "{task:#?}");
+    assert_eq!(task.error.unwrap().code, "fileTooLarge");
+  }
+
+  #[tokio::test]
+  async fn big_file_over_total_size_limit() {
+    let limit = 30 * 1024 * 1024;
+    let task =
+      publish_with_size_limits(big_file_tarball(), Some(limit), None).await;
+    assert_eq!(task.status, PublishingTaskStatus::Failure, "{task:#?}");
+    assert_eq!(task.error.unwrap().code, "packageTooLarge");
+  }
+
+  #[tokio::test]
+  async fn big_file_under_raised_size_limits() {
+    let limit = 30 * 1024 * 1024;
+    let task =
+      publish_with_size_limits(big_file_tarball(), Some(limit), Some(limit))
+        .await;
+    assert_eq!(task.status, PublishingTaskStatus::Success, "{task:#?}");
+  }
+
   #[tokio::test]
   async fn case_insensitive_duplicate() {
     let t = TestSetup::new().await;

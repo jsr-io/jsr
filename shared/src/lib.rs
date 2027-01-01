@@ -2,8 +2,6 @@
 
 use url::Url;
 
-pub const MAX_PUBLISH_TARBALL_SIZE: u64 = 20 * 1024 * 1024; // 20mb
-
 pub struct RegistryUrl(pub Url);
 pub struct NpmUrl(pub Url);
 pub struct FallbackRegistryUrl(pub Option<Url>);
