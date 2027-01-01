@@ -148,6 +148,15 @@ export interface Package {
   symbolCount: number | null;
 }
 
+export interface FullPackage extends Package {
+  quotas: PackageQuota;
+}
+
+export interface PackageQuota {
+  fileSizeLimit: number;
+  totalSizeLimit: number;
+}
+
 export type ReadmeSource = "readme" | "jsdoc";
 
 export interface PackageVersion {

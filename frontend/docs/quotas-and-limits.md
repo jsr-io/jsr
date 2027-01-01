@@ -53,4 +53,5 @@ These quotas can be increased by [contacting jsr support](mailto:quotas@jsr.io).
 - The sum of all files in a given package version must be less than 20MB.
 - No individual file in a package can be larger than 20MB.
 
-These quotas can be increased by [contacting jsr support](mailto:quotas@jsr.io).
+These limits are set per package, and can be increased by
+[contacting jsr support](mailto:quotas@jsr.io).

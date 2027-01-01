@@ -30,15 +30,15 @@ pub const USER_SELECT_FULL: &str = r#"id, name, email, avatar_url, updated_at, c
 
 pub const SCOPE_SELECT: &str = r#"scope, description, creator, package_limit, new_package_per_week_limit, publish_attempts_per_week_limit, verify_oidc_actor, require_publishing_from_ci, updated_at, created_at"#;
 
-pub const PACKAGE_SELECT: &str = r#"scope, name, description, github_repository_id, runtime_compat, readme_source::text AS readme_source, when_featured, is_archived, updated_at, created_at"#;
+pub const PACKAGE_SELECT: &str = r#"scope, name, description, github_repository_id, runtime_compat, readme_source::text AS readme_source, when_featured, is_archived, file_size_limit, total_size_limit, updated_at, created_at"#;
 
-pub const PACKAGE_SELECT_JOINED: &str = r#"packages.scope "package_scope", packages.name "package_name", packages.description "package_description", packages.github_repository_id "package_github_repository_id", packages.runtime_compat "package_runtime_compat", packages.readme_source::text "package_readme_source", packages.when_featured "package_when_featured", packages.is_archived "package_is_archived", packages.updated_at "package_updated_at", packages.created_at "package_created_at",
+pub const PACKAGE_SELECT_JOINED: &str = r#"packages.scope "package_scope", packages.name "package_name", packages.description "package_description", packages.github_repository_id "package_github_repository_id", packages.runtime_compat "package_runtime_compat", packages.readme_source::text "package_readme_source", packages.when_featured "package_when_featured", packages.is_archived "package_is_archived", packages.file_size_limit "package_file_size_limit", packages.total_size_limit "package_total_size_limit", packages.updated_at "package_updated_at", packages.created_at "package_created_at",
 (SELECT COUNT(created_at) FROM package_versions WHERE scope = packages.scope AND name = packages.name) as "package_version_count",
 (SELECT version FROM package_versions WHERE scope = packages.scope AND name = packages.name AND is_yanked = false ORDER BY (version NOT LIKE '%-%') DESC, version DESC LIMIT 1) as "package_latest_version",
 (SELECT meta FROM package_versions WHERE scope = packages.scope AND name = packages.name AND is_yanked = false ORDER BY (version NOT LIKE '%-%') DESC, version DESC LIMIT 1) as "package_version_meta""#;
 
 // Base package columns without version aggregates (for use with lateral joins in list queries)
-pub const PACKAGE_BASE_SELECT_JOINED: &str = r#"packages.scope "package_scope", packages.name "package_name", packages.description "package_description", packages.github_repository_id "package_github_repository_id", packages.runtime_compat "package_runtime_compat", packages.readme_source::text "package_readme_source", packages.when_featured "package_when_featured", packages.is_archived "package_is_archived", packages.updated_at "package_updated_at", packages.created_at "package_created_at""#;
+pub const PACKAGE_BASE_SELECT_JOINED: &str = r#"packages.scope "package_scope", packages.name "package_name", packages.description "package_description", packages.github_repository_id "package_github_repository_id", packages.runtime_compat "package_runtime_compat", packages.readme_source::text "package_readme_source", packages.when_featured "package_when_featured", packages.is_archived "package_is_archived", packages.file_size_limit "package_file_size_limit", packages.total_size_limit "package_total_size_limit", packages.updated_at "package_updated_at", packages.created_at "package_created_at""#;
 
 // Version aggregate columns from lateral join aliases (SELECT clause)
 pub const PACKAGE_VERSION_AGG_SELECT: &str = r#"COALESCE(pv_count.cnt, 0) as "package_version_count", pv_latest.version as "package_latest_version", pv_latest.meta as "package_version_meta""#;
@@ -206,6 +206,8 @@ from_row!(Package {
   when_featured,
   is_archived,
   readme_source,
+  file_size_limit,
+  total_size_limit,
 });
 
 from_row!(GithubRepository {

@@ -1140,6 +1140,68 @@ impl Database {
     Ok(package)
   }
 
+  #[instrument(name = "Database::update_package_size_limits", skip(self), err)]
+  pub async fn update_package_size_limits(
+    &self,
+    staff_id: &Uuid,
+    scope: &ScopeName,
+    name: &PackageName,
+    file_size_limit: Option<i64>,
+    total_size_limit: Option<i64>,
+  ) -> Result<Option<PackageWithGitHubRepoAndMeta>> {
+    let mut conn = self.pool.get().await?;
+    let tx = conn.transaction().await?;
+
+    if let Some(file_size_limit) = file_size_limit {
+      audit_log(
+        &tx,
+        staff_id,
+        true,
+        "package_set_file_size_limit",
+        json!({
+          "scope": scope,
+          "name": name,
+          "file_size_limit": file_size_limit,
+        }),
+      )
+      .await?;
+
+      query(
+        r#"UPDATE packages SET file_size_limit = $1 WHERE scope = $2 AND name = $3"#,
+        &[&file_size_limit, &scope, &name],
+      )
+      .execute(&tx)
+      .await?;
+    }
+
+    if let Some(total_size_limit) = total_size_limit {
+      audit_log(
+        &tx,
+        staff_id,
+        true,
+        "package_set_total_size_limit",
+        json!({
+          "scope": scope,
+          "name": name,
+          "total_size_limit": total_size_limit,
+        }),
+      )
+      .await?;
+
+      query(
+        r#"UPDATE packages SET total_size_limit = $1 WHERE scope = $2 AND name = $3"#,
+        &[&total_size_limit, &scope, &name],
+      )
+      .execute(&tx)
+      .await?;
+    }
+
+    tx.commit().await?;
+    drop(conn);
+
+    self.get_package(scope, name).await
+  }
+
   #[instrument(name = "Database::update_package_source", skip(self), err)]
   pub async fn update_package_source(
     &self,
@@ -1672,6 +1734,8 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
       "name" => "packages.name",
       // "repository",
       "is_archived" => "packages.is_archived",
+      "file_size_limit" => "packages.file_size_limit",
+      "total_size_limit" => "packages.total_size_limit",
       "when_featured" => "packages.when_featured",
       "updated_at" => "packages.updated_at",
       "created_at" => "packages.created_at",

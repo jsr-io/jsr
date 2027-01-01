@@ -100,6 +100,7 @@ use super::ApiSourceDirEntry;
 use super::ApiSourceDirEntryKind;
 use super::ApiSourceLink;
 use super::ApiUpdatePackageGithubRepositoryRequest;
+use shared::PublishQueue;
 use shared::db::CreatePackageResult;
 use shared::db::CreatePublishingTaskResult;
 use shared::db::Database;
@@ -127,7 +128,6 @@ use shared::s3::CACHE_CONTROL_MANIFEST;
 use shared::s3::S3UploadOptions;
 use shared::s3::UploadTaskBody;
 use shared::s3_paths::bucket_tarball_path;
-use shared::{MAX_PUBLISH_TARBALL_SIZE, PublishQueue};
 
 use super::ApiUpdatePackageRequest;
 use super::ApiUpdatePackageVersionRequest;
@@ -1033,17 +1033,6 @@ pub async fn version_publish_handler(
       SharedError::MalformedRequest { msg }
     })?;
 
-  // If there is a content-length header, check it isn't too big.
-  // We don't rely on this, we will also check MAX_PAYLOAD_SIZE later.
-  if let Some(size) = req.body().size_hint().upper()
-    && size > MAX_PUBLISH_TARBALL_SIZE
-  {
-    return Err(ApiError::TarballSizeLimitExceeded {
-      size,
-      max_size: MAX_PUBLISH_TARBALL_SIZE,
-    });
-  }
-
   // Ensure the upload is gzip encoded.
   match req.headers().get(hyper::header::CONTENT_ENCODING) {
     Some(val) if val == "gzip" => (),
@@ -1067,6 +1056,15 @@ pub async fn version_publish_handler(
 
   if package.is_archived {
     return Err(ApiError::PackageArchived);
+  }
+
+  // If there is a content-length header, check it isn't too big.
+  // We don't rely on this, we will also check the streamed size later.
+  let max_size = package.total_size_limit as u64;
+  if let Some(size) = req.body().size_hint().upper()
+    && size > max_size
+  {
+    return Err(ApiError::TarballSizeLimitExceeded { size, max_size });
   }
 
   let res = db
@@ -1102,7 +1100,7 @@ pub async fn version_publish_handler(
       .headers()
       .get(hyper::header::CONTENT_LENGTH)
       .and_then(|value| value.to_str().ok()?.parse::<u64>().ok())
-      .map_or(0, |len| len.min(MAX_PUBLISH_TARBALL_SIZE) as usize);
+      .map_or(0, |len| len.min(max_size) as usize);
     let body = req.into_body().into_data_stream();
     let total_size = Arc::new(AtomicU64::new(0));
     let total_size_ = total_size.clone();
@@ -1114,7 +1112,7 @@ pub async fn version_publish_handler(
       Ok(bytes) => {
         hash_.lock().unwrap().as_mut().unwrap().update(&bytes);
         total_size_.fetch_add(bytes.len() as u64, Ordering::SeqCst);
-        if total_size_.load(Ordering::SeqCst) > MAX_PUBLISH_TARBALL_SIZE {
+        if total_size_.load(Ordering::SeqCst) > max_size {
           Err(io::Error::other("Payload too large"))
         } else {
           Ok(bytes)
@@ -1151,10 +1149,10 @@ pub async fn version_publish_handler(
 
     // If the upload failed due to the size limit, report that instead.
     let total_size = total_size.load(Ordering::SeqCst);
-    if total_size > MAX_PUBLISH_TARBALL_SIZE {
+    if total_size > max_size {
       return Err(ApiError::TarballSizeLimitExceeded {
         size: total_size,
-        max_size: MAX_PUBLISH_TARBALL_SIZE,
+        max_size,
       });
     }
 
@@ -3727,7 +3725,6 @@ mod test {
   use hyper::StatusCode;
   use indexmap::IndexSet;
   use serde_json::json;
-  use shared::MAX_PUBLISH_TARBALL_SIZE;
   use shared::db::CreatePackageResult;
   use shared::db::CreatePublishingTaskResult;
   use shared::ids::{
@@ -6883,11 +6880,15 @@ ggHohNAjhbzDaY2iBW/m3NC5dehGUP4T2GBo/cwGhg==
   // Publishing over HTTP: these exercise the api endpoint in front of the
   // publish task, so they live here rather than with the task.
 
+  const DEFAULT_TOTAL_SIZE_LIMIT: usize = 20 * 1024 * 1024;
+
   #[tokio::test]
   async fn payload_too_large() {
-    let body = Body::from(vec![0; MAX_PUBLISH_TARBALL_SIZE as usize + 10]);
+    let body = Body::from(vec![0; DEFAULT_TOTAL_SIZE_LIMIT + 10]);
 
     let mut t = TestSetup::new().await;
+    let name = PackageName::new("foo".to_owned()).unwrap();
+    t.db().create_package(&t.scope.scope, &name).await.unwrap();
     let mut resp = t
       .http()
       .post("/api/scopes/scope/packages/foo/versions/1.2.3?config=/jsr.json")
@@ -6908,7 +6909,7 @@ ggHohNAjhbzDaY2iBW/m3NC5dehGUP4T2GBo/cwGhg==
   async fn payload_too_large_stream() {
     // Convert the Vec<u8> into a hyper Body with chunked transfer encoding
     let body = Body::from_stream(tokio_stream::once(Ok::<_, std::io::Error>(
-      vec![0; MAX_PUBLISH_TARBALL_SIZE as usize + 10],
+      vec![0; DEFAULT_TOTAL_SIZE_LIMIT + 10],
     )));
 
     let mut t = TestSetup::new().await;
@@ -6939,6 +6940,65 @@ ggHohNAjhbzDaY2iBW/m3NC5dehGUP4T2GBo/cwGhg==
       .post("/api/scopes/scope/packages/foo/versions/1.2.3?config=/jsr.json")
       .gzip()
       .body(body)
+      .call()
+      .await
+      .unwrap();
+    resp.expect_ok::<ApiPublishingTask>().await;
+  }
+
+  #[tokio::test]
+  async fn payload_over_lowered_package_limit() {
+    let mut t = TestSetup::new().await;
+    let name = PackageName::new("foo".to_owned()).unwrap();
+    t.db().create_package(&t.scope.scope, &name).await.unwrap();
+    t.db()
+      .update_package_size_limits(
+        &t.staff_user.user.id,
+        &t.scope.scope,
+        &name,
+        None,
+        Some(100),
+      )
+      .await
+      .unwrap();
+
+    let mut resp = t
+      .http()
+      .post("/api/scopes/scope/packages/foo/versions/1.2.3?config=/jsr.json")
+      .gzip()
+      .body(Body::from(create_mock_tarball("ok")))
+      .call()
+      .await
+      .unwrap();
+    resp
+      .expect_err_code(
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "tarballSizeLimitExceeded",
+      )
+      .await;
+  }
+
+  #[tokio::test]
+  async fn payload_under_raised_package_limit() {
+    let mut t = TestSetup::new().await;
+    let name = PackageName::new("foo".to_owned()).unwrap();
+    t.db().create_package(&t.scope.scope, &name).await.unwrap();
+    t.db()
+      .update_package_size_limits(
+        &t.staff_user.user.id,
+        &t.scope.scope,
+        &name,
+        None,
+        Some(DEFAULT_TOTAL_SIZE_LIMIT as i64 * 2),
+      )
+      .await
+      .unwrap();
+
+    let mut resp = t
+      .http()
+      .post("/api/scopes/scope/packages/foo/versions/1.2.3?config=/jsr.json")
+      .gzip()
+      .body(Body::from(vec![0; DEFAULT_TOTAL_SIZE_LIMIT + 10]))
       .call()
       .await
       .unwrap();
