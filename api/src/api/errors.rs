@@ -317,6 +317,10 @@ shared::errors!(
     status: BAD_REQUEST,
     "The login service is not known.",
   },
+  OauthServiceNotConfigured {
+    status: BAD_REQUEST,
+    "This sign-in provider is not enabled on this registry.",
+  },
   ConnectTakenService {
     status: BAD_REQUEST,
     "Another user is already connected with this user from the provided service.",

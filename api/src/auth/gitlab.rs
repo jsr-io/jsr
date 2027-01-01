@@ -1,11 +1,14 @@
 // Copyright 2024 the JSR authors. All rights reserved. MIT license.
 
 use crate::api::ApiError;
+use crate::router::RequestExt;
 use crate::util::ApiResult;
 use crate::util::oauth2_http_request;
+use axum::body::Body;
 use chrono::DateTime;
 use chrono::Duration;
 use chrono::Utc;
+use hyper::Request;
 use oauth2::StandardRevocableToken;
 use oauth2::StandardTokenIntrospectionResponse;
 use oauth2::StandardTokenResponse;
@@ -70,6 +73,14 @@ impl Oauth2Client {
         )),
     )
   }
+}
+
+pub fn client(req: &Request<Body>) -> Result<&Oauth2Client, ApiError> {
+  req
+    .data::<Option<Oauth2Client>>()
+    .unwrap()
+    .as_ref()
+    .ok_or(ApiError::OauthServiceNotConfigured)
 }
 
 fn new_gitlab_identity_from_oauth_response(

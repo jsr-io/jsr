@@ -1,11 +1,14 @@
 // Copyright 2024 the JSR authors. All rights reserved. MIT license.
 
 use crate::api::ApiError;
+use crate::router::RequestExt;
 use crate::util::ApiResult;
 use crate::util::oauth2_http_request;
+use axum::body::Body;
 use chrono::DateTime;
 use chrono::Duration;
 use chrono::Utc;
+use hyper::Request;
 use oauth2::EndpointNotSet;
 use oauth2::EndpointSet;
 use oauth2::ExtraTokenFields;
@@ -77,6 +80,14 @@ impl Oauth2Client {
       secret,
     )
   }
+}
+
+pub fn client(req: &Request<Body>) -> Result<&Oauth2Client, ApiError> {
+  req
+    .data::<Option<Oauth2Client>>()
+    .unwrap()
+    .as_ref()
+    .ok_or(ApiError::OauthServiceNotConfigured)
 }
 
 fn new_github_identity_from_oauth_response(

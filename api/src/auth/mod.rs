@@ -103,14 +103,14 @@ pub async fn login_handler(
 
   let (auth_url, csrf_token) = (match &service {
     OauthService::GitHub => {
-      let github_oauth2_client = req.data::<github::Oauth2Client>().unwrap();
+      let github_oauth2_client = github::client(&req)?;
       let authorization_request = github_oauth2_client
         .0
         .authorize_url(oauth2::CsrfToken::new_random);
       github::set_scopes(authorization_request)
     }
     OauthService::GitLab => {
-      let gitlab_oauth2_client = req.data::<gitlab::Oauth2Client>().unwrap();
+      let gitlab_oauth2_client = gitlab::client(&req)?;
       let authorization_request = gitlab_oauth2_client
         .0
         .authorize_url(oauth2::CsrfToken::new_random);
@@ -202,7 +202,7 @@ pub async fn login_callback_handler(
         });
       };
 
-      let github_oauth2_client = req.data::<github::Oauth2Client>().unwrap();
+      let github_oauth2_client = github::client(&req)?;
       let res = github_oauth2_client
         .0
         .exchange_code(oauth2::AuthorizationCode::new(code))
@@ -217,7 +217,7 @@ pub async fn login_callback_handler(
       github::generate_access_token(db, github_oauth2_client, res, None).await?
     }
     OauthService::GitLab => {
-      let gitlab_oauth2_client = req.data::<gitlab::Oauth2Client>().unwrap();
+      let gitlab_oauth2_client = gitlab::client(&req)?;
       let res = gitlab_oauth2_client
         .0
         .exchange_code(oauth2::AuthorizationCode::new(code))
@@ -296,7 +296,7 @@ pub async fn connect_handler(req: Request<Body>) -> ApiResult<Response<Body>> {
 
   let (auth_url, csrf_token) = (match &service {
     OauthService::GitHub => {
-      let github_oauth2_client = req.data::<github::Oauth2Client>().unwrap();
+      let github_oauth2_client = github::client(&req)?;
       let authorization_request = github_oauth2_client
         .0
         .authorize_url(oauth2::CsrfToken::new_random);
@@ -310,7 +310,7 @@ pub async fn connect_handler(req: Request<Body>) -> ApiResult<Response<Body>> {
       ))
     }
     OauthService::GitLab => {
-      let gitlab_oauth2_client = req.data::<gitlab::Oauth2Client>().unwrap();
+      let gitlab_oauth2_client = gitlab::client(&req)?;
       let authorization_request = gitlab_oauth2_client
         .0
         .authorize_url(oauth2::CsrfToken::new_random);
@@ -398,7 +398,7 @@ pub async fn connect_callback_handler(
         });
       };
 
-      let github_oauth2_client = req.data::<github::Oauth2Client>().unwrap();
+      let github_oauth2_client = github::client(&req)?;
       let res = github_oauth2_client
         .0
         .exchange_code(oauth2::AuthorizationCode::new(code))
@@ -420,7 +420,7 @@ pub async fn connect_callback_handler(
         .await?;
     }
     OauthService::GitLab => {
-      let gitlab_oauth2_client = req.data::<gitlab::Oauth2Client>().unwrap();
+      let gitlab_oauth2_client = gitlab::client(&req)?;
       let res = gitlab_oauth2_client
         .0
         .exchange_code(oauth2::AuthorizationCode::new(code))
@@ -471,9 +471,9 @@ pub async fn disconnect_handler(
   match service {
     OauthService::GitHub => {
       if let Some(github_id) = user.github_id {
+        let github_oauth2_client = github::client(&req)?;
         db.user_set_github_id(user.id, None).await?;
         let identity = db.delete_github_identity(github_id).await?;
-        let github_oauth2_client = req.data::<github::Oauth2Client>().unwrap();
         let github_app_client = crate::external::github::GitHubAppClient::new(
           github_oauth2_client.0.client_id().as_str().to_string(),
           github_oauth2_client.1.clone(),
@@ -486,9 +486,9 @@ pub async fn disconnect_handler(
     }
     OauthService::GitLab => {
       if let Some(gitlab_id) = user.gitlab_id {
+        let gitlab_oauth2_client = gitlab::client(&req)?;
         db.user_set_gitlab_id(user.id, None).await?;
         let identity = db.delete_gitlab_identity(gitlab_id).await?;
-        let gitlab_oauth2_client = req.data::<gitlab::Oauth2Client>().unwrap();
         gitlab_oauth2_client
           .0
           .revoke_token(StandardRevocableToken::RefreshToken(

@@ -276,8 +276,7 @@ async fn invite_member_handler(
 
   let new_user = match invite {
     ApiAddScopeMemberRequest::GithubLogin(github_login) => {
-      let github_oauth2_client =
-        req.data::<auth::github::Oauth2Client>().unwrap();
+      let github_oauth2_client = auth::github::client(&req)?;
       auth::github::lookup_user_by_github_login(
         db,
         github_oauth2_client,
@@ -288,8 +287,7 @@ async fn invite_member_handler(
       .ok_or(ApiError::UserNotFound)?
     }
     ApiAddScopeMemberRequest::GitlabUsername(gitlab_username) => {
-      let gitlab_oauth2_client =
-        req.data::<auth::gitlab::Oauth2Client>().unwrap();
+      let gitlab_oauth2_client = auth::gitlab::client(&req)?;
       auth::gitlab::lookup_user_by_gitlab_username(
         db,
         gitlab_oauth2_client,

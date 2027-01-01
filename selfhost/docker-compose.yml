@@ -1,0 +1,33 @@
+services:
+  postgres:
+    image: postgres:15
+    restart: always
+    environment:
+      POSTGRES_USER: user
+      POSTGRES_PASSWORD: password
+      POSTGRES_DB: registry
+    volumes:
+      - postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: pg_isready -U user -d registry
+      interval: 2s
+
+  registry:
+    build:
+      context: ..
+      dockerfile: selfhost/Dockerfile
+    restart: always
+    env_file: .env
+    environment:
+      DATABASE_URL: postgres://user:password@postgres:5432/registry
+    ports:
+      - 8787:8787
+    volumes:
+      - data:/app/selfhost/data
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+volumes:
+  postgres:
+  data:

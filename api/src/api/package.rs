@@ -579,8 +579,7 @@ pub async fn update_handler(mut req: Request<Body>) -> ApiResult<ApiPackage> {
       let npm_url = &req.data::<NpmUrl>().unwrap().0;
       let buckets = req.data::<Buckets>().unwrap();
       let cache_purge = req.data::<CachePurge>().unwrap();
-      let github_oauth2_client =
-        req.data::<auth::github::Oauth2Client>().unwrap();
+      let github_oauth2_client = auth::github::client(&req)?;
       let package = update_github_repository(
         &user.id,
         sudo,
