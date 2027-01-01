@@ -4,6 +4,7 @@ use clap::Parser;
 use url::Url;
 
 #[derive(Parser)]
+#[clap(group(clap::ArgGroup::new("oauth").required(true).multiple(true)))]
 pub struct Config {
   #[clap(long = "port", env = "PORT", default_value = "8001")]
   /// The bind address for the primary server.
@@ -59,19 +60,37 @@ pub struct Config {
   /// The URL to use to connect to the database.
   pub database_url: String,
 
-  #[clap(long = "github_client_id", env = "GITHUB_CLIENT_ID")]
+  #[clap(
+    long = "github_client_id",
+    env = "GITHUB_CLIENT_ID",
+    group = "oauth",
+    requires = "github_client_secret"
+  )]
   /// The GitHub Client ID
   pub github_client_id: Option<String>,
 
-  #[clap(long = "github_client_secret", env = "GITHUB_CLIENT_SECRET")]
+  #[clap(
+    long = "github_client_secret",
+    env = "GITHUB_CLIENT_SECRET",
+    requires = "github_client_id"
+  )]
   /// The GitHub Client Secret
   pub github_client_secret: Option<String>,
 
-  #[clap(long = "gitlab_client_id", env = "GITLAB_CLIENT_ID")]
+  #[clap(
+    long = "gitlab_client_id",
+    env = "GITLAB_CLIENT_ID",
+    group = "oauth",
+    requires = "gitlab_client_secret"
+  )]
   /// The GitLab Client ID
   pub gitlab_client_id: Option<String>,
 
-  #[clap(long = "gitlab_client_secret", env = "GITLAB_CLIENT_SECRET")]
+  #[clap(
+    long = "gitlab_client_secret",
+    env = "GITLAB_CLIENT_SECRET",
+    requires = "gitlab_client_id"
+  )]
   /// The GitLab Client Secret
   pub gitlab_client_secret: Option<String>,
 

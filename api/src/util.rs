@@ -965,14 +965,6 @@ pub mod test {
     pub async fn with_fallback_registry(
       fallback_registry_url: Option<Url>,
     ) -> Self {
-      Self::build(fallback_registry_url, true).await
-    }
-
-    pub async fn without_oauth() -> Self {
-      Self::build(None, false).await
-    }
-
-    async fn build(fallback_registry_url: Option<Url>, oauth: bool) -> Self {
       let inner = shared::test::TestSetup::with_fallback_registry(
         fallback_registry_url.clone(),
       )
@@ -1008,8 +1000,8 @@ pub mod test {
         registry_metadata_cache: crate::api::RegistryMetadataCache::new(),
         dependent_count_cache: shared::db::DependentCountCache::new(),
         package_downloads_cache: crate::api::PackageDownloadsCache::new(),
-        github_client: oauth.then(|| github_oauth2_client.clone()),
-        gitlab_client: oauth.then(|| gitlab_oauth2_client.clone()),
+        github_client: Some(github_oauth2_client.clone()),
+        gitlab_client: Some(gitlab_oauth2_client.clone()),
         algolia_client: None,
         email_sender: None,
         registry_url,

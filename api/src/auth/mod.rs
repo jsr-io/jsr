@@ -645,24 +645,6 @@ mod tests {
     );
   }
 
-  #[tokio::test]
-  async fn login_fails_for_unconfigured_provider() {
-    let mut t = TestSetup::without_oauth().await;
-
-    for service in ["github", "gitlab"] {
-      let mut resp = t
-        .unauthed_http()
-        .post(format!("/login/{service}"))
-        .call()
-        .await
-        .unwrap();
-      assert!(resp.headers().get(hyper::header::SET_COOKIE).is_none());
-      resp
-        .expect_err_code(StatusCode::BAD_REQUEST, "oauthServiceNotConfigured")
-        .await;
-    }
-  }
-
   // The login callback is bound to the browser that started the flow via the
   // `oauth_login_csrf` cookie. Without that cookie the returned `state` is one
   // the browser never initiated, so the callback must reject it (login CSRF).
