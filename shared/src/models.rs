@@ -108,6 +108,12 @@ pub struct PublishingTask {
   pub updated_at: DateTime<Utc>,
 }
 
+impl PublishingTask {
+  pub fn staged_uploads(&self) -> Option<Uuid> {
+    self.approval_policy.as_ref().map(|_| self.id)
+  }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PublishApprovers {

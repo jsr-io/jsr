@@ -51,6 +51,45 @@ pub struct Buckets {
   pub ticket_attachments_bucket: BucketWithQueue,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub enum PublicBucket {
+  Modules,
+  Npm,
+}
+
+impl PublicBucket {
+  pub fn name(self) -> &'static str {
+    match self {
+      PublicBucket::Modules => "modules",
+      PublicBucket::Npm => "npm",
+    }
+  }
+}
+
+impl Buckets {
+  pub fn public(&self, bucket: PublicBucket) -> &BucketWithQueue {
+    match bucket {
+      PublicBucket::Modules => &self.modules_bucket,
+      PublicBucket::Npm => &self.npm_bucket,
+    }
+  }
+
+  pub fn upload_target(
+    &self,
+    staged_task: Option<uuid::Uuid>,
+    bucket: PublicBucket,
+    key: String,
+  ) -> (&BucketWithQueue, String) {
+    match staged_task {
+      Some(id) => (
+        &self.publishing_bucket,
+        crate::s3_paths::staged_object_path(id, bucket.name(), &key),
+      ),
+      None => (self.public(bucket), key),
+    }
+  }
+}
+
 #[derive(Debug, Error, deno_error::JsError)]
 #[class(generic)]
 pub enum S3Error {

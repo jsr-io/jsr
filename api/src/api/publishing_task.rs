@@ -23,6 +23,7 @@ use shared::models::PublishDecision;
 use shared::models::PublishingTask;
 use shared::models::PublishingTaskStatus;
 use shared::s3::Buckets;
+use shared::s3::PublicBucket;
 use tracing::Instrument;
 use tracing::Span;
 use tracing::error;
@@ -250,17 +251,16 @@ pub async fn get_staged_source_handler(
       let msg = format!("failed to parse path parameter 'path': {err}").into();
       SharedError::MalformedRequest { msg }
     })?;
-    let file = buckets
-      .modules_bucket
-      .download(
-        shared::s3_paths::file_path(
-          &task.package_scope,
-          &task.package_name,
-          &task.package_version,
-          &package_path,
-        )
-        .into(),
-      )
+    let key = shared::s3_paths::file_path(
+      &task.package_scope,
+      &task.package_name,
+      &task.package_version,
+      &package_path,
+    );
+    let (bucket, key) =
+      buckets.upload_target(Some(task.id), PublicBucket::Modules, key);
+    let file = bucket
+      .download(key.into())
       .await?
       .ok_or(ApiError::PackagePathNotFound)?;
     let (size, text, truncated) = super::package::source_text(&file);

@@ -10,6 +10,7 @@ use crate::tarball::ResolvedDependency;
 use crate::tarball::process_tarball;
 use shared::npm::generate_npm_version_manifest;
 
+use futures::StreamExt;
 use shared::FallbackRegistryUrl;
 use shared::NpmUrl;
 use shared::RegistryUrl;
@@ -38,6 +39,7 @@ use shared::npm::NPM_TARBALL_REVISION;
 use shared::s3::Buckets;
 use shared::s3::CACHE_CONTROL_IMMUTABLE;
 use shared::s3::CACHE_CONTROL_MANIFEST;
+use shared::s3::PublicBucket;
 use shared::s3::S3UploadOptions;
 use shared::s3::UploadTaskBody;
 use shared::util::LicenseStore;
@@ -219,6 +221,7 @@ pub async fn publish_task(
         return Ok(());
       }
       PublishingTaskStatus::Processed => {
+        promote_staged_uploads(&db, &buckets, &publishing_task).await?;
         upload_package_manifest(
           &db,
           &buckets,
@@ -549,8 +552,12 @@ async fn upload_version_manifest(
     module_graph_2,
   };
   let content = serde_json::to_vec(&version_metadata)?;
-  buckets
-    .modules_bucket
+  let (bucket, version_metadata_s3_path) = buckets.upload_target(
+    publishing_task.staged_uploads(),
+    PublicBucket::Modules,
+    version_metadata_s3_path,
+  );
+  bucket
     .upload(
       version_metadata_s3_path.into(),
       UploadTaskBody::Bytes(content.into()),
@@ -639,6 +646,87 @@ async fn create_package_version_and_npm_tarball_and_update_publishing_task(
     .await?;
   *publishing_task = task;
 
+  Ok(())
+}
+
+async fn promote_staged_uploads(
+  db: &Database,
+  buckets: &Buckets,
+  publishing_task: &PublishingTask,
+) -> Result<(), anyhow::Error> {
+  let Some(id) = publishing_task.staged_uploads() else {
+    return Ok(());
+  };
+  let Some(staged) = db.get_staged_version(id).await? else {
+    return Ok(());
+  };
+  let scope = &publishing_task.package_scope;
+  let name = &publishing_task.package_name;
+  let version = &publishing_task.package_version;
+
+  let mut objects = vec![
+    (
+      PublicBucket::Modules,
+      shared::s3_paths::version_metadata(scope, name, version),
+      Some("application/json".to_string()),
+    ),
+    (
+      PublicBucket::Npm,
+      shared::s3_paths::npm_tarball_path(
+        scope,
+        name,
+        version,
+        staged.npm_tarball.revision as u32,
+      ),
+      Some("application/octet-stream".to_string()),
+    ),
+  ];
+  for file in &staged.files {
+    objects.push((
+      PublicBucket::Modules,
+      shared::s3_paths::file_path(scope, name, version, &file.path),
+      None,
+    ));
+  }
+
+  let mut copies = futures::stream::iter(objects)
+    .map(|(bucket, key, content_type)| async move {
+      let staged_key =
+        shared::s3_paths::staged_object_path(id, bucket.name(), &key);
+      let Some(bytes) = buckets
+        .publishing_bucket
+        .download(staged_key.into())
+        .await?
+      else {
+        return Ok::<_, anyhow::Error>(());
+      };
+      let content_type = content_type.or_else(|| {
+        let path = key.strip_prefix(&format!("@{scope}/{name}/{version}"))?;
+        crate::tarball::module_content_type(path, &bytes)
+      });
+      buckets
+        .public(bucket)
+        .upload(
+          key.into(),
+          UploadTaskBody::Bytes(bytes),
+          S3UploadOptions {
+            content_type: content_type.map(Into::into),
+            cache_control: Some(CACHE_CONTROL_IMMUTABLE.into()),
+            gzip_encoded: false,
+          },
+        )
+        .await?;
+      Ok(())
+    })
+    .buffer_unordered(16);
+  while let Some(res) = copies.next().await {
+    res?;
+  }
+
+  buckets
+    .publishing_bucket
+    .delete_directory(shared::s3_paths::staged_prefix(id).into())
+    .await?;
   Ok(())
 }
 
@@ -2253,14 +2341,30 @@ mod tests {
         .unwrap()
         .is_none()
     );
-    assert!(
-      t.buckets
-        .modules_bucket
-        .download("@scope/foo/1.2.3_meta.json".into())
-        .await
-        .unwrap()
-        .is_some()
-    );
+    for key in ["@scope/foo/1.2.3_meta.json", "@scope/foo/1.2.3/mod.ts"] {
+      assert!(
+        t.buckets
+          .modules_bucket
+          .download(key.into())
+          .await
+          .unwrap()
+          .is_none(),
+        "{key} is public while staged"
+      );
+      let staged_key = shared::s3_paths::staged_object_path(
+        task.id,
+        PublicBucket::Modules.name(),
+        key,
+      );
+      assert!(
+        t.buckets
+          .publishing_bucket
+          .download(staged_key.into())
+          .await
+          .unwrap()
+          .is_some()
+      );
+    }
     let meta = meta_json(&t).await;
     assert_eq!(meta.latest, Some(prerelease.clone()));
     assert_eq!(meta.versions.len(), 1);
@@ -2297,6 +2401,26 @@ mod tests {
       .await
       .unwrap();
     assert_eq!(files.len(), 2);
+    for key in ["@scope/foo/1.2.3_meta.json", "@scope/foo/1.2.3/mod.ts"] {
+      assert!(
+        t.buckets
+          .modules_bucket
+          .download(key.into())
+          .await
+          .unwrap()
+          .is_some(),
+        "{key} was not published"
+      );
+    }
+    assert!(
+      t.buckets
+        .publishing_bucket
+        .bucket
+        .list(&shared::s3_paths::staged_prefix(task.id))
+        .await
+        .unwrap()
+        .is_empty()
+    );
   }
 
   #[tokio::test]
