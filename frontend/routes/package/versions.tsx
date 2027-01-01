@@ -7,7 +7,8 @@ import type {
   PublishingTaskStatus,
 } from "../../utils/api_types.ts";
 import { define } from "../../util.ts";
-import { compare, equals, format, lessThan, parse, SemVer } from "@std/semver";
+import { compare, equals, format, lessThan, SemVer } from "@std/semver";
+import { parseVersion } from "../../utils/semver.ts";
 import twas from "twas";
 import { packageData } from "../../utils/data.ts";
 import { PackageHeader } from "./(_components)/PackageHeader.tsx";
@@ -44,7 +45,7 @@ export default define.page<typeof handler>(function Versions({
   >();
 
   for (const version of data.versions) {
-    const semver = parse(version.version);
+    const semver = parseVersion(version.version);
     const releaseTrack = `${semver.major}${
       semver.major === 0 ? `.${semver.minor}` : ""
     }.x`;
@@ -68,7 +69,7 @@ export default define.page<typeof handler>(function Versions({
     for (const publishingTask of data.publishingTasks) {
       let version = versions.get(publishingTask.packageVersion);
       if (!version) {
-        const semver = parse(publishingTask.packageVersion);
+        const semver = parseVersion(publishingTask.packageVersion);
         const releaseTrack = `${semver.major}.${
           semver.major === 0 ? `${semver.minor}.` : ""
         }.x`;

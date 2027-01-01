@@ -54,6 +54,7 @@ export default function Error({ url, error }: PageProps) {
     );
   }
 
+  console.error(error);
   const formatted = inspect(error);
   return (
     <>
