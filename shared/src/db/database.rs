@@ -756,6 +756,20 @@ impl Database {
       .await
   }
 
+  #[instrument(name = "Database::package_exists", skip(self), err)]
+  pub async fn package_exists(
+    &self,
+    scope: &ScopeName,
+    name: &PackageName,
+  ) -> Result<bool> {
+    query_scalar::<bool>(
+      "SELECT EXISTS(SELECT 1 FROM packages WHERE scope = $1 AND name = $2)",
+      &[&scope, &name],
+    )
+    .fetch_one(&self.pool)
+    .await
+  }
+
   #[instrument(name = "Database::create_package", skip(self), err)]
   pub async fn create_package(
     &self,
@@ -1916,10 +1930,10 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
     name: &PackageName,
   ) -> Result<Vec<PackageVersionForNpmVersionManifest>> {
     query_as::<PackageVersionForNpmVersionManifest>(r#"SELECT package_versions.version, package_versions.is_yanked, package_versions.created_at,
-      npm_tarballs.revision as "npm_tarball_revision", npm_tarballs.sha1 as "npm_tarball_sha1", npm_tarballs.sha512 as "npm_tarball_sha512"
+      npm_tarballs.revision as "npm_tarball_revision", npm_tarballs.sha1 as "npm_tarball_sha1", npm_tarballs.sha512 as "npm_tarball_sha512", npm_tarballs.bin as "npm_tarball_bin"
       FROM package_versions
       INNER JOIN LATERAL (
-        SELECT revision, sha1, sha512
+        SELECT revision, sha1, sha512, bin
         FROM npm_tarballs
         WHERE npm_tarballs.scope = package_versions.scope
         AND npm_tarballs.name = package_versions.name
@@ -2133,8 +2147,8 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
         .await?;
     }
 
-    query(r#"INSERT INTO npm_tarballs (scope, name, version, revision, sha1, sha512, size)
-      VALUES ($1, $2, $3, $4, $5, $6, $7)"#, &[&new_npm_tarball.scope, &new_npm_tarball.name, &new_npm_tarball.version, &new_npm_tarball.revision, &new_npm_tarball.sha1, &new_npm_tarball.sha512, &new_npm_tarball.size])
+    query(r#"INSERT INTO npm_tarballs (scope, name, version, revision, sha1, sha512, size, bin)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8)"#, &[&new_npm_tarball.scope, &new_npm_tarball.name, &new_npm_tarball.version, &new_npm_tarball.revision, &new_npm_tarball.sha1, &new_npm_tarball.sha512, &new_npm_tarball.size, &new_npm_tarball.bin])
       .execute(&tx)
       .await?;
 
@@ -2342,9 +2356,9 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
     &self,
     new_npm_tarball: NewNpmTarball<'_>,
   ) -> Result<NpmTarball> {
-    query_as::<NpmTarball>(concatcp!("INSERT INTO npm_tarballs (scope, name, version, revision, sha1, sha512, size)
-      VALUES ($1, $2, $3, $4, $5, $6, $7)
-      RETURNING ", NPM_TARBALL_SELECT), &[&new_npm_tarball.scope, &new_npm_tarball.name, &new_npm_tarball.version, &new_npm_tarball.revision, &new_npm_tarball.sha1, &new_npm_tarball.sha512, &new_npm_tarball.size])
+    query_as::<NpmTarball>(concatcp!("INSERT INTO npm_tarballs (scope, name, version, revision, sha1, sha512, size, bin)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+      RETURNING ", NPM_TARBALL_SELECT), &[&new_npm_tarball.scope, &new_npm_tarball.name, &new_npm_tarball.version, &new_npm_tarball.revision, &new_npm_tarball.sha1, &new_npm_tarball.sha512, &new_npm_tarball.size, &new_npm_tarball.bin])
       .fetch_one(&self.pool)
       .await
   }
@@ -3975,11 +3989,11 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
   }
 
   #[instrument(
-    name = "Database::record_npm_tarball_build_failure",
+    name = "Database::record_npm_tarball_build_attempt",
     skip(self),
     err
   )]
-  pub async fn record_npm_tarball_build_failure(
+  pub async fn record_npm_tarball_build_attempt(
     &self,
     scope: &ScopeName,
     name: &PackageName,
@@ -3990,12 +4004,75 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
       r#"INSERT INTO npm_tarball_build_failures (scope, name, version, revision)
       VALUES ($1, $2, $3, $4)
       ON CONFLICT (scope, name, version, revision)
-      DO UPDATE SET attempts = npm_tarball_build_failures.attempts + 1
+      DO UPDATE SET attempts = CASE
+        WHEN npm_tarball_build_failures.attempts >= $5
+          AND npm_tarball_build_failures.updated_at <= now() - ($6::bigint * interval '1 second')
+        THEN $5
+        ELSE npm_tarball_build_failures.attempts + 1
+      END
       RETURNING attempts"#,
-      &[&scope, &name, &version, &revision],
+      &[
+        &scope,
+        &name,
+        &version,
+        &revision,
+        &MAX_NPM_TARBALL_BUILD_ATTEMPTS,
+        &NPM_TARBALL_BUILD_RETRY_SECS,
+      ],
     )
     .fetch_one(&self.pool)
     .await
+  }
+
+  #[instrument(
+    name = "Database::exhaust_npm_tarball_build_attempts",
+    skip(self),
+    err
+  )]
+  pub async fn exhaust_npm_tarball_build_attempts(
+    &self,
+    scope: &ScopeName,
+    name: &PackageName,
+    version: &Version,
+    revision: i32,
+  ) -> Result<()> {
+    query(
+      r#"UPDATE npm_tarball_build_failures
+      SET attempts = GREATEST(attempts, $5)
+      WHERE scope = $1 AND name = $2 AND version = $3 AND revision = $4"#,
+      &[
+        &scope,
+        &name,
+        &version,
+        &revision,
+        &MAX_NPM_TARBALL_BUILD_ATTEMPTS,
+      ],
+    )
+    .execute(&self.pool)
+    .await?;
+    Ok(())
+  }
+
+  #[instrument(
+    name = "Database::clear_npm_tarball_build_attempts",
+    skip(self),
+    err
+  )]
+  pub async fn clear_npm_tarball_build_attempts(
+    &self,
+    scope: &ScopeName,
+    name: &PackageName,
+    version: &Version,
+    revision: i32,
+  ) -> Result<()> {
+    query(
+      r#"DELETE FROM npm_tarball_build_failures
+      WHERE scope = $1 AND name = $2 AND version = $3 AND revision = $4"#,
+      &[&scope, &name, &version, &revision],
+    )
+    .execute(&self.pool)
+    .await?;
+    Ok(())
   }
 
   #[instrument(name = "Database::list_missing_npm_tarballs", skip(self), err)]
@@ -5368,9 +5445,13 @@ pub enum CreatePublishingTaskResult {
 /// for a package only changes when someone publishes a new version of a
 /// depending package, so a 15-minute TTL is safe and drastically reduces
 /// database load on package page views.
+const DEPENDENT_COUNT_CACHE_ENTRIES: u64 = 4096;
+const DEPENDENT_COUNT_CACHE_TTL: std::time::Duration =
+  std::time::Duration::from_secs(900);
+
 #[derive(Clone)]
 pub struct DependentCountCache {
-  cache: moka::future::Cache<String, usize>,
+  cache: moka::sync::Cache<String, usize>,
 }
 
 impl Default for DependentCountCache {
@@ -5382,9 +5463,9 @@ impl Default for DependentCountCache {
 impl DependentCountCache {
   pub fn new() -> Self {
     Self {
-      cache: moka::future::Cache::builder()
-        .max_capacity(65536)
-        .time_to_live(std::time::Duration::from_secs(900))
+      cache: moka::sync::Cache::builder()
+        .max_capacity(DEPENDENT_COUNT_CACHE_ENTRIES)
+        .time_to_live(DEPENDENT_COUNT_CACHE_TTL)
         .build(),
     }
   }
@@ -5396,11 +5477,11 @@ impl DependentCountCache {
     name: &PackageName,
   ) -> Result<usize> {
     let key = format!("@{scope}/{name}");
-    if let Some(count) = self.cache.get(&key).await {
+    if let Some(count) = self.cache.get(&key) {
       return Ok(count);
     }
     let count = db.count_package_dependents(scope, name).await?;
-    self.cache.insert(key, count).await;
+    self.cache.insert(key, count);
     Ok(count)
   }
 }

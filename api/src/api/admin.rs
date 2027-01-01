@@ -626,10 +626,15 @@ mod tests {
   use crate::api::ApiFullUser;
   use crate::api::ApiList;
   use crate::api::ApiScope;
+  use crate::token::create_token;
   use crate::util::test::ApiResultExt;
   use crate::util::test::TestSetup;
   use hyper::StatusCode;
   use serde_json::json;
+  use shared::models::PackagePublishPermission;
+  use shared::models::Permission;
+  use shared::models::Permissions;
+  use shared::models::TokenType;
 
   #[tokio::test]
   async fn create_outreach_ticket() {
@@ -1077,5 +1082,54 @@ mod tests {
     assert!(healed.meta.all_fast_check);
     assert!(healed.meta.has_readme);
     assert!(healed.meta.has_provenance);
+  }
+
+  #[tokio::test]
+  async fn staff_token_admin_access() {
+    let mut t = TestSetup::new().await;
+
+    let permission =
+      Permission::PackagePublish(PackagePublishPermission::Scope {
+        scope: t.scope.scope.clone(),
+      });
+    let restricted = create_token(
+      &t.db(),
+      t.staff_user.user.id,
+      TokenType::Personal,
+      Some("publish-only".into()),
+      Some(chrono::Utc::now() + chrono::Duration::try_days(7).unwrap()),
+      Some(Permissions(vec![permission])),
+    )
+    .await
+    .unwrap();
+
+    t.http()
+      .get("/api/admin/users")
+      .token(Some(&restricted))
+      .call()
+      .await
+      .unwrap()
+      .expect_err_code(StatusCode::FORBIDDEN, "missingPermission")
+      .await;
+
+    let staff_pat = create_token(
+      &t.db(),
+      t.staff_user.user.id,
+      TokenType::Personal,
+      Some("staff-pat".into()),
+      Some(chrono::Utc::now() + chrono::Duration::try_days(7).unwrap()),
+      None,
+    )
+    .await
+    .unwrap();
+
+    t.http()
+      .get("/api/admin/users")
+      .token(Some(&staff_pat))
+      .call()
+      .await
+      .unwrap()
+      .expect_ok::<ApiList<ApiFullUser>>()
+      .await;
   }
 }

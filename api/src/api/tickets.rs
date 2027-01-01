@@ -453,11 +453,16 @@ fn content_disposition_attachment(filename: &str) -> String {
 mod test {
   use crate::api::ApiTicket;
   use crate::api::ApiTicketMessage;
+  use crate::token::create_token;
   use crate::util::test::ApiResultExt;
   use crate::util::test::TestSetup;
   use hyper::StatusCode;
   use serde_json::json;
+  use shared::models::PackagePublishPermission;
+  use shared::models::Permission;
+  use shared::models::Permissions;
   use shared::models::TicketKind;
+  use shared::models::TokenType;
 
   #[tokio::test]
   async fn test_ticket() {
@@ -557,5 +562,47 @@ mod test {
     );
     assert_eq!(staff_message_contents[0], "test");
     assert_eq!(staff_message_contents[1], "test2");
+
+    let staff_pat = create_token(
+      &t.db(),
+      t.staff_user.user.id,
+      TokenType::Personal,
+      Some("staff-pat".into()),
+      Some(chrono::Utc::now() + chrono::Duration::try_days(7).unwrap()),
+      None,
+    )
+    .await
+    .unwrap();
+    t.http()
+      .get(format!("/api/tickets/{}", ticket.id))
+      .token(Some(&staff_pat))
+      .call()
+      .await
+      .unwrap()
+      .expect_ok::<super::ApiTicketOverview>()
+      .await;
+
+    let permission =
+      Permission::PackagePublish(PackagePublishPermission::Scope {
+        scope: t.scope.scope.clone(),
+      });
+    let restricted = create_token(
+      &t.db(),
+      t.staff_user.user.id,
+      TokenType::Personal,
+      Some("publish-only".into()),
+      Some(chrono::Utc::now() + chrono::Duration::try_days(7).unwrap()),
+      Some(Permissions(vec![permission])),
+    )
+    .await
+    .unwrap();
+    t.http()
+      .get(format!("/api/tickets/{}", ticket.id))
+      .token(Some(&restricted))
+      .call()
+      .await
+      .unwrap()
+      .expect_err_code(StatusCode::FORBIDDEN, "missingPermission")
+      .await;
   }
 }

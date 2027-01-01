@@ -87,7 +87,7 @@ pub const GITHUB_IDENTITY_SELECT: &str = "github_id, access_token, access_token_
 pub const PACKAGE_FILE_SELECT: &str =
   r#"scope, name, version, path, size, checksum, updated_at, created_at"#;
 
-pub const NPM_TARBALL_SELECT: &str = r#"scope, name, version, revision, sha1, sha512, size, updated_at, created_at"#;
+pub const NPM_TARBALL_SELECT: &str = r#"scope, name, version, revision, sha1, sha512, size, bin, updated_at, created_at"#;
 
 pub const PACKAGE_VERSION_DEPENDENCY_SELECT: &str = r#"package_scope, package_name, package_version, dependency_kind::text AS dependency_kind, dependency_name, dependency_constraint, dependency_path, dependency_fallback_url, updated_at, created_at"#;
 
@@ -340,6 +340,7 @@ from_row!(NpmTarball {
   sha1,
   sha512,
   size,
+  bin,
   updated_at,
   created_at,
 });
@@ -427,6 +428,7 @@ from_row!(PackageVersionForNpmVersionManifest {
   npm_tarball_revision,
   npm_tarball_sha1,
   npm_tarball_sha512,
+  npm_tarball_bin,
 });
 
 from_row!(Dependent {

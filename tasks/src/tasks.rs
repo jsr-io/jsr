@@ -54,6 +54,7 @@ use shared::ids::ScopeName;
 use shared::ids::Version;
 use shared::models::DownloadKind;
 use shared::models::NewNpmTarball;
+use shared::models::NpmBinEntries;
 use shared::models::PackageVersionMeta;
 use shared::models::VersionDownloadCount;
 use shared::npm::NPM_TARBALL_REVISION;
@@ -342,28 +343,68 @@ pub async fn npm_tarball_build(
   npm_url: Url,
   cache_purge: CachePurge,
 ) -> TaskResult<()> {
-  let Err(err) =
-    build_npm_tarball(&job, db, buckets, registry_url, npm_url, cache_purge)
-      .await
-  else {
-    return Ok(());
-  };
-
-  let attempts = match db
-    .record_npm_tarball_build_failure(
+  let attempts = db
+    .record_npm_tarball_build_attempt(
       &job.scope,
       &job.name,
       &job.version,
       NPM_TARBALL_REVISION as i32,
     )
-    .await
-  {
-    Ok(attempts) => attempts,
-    Err(record_err) => {
-      error!("recording npm tarball build failure: {}", record_err);
-      return Err(err);
+    .await?;
+  if attempts > MAX_NPM_TARBALL_BUILD_ATTEMPTS {
+    if attempts == MAX_NPM_TARBALL_BUILD_ATTEMPTS + 1 {
+      error!(
+        "npm tarball build for @{}/{}@{} kept crashing the worker, giving up",
+        job.scope, job.name, job.version
+      );
     }
+    return Ok(());
+  }
+
+  let err = match build_npm_tarball(
+    &job,
+    db,
+    buckets,
+    registry_url,
+    npm_url,
+    cache_purge,
+  )
+  .await
+  {
+    Ok(BuildOutcome::Built) => {
+      if let Err(err) = db
+        .clear_npm_tarball_build_attempts(
+          &job.scope,
+          &job.name,
+          &job.version,
+          NPM_TARBALL_REVISION as i32,
+        )
+        .await
+      {
+        error!("clearing npm tarball build attempts: {}", err);
+      }
+      return Ok(());
+    }
+    Ok(BuildOutcome::Unbuildable(err)) => {
+      tracing::warn!(
+        "npm tarball for @{}/{}@{} can't be built, giving up: {}",
+        job.scope,
+        job.name,
+        job.version,
+        err
+      );
+      db.exhaust_npm_tarball_build_attempts(
+        &job.scope,
+        &job.name,
+        &job.version,
+        NPM_TARBALL_REVISION as i32,
+      )
+      .await?;
+      return Ok(());
+    }
+    Err(err) => err,
   };
+
   if attempts >= MAX_NPM_TARBALL_BUILD_ATTEMPTS {
     error!(
       "npm tarball build for @{}/{}@{} failed after {} attempts, giving up: {}",
@@ -374,6 +415,20 @@ pub async fn npm_tarball_build(
   Err(err)
 }
 
+enum BuildOutcome {
+  Built,
+  Unbuildable(anyhow::Error),
+}
+
+fn is_unbuildable(err: &anyhow::Error) -> bool {
+  matches!(
+    err
+      .downcast_ref::<deno_graph::ModuleGraphError>()
+      .and_then(|err| err.as_module_error_kind()),
+    Some(deno_graph::ModuleErrorKind::Parse { .. })
+  )
+}
+
 async fn build_npm_tarball(
   job: &NpmTarballBuildJob,
   db: &Database,
@@ -381,7 +436,7 @@ async fn build_npm_tarball(
   registry_url: Url,
   npm_url: Url,
   cache_purge: CachePurge,
-) -> TaskResult<()> {
+) -> TaskResult<BuildOutcome> {
   let is_already_built = db
     .get_npm_tarball(
       &job.scope,
@@ -434,11 +489,18 @@ async fn build_npm_tarball(
       dependencies,
       exports: version.exports,
     };
-    let npm_tarball = shared::util::spawn_blocking(|| {
+    let npm_tarball = match shared::util::spawn_blocking(|| {
       rebuild_npm_tarball(span, registry_url, buckets.modules_bucket, data)
     })
     .await
-    .unwrap()?;
+    .unwrap()
+    {
+      Ok(npm_tarball) => npm_tarball,
+      Err(err) if is_unbuildable(&err) => {
+        return Ok(BuildOutcome::Unbuildable(err));
+      }
+      Err(err) => return Err(err.into()),
+    };
 
     let new_npm_tarball = NewNpmTarball {
       scope: &job.scope,
@@ -448,6 +510,7 @@ async fn build_npm_tarball(
       size: npm_tarball.tarball.len() as i32,
       sha1: &npm_tarball.sha1,
       sha512: &npm_tarball.sha512,
+      bin: &NpmBinEntries(npm_tarball.bin.clone()),
     };
 
     let npm_tarball_path = s3_paths::npm_tarball_path(
@@ -505,7 +568,7 @@ async fn build_npm_tarball(
   ));
   cache_purge.purge(purge_urls).await;
 
-  Ok(())
+  Ok(BuildOutcome::Built)
 }
 
 const NPM_TARBALL_BUILD_ENQUEUE_PARALLELISM: usize = 32;
@@ -789,4 +852,57 @@ pub async fn sweep_pending_emails(
   }
 
   Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+  use deno_graph::BuildOptions;
+  use deno_graph::GraphKind;
+  use deno_graph::ModuleGraph;
+  use deno_graph::source::MemoryLoader;
+  use deno_graph::source::Source;
+  use url::Url;
+
+  use super::is_unbuildable;
+  use crate::analysis::ModuleAnalyzer;
+
+  async fn graph_error(source: &str) -> anyhow::Error {
+    let root = Url::parse("file:///mod.ts").unwrap();
+    let loader = MemoryLoader::new(
+      vec![(
+        root.to_string(),
+        Source::Module {
+          specifier: root.to_string(),
+          maybe_headers: None,
+          content: source.to_string(),
+        },
+      )],
+      vec![],
+    );
+    let module_analyzer = ModuleAnalyzer::default();
+    let mut graph = ModuleGraph::new(GraphKind::All);
+    graph
+      .build(
+        vec![root],
+        vec![],
+        &loader,
+        BuildOptions {
+          module_analyzer: &module_analyzer,
+          ..Default::default()
+        },
+      )
+      .await;
+    anyhow::Error::from(graph.valid().unwrap_err())
+  }
+
+  #[tokio::test]
+  async fn parse_errors_are_unbuildable() {
+    let err = graph_error("export function f(a?: string = '') {}").await;
+    assert!(is_unbuildable(&err), "{err:?}");
+
+    let err = graph_error("import './missing.ts';").await;
+    assert!(!is_unbuildable(&err), "{err:?}");
+
+    assert!(!is_unbuildable(&anyhow::anyhow!("boom")));
+  }
 }

@@ -901,6 +901,7 @@ async fn create_package_version_and_finalize_publishing_task() {
     sha1: "",
     sha512: "",
     size: 0,
+    bin: &NpmBinEntries::default(),
   };
 
   let task = db
@@ -1475,6 +1476,7 @@ async fn publish(
       sha1: "sha1",
       sha512: "sha512",
       size: 1,
+      bin: &NpmBinEntries::default(),
     },
   )
   .await
@@ -1673,7 +1675,7 @@ async fn npm_tarball_build_failures() {
 
   for attempt in 1..MAX_NPM_TARBALL_BUILD_ATTEMPTS {
     let attempts = db
-      .record_npm_tarball_build_failure(&scope, &name, &version, revision)
+      .record_npm_tarball_build_attempt(&scope, &name, &version, revision)
       .await
       .unwrap();
     assert_eq!(attempts, attempt);
@@ -1685,7 +1687,7 @@ async fn npm_tarball_build_failures() {
   );
 
   let attempts = db
-    .record_npm_tarball_build_failure(&scope, &name, &version, revision)
+    .record_npm_tarball_build_attempt(&scope, &name, &version, revision)
     .await
     .unwrap();
   assert_eq!(attempts, MAX_NPM_TARBALL_BUILD_ATTEMPTS);
@@ -1693,6 +1695,29 @@ async fn npm_tarball_build_failures() {
   assert!(missing.is_empty());
   let missing = db.list_missing_npm_tarballs(revision + 1).await.unwrap();
   assert_eq!(missing.len(), 1);
+
+  let attempts = db
+    .record_npm_tarball_build_attempt(&scope, &name, &version, revision)
+    .await
+    .unwrap();
+  assert_eq!(attempts, MAX_NPM_TARBALL_BUILD_ATTEMPTS + 1);
+
+  db.clear_npm_tarball_build_attempts(&scope, &name, &version, revision)
+    .await
+    .unwrap();
+  let missing = db.list_missing_npm_tarballs(revision).await.unwrap();
+  assert_eq!(missing.len(), 1);
+
+  let attempts = db
+    .record_npm_tarball_build_attempt(&scope, &name, &version, revision)
+    .await
+    .unwrap();
+  assert_eq!(attempts, 1);
+  db.exhaust_npm_tarball_build_attempts(&scope, &name, &version, revision)
+    .await
+    .unwrap();
+  let missing = db.list_missing_npm_tarballs(revision).await.unwrap();
+  assert!(missing.is_empty());
 }
 
 #[tokio::test]
@@ -1747,10 +1772,23 @@ async fn publishing_task_and_npm_tarball_queries() {
       sha1: "sha1",
       sha512: "sha512",
       size: 1,
+      bin: &NpmBinEntries([("foo".to_string(), "./cli.js".to_string())].into()),
     })
     .await
     .unwrap();
   assert_eq!(tarball.revision, NPM_TARBALL_REVISION as i32 + 1);
+  assert_eq!(
+    tarball.bin.0.get("foo").map(String::as_str),
+    Some("./cli.js")
+  );
+  let versions = db
+    .list_package_versions_for_npm_version_manifest(&scope, &name)
+    .await
+    .unwrap();
+  assert_eq!(
+    versions[0].npm_tarball_bin.0.get("foo").map(String::as_str),
+    Some("./cli.js")
+  );
   let missing = db
     .list_missing_npm_tarballs(NPM_TARBALL_REVISION as i32 + 1)
     .await

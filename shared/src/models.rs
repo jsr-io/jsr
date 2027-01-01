@@ -274,6 +274,7 @@ pub struct PackageVersionForNpmVersionManifest {
   pub npm_tarball_revision: i32,
   pub npm_tarball_sha1: String,
   pub npm_tarball_sha512: String,
+  pub npm_tarball_bin: NpmBinEntries,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -632,6 +633,7 @@ pub struct NpmTarball {
   pub sha1: String,
   pub sha512: String,
   pub size: i32,
+  pub bin: NpmBinEntries,
   pub updated_at: DateTime<Utc>,
   pub created_at: DateTime<Utc>,
 }
@@ -645,7 +647,12 @@ pub struct NewNpmTarball<'s> {
   pub sha1: &'s str,
   pub sha512: &'s str,
   pub size: i32,
+  pub bin: &'s NpmBinEntries,
 }
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct NpmBinEntries(pub IndexMap<String, String>);
 
 /// Keys reference https://runtime-keys.proposal.wintercg.org/.
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -72,6 +72,13 @@ export function isBucketCachePath(path: string): boolean {
 // reserved namespace above.
 function bucketCacheKey(rawUrl: string): Request {
   const u = new URL(rawUrl);
+  let path: string;
+  try {
+    path = decodeURIComponent(u.pathname);
+  } catch {
+    path = u.pathname;
+  }
+  u.pathname = path;
   return new Request(
     `${u.origin}/${BUCKET_CACHE_PREFIX}${u.pathname}${u.search}`,
     { method: "GET" },

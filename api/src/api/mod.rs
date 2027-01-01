@@ -11,6 +11,7 @@ mod types;
 mod users;
 
 pub use self::errors::*;
+pub use self::package::PackageDownloadsCache;
 pub use self::package::RegistryMetadataCache;
 use self::publishing_task::publishing_task_router;
 use self::self_user::self_user_router;

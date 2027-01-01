@@ -48,6 +48,7 @@ use shared::metadata::PackageMetadata;
 use shared::metadata::VersionMetadata;
 use shared::models::DependencyKind;
 use shared::models::ExportsMap;
+use shared::models::NpmBinEntries;
 use shared::models::PackageVersionMeta;
 use shared::models::PublishingTask;
 use shared::npm::NPM_TARBALL_REVISION;
@@ -98,6 +99,7 @@ pub struct NpmTarballInfo {
   pub sha512: String,
   /// The size of the tarball in bytes.
   pub size: u64,
+  pub bin: NpmBinEntries,
 }
 
 /// Upper bound on a single request to the fallback registry. Without it a
@@ -238,8 +240,7 @@ static SUPPORTED_LICENSE_FILE_NAMES: [&str; 12] = [
     registry_url,
     fallback_registry_url,
     publishing_task
-  ),
-  err
+  )
 )]
 pub async fn process_tarball(
   db: &Database,
@@ -662,6 +663,7 @@ pub async fn process_tarball(
     sha1: npm_tarball.sha1,
     sha512: npm_tarball.sha512,
     size: npm_tarball.tarball.len() as u64,
+    bin: NpmBinEntries(npm_tarball.bin),
   };
 
   let npm_tarball_path = npm_tarball_path(

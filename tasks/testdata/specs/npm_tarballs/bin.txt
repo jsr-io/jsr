@@ -1,0 +1,106 @@
+# mod.ts
+export const greeting = "hello";
+
+# cli.ts
+#!/usr/bin/env node
+import { greeting } from "./mod.ts";
+console.log(greeting);
+
+# tool.js
+#!/usr/bin/env node
+// @jsrBin=greet-tool
+console.log("tool");
+
+# evil.js
+#!/usr/bin/env node
+// @jsrBin=../../evil
+console.log("evil");
+
+# jsr.json
+{
+  "name": "@scope/foo",
+  "version": "0.0.1",
+  "exports": {
+    ".": "./mod.ts",
+    "./cli": "./cli.ts",
+    "./tools/tool": "./tool.js",
+    "./evil": "./evil.js"
+  }
+}
+
+# output
+== /cli.js ==
+#!/usr/bin/env node
+import { greeting } from "./mod.js";
+console.log(greeting);
+//# sourceMappingURL=cli.js.map
+
+== /cli.js.map ==
+{"version":3,"file":"cli.js","sources":["./cli.ts"],"names":[],"mappings":";AACA,SAAS,QAAQ,mBAAmB;AACpC,QAAQ,GAAG,CAAC"}
+
+== /cli.ts ==
+#!/usr/bin/env node
+import { greeting } from "./mod.js";
+console.log(greeting);
+
+== /evil.js ==
+#!/usr/bin/env node
+// @jsrBin=../../evil
+console.log("evil");
+
+== /jsr.json ==
+{
+  "name": "@scope/foo",
+  "version": "0.0.1",
+  "exports": {
+    ".": "./mod.ts",
+    "./cli": "./cli.ts",
+    "./tools/tool": "./tool.js",
+    "./evil": "./evil.js"
+  }
+}
+
+== /mod.js ==
+export const greeting = "hello";
+//# sourceMappingURL=mod.js.map
+
+== /mod.js.map ==
+{"version":3,"file":"mod.js","sources":["./mod.ts"],"names":[],"mappings":"AAAA,OAAO,MAAM,WAAW,QAAQ"}
+
+== /mod.ts ==
+export const greeting = "hello";
+
+== /package.json ==
+{
+  "name": "@jsr/scope__foo",
+  "version": "0.0.1",
+  "homepage": "http://jsr.test/@scope/foo",
+  "type": "module",
+  "dependencies": {},
+  "exports": {
+    ".": {
+      "default": "./mod.js"
+    },
+    "./cli": {
+      "default": "./cli.js"
+    },
+    "./tools/tool": {
+      "default": "./tool.js"
+    },
+    "./evil": {
+      "default": "./evil.js"
+    }
+  },
+  "bin": {
+    "foo-cli": "./cli.js",
+    "greet-tool": "./tool.js",
+    "foo-evil": "./evil.js"
+  },
+  "_jsr_revision": 0
+}
+
+== /tool.js ==
+#!/usr/bin/env node
+// @jsrBin=greet-tool
+console.log("tool");
+
