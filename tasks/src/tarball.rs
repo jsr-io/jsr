@@ -54,6 +54,7 @@ use shared::models::PublishingTask;
 use shared::npm::NPM_TARBALL_REVISION;
 use shared::s3::Buckets;
 use shared::s3::CACHE_CONTROL_IMMUTABLE;
+use shared::s3::PublicBucket;
 use shared::s3::S3Error;
 use shared::s3::S3UploadOptions;
 use shared::s3::UploadTaskBody;
@@ -672,8 +673,10 @@ pub async fn process_tarball(
     &publishing_task.package_version,
     NPM_TARBALL_REVISION,
   );
-  buckets
-    .npm_bucket
+  let staged_uploads = publishing_task.staged_uploads();
+  let (npm_bucket, npm_tarball_path) =
+    buckets.upload_target(staged_uploads, PublicBucket::Npm, npm_tarball_path);
+  npm_bucket
     .upload(
       npm_tarball_path.into(),
       shared::s3::UploadTaskBody::Bytes(Bytes::from(npm_tarball.tarball)),
@@ -689,24 +692,7 @@ pub async fn process_tarball(
   let mut uploads = futures::stream::iter(files)
     .map(|(path, data)| {
       let bytes = Bytes::from_owner(data);
-      let media_type = MediaType::from_str(&path);
-      let maybe_content_type = media_type
-        .as_content_type()
-        .map(|str| str.to_string())
-        .or_else(|| {
-          MEDIA_INFER
-            .get_or_init(|| {
-              let mut media_infer = infer::Infer::new();
-              media_infer.add("image/svg+xml", "svg", |content_bytes| {
-                (content_bytes.starts_with(b"<svg")
-                  || content_bytes.starts_with(b"<?xml"))
-                  && content_bytes.ends_with(b"</svg>")
-              });
-              media_infer
-            })
-            .get(&bytes)
-            .map(|mimetype| mimetype.mime_type().to_string())
-        });
+      let maybe_content_type = module_content_type(&path, &bytes);
       (path, bytes, maybe_content_type)
     })
     .map(|(path, bytes, maybe_content_type)| {
@@ -717,9 +703,10 @@ pub async fn process_tarball(
         &path,
       );
 
+      let (bucket, s3_path) =
+        buckets.upload_target(staged_uploads, PublicBucket::Modules, s3_path);
       async move {
-        buckets
-          .modules_bucket
+        bucket
           .upload(
             s3_path.into(),
             UploadTaskBody::Bytes(bytes),
@@ -1144,6 +1131,26 @@ pub fn exports_map_from_json(
   }
 
   Ok(ExportsMap::new(result))
+}
+
+pub(crate) fn module_content_type(path: &str, bytes: &[u8]) -> Option<String> {
+  MediaType::from_str(path)
+    .as_content_type()
+    .map(|str| str.to_string())
+    .or_else(|| {
+      MEDIA_INFER
+        .get_or_init(|| {
+          let mut media_infer = infer::Infer::new();
+          media_infer.add("image/svg+xml", "svg", |content_bytes| {
+            (content_bytes.starts_with(b"<svg")
+              || content_bytes.starts_with(b"<?xml"))
+              && content_bytes.ends_with(b"</svg>")
+          });
+          media_infer
+        })
+        .get(bytes)
+        .map(|mimetype| mimetype.mime_type().to_string())
+    })
 }
 
 #[cfg(test)]

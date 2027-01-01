@@ -192,6 +192,10 @@ pg_type!(
   ExportsMap => JSONB / JSONB_ARRAY,
   RuntimeCompat => JSONB / JSONB_ARRAY,
   NpmBinEntries => JSONB / JSONB_ARRAY,
+  PublishApprovalPolicy => JSONB / JSONB_ARRAY,
+  PackagePublishApproval => JSONB / JSONB_ARRAY,
+  TaskApprovalPolicy => JSONB / JSONB_ARRAY,
+  StagedVersion => JSONB / JSONB_ARRAY,
 );
 
 macro_rules! pg_enum_type {
@@ -219,6 +223,10 @@ pg_enum_type!(
   TicketEventKind,
   TicketMessageDirection,
 );
+
+impl PgType for PublishDecision {
+  const TYPE: ParamType = ParamType::Builtin(Type::TEXT);
+}
 
 impl PgType for Vec<u8> {
   const TYPE: ParamType = ParamType::Builtin(Type::BYTEA);

@@ -2223,6 +2223,114 @@ paths:
               schema:
                 $ref: "#/components/schemas/Error"
 
+  /publishing_tasks/{id}/approval:
+    post:
+      summary: Approve or reject a staged version
+      description: Records the signed-in user's decision on a version that is awaiting approval. Only available to web sessions of eligible approvers. Decisions can be changed while the version is staged.
+      operationId: decidePublishingTask
+      parameters:
+        - name: id
+          in: path
+          description: The ID of the publishing task
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                decision:
+                  type: string
+                  enum: ["approve", "reject"]
+              required:
+                - decision
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PublishingTask"
+        "403":
+          description: The user may not decide on this version
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: The version is not awaiting approval
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /publishing_tasks/{id}/approval/source:
+    get:
+      summary: Get staged version source
+      description: Returns the source of a file or a directory listing for a version that was staged for approval. Available to scope members.
+      operationId: getStagedPublishingTaskSource
+      parameters:
+        - name: id
+          in: path
+          description: The ID of the publishing task
+          required: true
+          schema:
+            type: string
+        - name: path
+          in: query
+          description: The file path to retrieve. Defaults to "/" (root directory listing).
+          required: false
+          schema:
+            type: string
+            default: /
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  comrakCss:
+                    type: string
+                  script:
+                    type: string
+                  source:
+                    $ref: "#/components/schemas/Source"
+                required:
+                  - comrakCss
+                  - script
+                  - source
+        "404":
+          description: Path not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /publishing_tasks/{id}/discard:
+    post:
+      summary: Discard a staged version
+      description: Rejects a staged version. Available to the publisher and scope admins.
+      operationId: discardPublishingTask
+      parameters:
+        - name: id
+          in: path
+          description: The ID of the publishing task
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PublishingTask"
+
   /stats:
     get:
       summary: Get stats
@@ -2347,6 +2455,11 @@ components:
         requirePublishingFromCI:
           type: boolean
           description: Whether to require publishing from a CI environment. This disables publishing from a local environment.
+        publishApproval:
+          allOf:
+            - $ref: "#/components/schemas/PublishApprovalPolicy"
+          nullable: true
+          description: Approvals required before a new version becomes installable, or null if approval is not required.
         createdAt:
           type: string
           format: date-time
@@ -2377,8 +2490,32 @@ components:
         - scope
         - description
 
+    PublishApprovalPolicy:
+      type: object
+      properties:
+        count:
+          type: integer
+          minimum: 1
+        approvers:
+          type: string
+          enum: ["admins", "members"]
+        excludeAuthor:
+          type: boolean
+          default: true
+      required:
+        - count
+        - approvers
+
     UpdateScopeRequest:
       oneOf:
+        - type: object
+          properties:
+            publishApproval:
+              allOf:
+                - $ref: "#/components/schemas/PublishApprovalPolicy"
+              nullable: true
+          required:
+            - publishApproval
         - type: object
           properties:
             ghActionsVerifyActor:
@@ -2976,7 +3113,17 @@ components:
         status:
           type: string
           description: The status of the publishing task.
-          enum: ["pending", "processing", "processed", "success", "failure"]
+          enum: [
+            "pending",
+            "processing",
+            "processed",
+            "staged",
+            "success",
+            "failure",
+            "rejected",
+          ]
+          description: |
+            `staged` means the version was uploaded and is awaiting approval. `rejected` means it was rejected and will not be published. Clients that don't send `X-JSR-Client-Features: staged-publishing` see both as `failure`.
         error:
           type: object
           nullable: true

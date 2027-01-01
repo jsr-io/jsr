@@ -31,6 +31,7 @@ function runtimeForm(runtimeCompat: RuntimeCompat) {
         latestVersion: null,
         score: null,
         runtimeCompat,
+        publishApproval: null,
       },
       iam: { canAdmin: true },
       downloads: { total: [], recentVersions: [] },

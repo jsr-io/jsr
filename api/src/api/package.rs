@@ -654,6 +654,25 @@ pub async fn update_handler(mut req: Request<Body>) -> ApiResult<ApiPackage> {
 
       Ok(ApiPackage::from((package, repo, meta)))
     }
+    ApiUpdatePackageRequest::PublishApproval(publish_approval) => {
+      if let Some(shared::models::PackagePublishApproval::Policy(policy)) =
+        &publish_approval
+        && !policy.is_valid()
+      {
+        return Err(ApiError::InvalidPublishApprovalPolicy);
+      }
+      let package = db
+        .update_package_publish_approval(
+          &user.id,
+          sudo,
+          &scope,
+          &package_name,
+          publish_approval.as_ref(),
+        )
+        .await?;
+
+      Ok(ApiPackage::from((package, repo, meta)))
+    }
     ApiUpdatePackageRequest::ReadmeSource(source) => {
       let package = db
         .update_package_source(
@@ -1054,6 +1073,9 @@ pub async fn version_publish_handler(
   let buckets = req.data::<Buckets>().unwrap().clone();
   let publish_queue = req.data::<PublishQueue>().unwrap().0.clone();
   let task_dispatch = req.data::<TaskDispatch>().unwrap().clone();
+  let registry_url = req.data::<RegistryUrl>().unwrap().0.clone();
+  let supports_staged =
+    super::publishing_task::supports_staged_publishing(&req);
 
   let iam = req.iam();
   let (access_restriction, user_id) = iam
@@ -1082,7 +1104,10 @@ pub async fn version_publish_handler(
     CreatePublishingTaskResult::Created(publishing_task) => publishing_task,
     CreatePublishingTaskResult::Exists(task) => {
       return Err(ApiError::DuplicateVersionPublish {
-        task: Box::new(task.into()),
+        task: Box::new(
+          ApiPublishingTask::from(task)
+            .for_client(supports_staged, registry_url.as_str()),
+        ),
       });
     }
     CreatePublishingTaskResult::WeeklyPublishAttemptsLimitExceeded(limit) => {
@@ -1161,6 +1186,9 @@ pub async fn version_publish_handler(
     // Otherwise, we can just propagate the error.
     upload_result?;
 
+    db.set_publishing_task_tarball_hash(publishing_task.id, &hash)
+      .await?;
+
     if let Some(queue) = publish_queue {
       let body = serde_json::to_vec(&publishing_task.id).unwrap();
       queue.send(body.into()).await?;
@@ -1185,7 +1213,10 @@ pub async fn version_publish_handler(
     return Err(err);
   }
 
-  Ok((publishing_task, user).into())
+  Ok(
+    ApiPublishingTask::from((publishing_task, user))
+      .for_client(supports_staged, registry_url.as_str()),
+  )
 }
 
 /// Mark a publishing task that never reached the publish queue as failed, so
@@ -1891,6 +1922,68 @@ pub async fn get_docs_search_structured_handler(
 
 const SOURCE_VIEW_MAX_BYTES: usize = 512 * 1024;
 
+pub(crate) fn source_text(file: &[u8]) -> (usize, Option<&str>, bool) {
+  let text = std::str::from_utf8(file).ok();
+  let truncated = text.is_some_and(|text| text.len() > SOURCE_VIEW_MAX_BYTES);
+  let text = text.map(|text| trim_source_view(text, SOURCE_VIEW_MAX_BYTES));
+  (file.len(), text, truncated)
+}
+
+pub(crate) fn is_markdown(path: &std::path::Path) -> bool {
+  path
+    .extension()
+    .is_some_and(|ext| matches!(&*ext.to_string_lossy(), "md" | "markdown"))
+}
+
+pub(crate) fn source_dir<'a>(
+  files: impl Iterator<Item = (&'a str, usize)>,
+  path_buf: &std::path::Path,
+) -> Result<ApiSource, ApiError> {
+  let mut entries = indexmap::IndexMap::new();
+
+  for (file_path, size) in files {
+    let file_path = std::path::PathBuf::from(file_path);
+    let Ok(stripped_file_path) = file_path.strip_prefix(path_buf) else {
+      continue;
+    };
+
+    let mut path_parts = stripped_file_path.iter();
+
+    let top_entry_name = path_parts
+      .next()
+      .map(|m_path| m_path.to_string_lossy().to_string());
+
+    let Some(top_entry_name) = top_entry_name else {
+      continue;
+    };
+
+    let entry = entries.entry(top_entry_name.clone());
+    let dir_entry = entry.or_insert_with(|| ApiSourceDirEntry {
+      name: top_entry_name,
+      size: 0,
+      kind: if path_parts.next().is_some() {
+        ApiSourceDirEntryKind::Dir
+      } else {
+        ApiSourceDirEntryKind::File
+      },
+    });
+
+    dir_entry.size += size;
+  }
+
+  if entries.is_empty() {
+    return Err(ApiError::PackagePathNotFound);
+  }
+
+  entries.sort_by(|_a_key, a, _b_key, b| {
+    a.kind.cmp(&b.kind).then_with(|| a.name.cmp(&b.name))
+  });
+
+  Ok(ApiSource::Dir {
+    entries: entries.into_values().collect(),
+  })
+}
+
 fn trim_source_view(text: &str, max_bytes: usize) -> &str {
   if text.len() <= max_bytes {
     return text;
@@ -1978,10 +2071,7 @@ pub async fn get_source_handler(
   let path_buf = std::path::PathBuf::from(&path);
 
   let source = if let Some(file) = file {
-    let size = file.len();
-    let text = std::str::from_utf8(&file).ok();
-    let truncated = text.is_some_and(|text| text.len() > SOURCE_VIEW_MAX_BYTES);
-    let text = text.map(|text| trim_source_view(text, SOURCE_VIEW_MAX_BYTES));
+    let (size, text, truncated) = source_text(&file);
 
     let links = match text {
       Some(text) => {
@@ -2011,10 +2101,7 @@ pub async fn get_source_handler(
 
     // Markdown files additionally get a rendered form so the frontend can
     // offer a GitHub-style preview next to the source.
-    let rendered = if path_buf
-      .extension()
-      .is_some_and(|ext| matches!(&*ext.to_string_lossy(), "md" | "markdown"))
-    {
+    let rendered = if is_markdown(&path_buf) {
       text.and_then(|md| {
         crate::docs::render_markdown_file(
           md,
@@ -2041,49 +2128,10 @@ pub async fn get_source_handler(
       .list_package_files(&scope, &package, &version.version)
       .await?;
 
-    let mut entries = indexmap::IndexMap::new();
-
-    for file in files {
-      let file_path = std::path::PathBuf::from(&*file.path);
-      let Ok(stripped_file_path) = file_path.strip_prefix(&path_buf) else {
-        continue;
-      };
-
-      let mut path_parts = stripped_file_path.iter();
-
-      let top_entry_name = path_parts
-        .next()
-        .map(|m_path| m_path.to_string_lossy().to_string());
-
-      let Some(top_entry_name) = top_entry_name else {
-        continue;
-      };
-
-      let entry = entries.entry(top_entry_name.clone());
-      let dir_entry = entry.or_insert_with(|| ApiSourceDirEntry {
-        name: top_entry_name,
-        size: 0,
-        kind: if path_parts.next().is_some() {
-          ApiSourceDirEntryKind::Dir
-        } else {
-          ApiSourceDirEntryKind::File
-        },
-      });
-
-      dir_entry.size += file.size as usize;
-    }
-
-    if entries.is_empty() {
-      return Err(ApiError::PackagePathNotFound);
-    }
-
-    entries.sort_by(|_a_key, a, _b_key, b| {
-      a.kind.cmp(&b.kind).then_with(|| a.name.cmp(&b.name))
-    });
-
-    ApiSource::Dir {
-      entries: entries.into_values().collect(),
-    }
+    source_dir(
+      files.iter().map(|file| (&*file.path, file.size as usize)),
+      &path_buf,
+    )?
   };
 
   Ok(ApiPackageVersionSource {

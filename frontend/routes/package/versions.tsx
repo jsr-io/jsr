@@ -179,6 +179,8 @@ const statusVerb: Record<PublishingTaskStatus, string> = {
   "failure": "failed",
   "processed": "is processing",
   "processing": "is processing",
+  "staged": "is awaiting approval",
+  "rejected": "was rejected",
 };
 
 function Version({
@@ -197,7 +199,8 @@ function Version({
   iam: ScopeIAM;
 }) {
   const isPublished = version !== null;
-  const isFailed = tasks.length > 0 && tasks[0].status === "failure";
+  const isFailed = tasks.length > 0 &&
+    (tasks[0].status === "failure" || tasks[0].status === "rejected");
   const isSuccess = tasks.length > 0 &&
     tasks.some((task) => task.status === "success");
 
@@ -318,7 +321,7 @@ function Version({
       <ul>
         {tasks.map((task, i) => (
           <li class="first:mt-3 mt-1 text-sm flex items-center gap-1 text-tertiary w-full">
-            {task.status === "failure"
+            {task.status === "failure" || task.status === "rejected"
               ? <TbAlertCircle class="size-4 stroke-red-500 stroke-2" />
               : task.status === "success"
               ? <TbCheck class="size-4 stroke-green-500 stroke-2" />

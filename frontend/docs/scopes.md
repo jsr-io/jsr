@@ -119,3 +119,11 @@ publishing package versions from their local development environment. All
 package versions must be published with an OIDC token from a CI environment.
 
 You can enable this option in the scope settings page.
+
+## Requiring approval for new versions
+
+As a scope admin you can require that new package versions are approved by other
+scope members before they can be installed. You can enable this option in the
+scope settings page, and override it for individual packages in their package
+settings.
+[Learn more about requiring approval.](/docs/publishing-packages#requiring-approval)

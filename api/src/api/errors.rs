@@ -224,6 +224,19 @@ shared::errors!(
     status: FORBIDDEN,
     "This scope requires that all packages must be published from CI.",
   },
+  PublishNotStaged {
+    status: CONFLICT,
+    fields: { status: String },
+    ({ status }) => "This publish is not awaiting approval (its status is '{status}'). Approvals and rejections are final once a version is published or rejected.",
+  },
+  NotPublishApprover {
+    status: FORBIDDEN,
+    "You are not allowed to approve or reject this version. Approvers are set by the package or scope settings, and the publisher can't approve their own version.",
+  },
+  InvalidPublishApprovalPolicy {
+    status: BAD_REQUEST,
+    "The number of required approvals must be at least 1.",
+  },
   InvalidBearerToken {
     status: UNAUTHORIZED,
     "The provided bearer token is invalid.",

@@ -26,6 +26,10 @@ const SUPPORT_TICKET_OUTREACH_TXT: &str = "support_ticket_outreach.txt";
 const SUPPORT_TICKET_OUTREACH_HTML: &str = "support_ticket_outreach.html";
 const PACKAGE_PUBLISHED_TXT: &str = "package_published.txt";
 const PACKAGE_PUBLISHED_HTML: &str = "package_published.html";
+const PUBLISH_APPROVAL_REQUESTED_TXT: &str = "publish_approval_requested.txt";
+const PUBLISH_APPROVAL_REQUESTED_HTML: &str = "publish_approval_requested.html";
+const PUBLISH_DECIDED_TXT: &str = "publish_decided.txt";
+const PUBLISH_DECIDED_HTML: &str = "publish_decided.html";
 
 #[derive(Debug, Serialize)]
 #[serde(untagged)]
@@ -102,6 +106,29 @@ pub enum EmailArgs<'a> {
     registry_name: Cow<'a, str>,
     support_email: Cow<'a, str>,
   },
+  PublishApprovalRequested {
+    name: Cow<'a, str>,
+    scope: Cow<'a, ScopeName>,
+    package: Cow<'a, str>,
+    version: Cow<'a, str>,
+    publisher: Option<Cow<'a, str>>,
+    task_id: Cow<'a, str>,
+    registry_url: Cow<'a, str>,
+    registry_name: Cow<'a, str>,
+    support_email: Cow<'a, str>,
+  },
+  PublishDecided {
+    name: Cow<'a, str>,
+    scope: Cow<'a, ScopeName>,
+    package: Cow<'a, str>,
+    version: Cow<'a, str>,
+    approved: bool,
+    decided_by: Option<Cow<'a, str>>,
+    task_id: Cow<'a, str>,
+    registry_url: Cow<'a, str>,
+    registry_name: Cow<'a, str>,
+    support_email: Cow<'a, str>,
+  },
 }
 
 impl EmailArgs<'_> {
@@ -114,6 +141,10 @@ impl EmailArgs<'_> {
       EmailArgs::SupportTicketAutoReply { .. } => SUPPORT_TICKET_AUTO_REPLY_TXT,
       EmailArgs::SupportTicketOutreach { .. } => SUPPORT_TICKET_OUTREACH_TXT,
       EmailArgs::PackagePublished { .. } => PACKAGE_PUBLISHED_TXT,
+      EmailArgs::PublishApprovalRequested { .. } => {
+        PUBLISH_APPROVAL_REQUESTED_TXT
+      }
+      EmailArgs::PublishDecided { .. } => PUBLISH_DECIDED_TXT,
     }
   }
 
@@ -128,6 +159,10 @@ impl EmailArgs<'_> {
       }
       EmailArgs::SupportTicketOutreach { .. } => SUPPORT_TICKET_OUTREACH_HTML,
       EmailArgs::PackagePublished { .. } => PACKAGE_PUBLISHED_HTML,
+      EmailArgs::PublishApprovalRequested { .. } => {
+        PUBLISH_APPROVAL_REQUESTED_HTML
+      }
+      EmailArgs::PublishDecided { .. } => PUBLISH_DECIDED_HTML,
     }
   }
 }
@@ -192,6 +227,24 @@ impl Email for EmailArgs<'_> {
         ..
       } => {
         format!("@{scope}/{package}@{version} was published on {registry_name}")
+      }
+      EmailArgs::PublishApprovalRequested {
+        scope,
+        package,
+        version,
+        ..
+      } => {
+        format!("@{scope}/{package}@{version} is awaiting your approval")
+      }
+      EmailArgs::PublishDecided {
+        scope,
+        package,
+        version,
+        approved,
+        ..
+      } => {
+        let decision = if *approved { "approved" } else { "rejected" };
+        format!("@{scope}/{package}@{version} was {decision}")
       }
     }
   }
@@ -286,6 +339,22 @@ fn init_handlebars()
     PACKAGE_PUBLISHED_HTML,
     include_str!("./templates/package_published.html.hbs"),
   )?;
+  t.register_template_string(
+    PUBLISH_APPROVAL_REQUESTED_TXT,
+    include_str!("./templates/publish_approval_requested.txt.hbs"),
+  )?;
+  t.register_template_string(
+    PUBLISH_APPROVAL_REQUESTED_HTML,
+    include_str!("./templates/publish_approval_requested.html.hbs"),
+  )?;
+  t.register_template_string(
+    PUBLISH_DECIDED_TXT,
+    include_str!("./templates/publish_decided.txt.hbs"),
+  )?;
+  t.register_template_string(
+    PUBLISH_DECIDED_HTML,
+    include_str!("./templates/publish_decided.html.hbs"),
+  )?;
 
   t.set_strict_mode(true);
 
@@ -344,6 +413,51 @@ mod tests {
       assert!(content.text.contains("https://jsr.io/@std/path@1.2.3"));
       assert!(content.html.contains("https://jsr.io/account/settings"));
       assert_eq!(content.text.contains("by Ada"), publisher.is_some());
+    }
+  }
+
+  #[test]
+  fn publish_approval_emails_render() {
+    let scope = ScopeName::try_from("std").unwrap();
+    let args = EmailArgs::PublishApprovalRequested {
+      name: Cow::Borrowed("Grace"),
+      scope: Cow::Borrowed(&scope),
+      package: Cow::Borrowed("path"),
+      version: Cow::Borrowed("1.2.3"),
+      publisher: None,
+      task_id: Cow::Borrowed("abc"),
+      registry_url: Cow::Borrowed("https://jsr.io/"),
+      registry_name: Cow::Borrowed("JSR"),
+      support_email: Cow::Borrowed("help@jsr.io"),
+    };
+    assert_eq!(args.subject(), "@std/path@1.2.3 is awaiting your approval");
+    let content = args.render().unwrap();
+    assert!(content.text.contains("https://jsr.io/status/abc"));
+    assert!(content.html.contains("https://jsr.io/status/abc"));
+
+    for approved in [true, false] {
+      let args = EmailArgs::PublishDecided {
+        name: Cow::Borrowed("Ada"),
+        scope: Cow::Borrowed(&scope),
+        package: Cow::Borrowed("path"),
+        version: Cow::Borrowed("1.2.3"),
+        approved,
+        decided_by: Some(Cow::Borrowed("Grace")),
+        task_id: Cow::Borrowed("abc"),
+        registry_url: Cow::Borrowed("https://jsr.io/"),
+        registry_name: Cow::Borrowed("JSR"),
+        support_email: Cow::Borrowed("help@jsr.io"),
+      };
+      let content = args.render().unwrap();
+      assert_eq!(
+        content.text.contains("https://jsr.io/status/abc"),
+        !approved
+      );
+      assert_eq!(
+        content.text.contains("https://jsr.io/@std/path@1.2.3"),
+        approved
+      );
+      assert_eq!(content.text.contains("rejected by Grace"), !approved);
     }
   }
 }

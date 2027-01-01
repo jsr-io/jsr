@@ -241,6 +241,18 @@ impl<'s> IamHandler<'s> {
     }
   }
 
+  pub fn check_interactive_user_access(&self) -> Result<&User, ApiError> {
+    if self.permissions.is_some() {
+      return Err(ApiError::MissingPermission);
+    }
+    match &self.principal {
+      Principal::User(user) if self.interactive => Ok(user),
+      Principal::User(_) => Err(ApiError::CredentialNotInteractive),
+      Principal::OidcCi { .. } => Err(ApiError::ActorNotUser),
+      Principal::Anonymous => Err(ApiError::MissingAuthentication),
+    }
+  }
+
   pub fn check_admin_access(&self) -> Result<&User, ApiError> {
     self.require_unrestricted()?;
     match &self.principal {
@@ -333,5 +345,66 @@ impl ReqIamExt for Request<Body> {
       interactive,
       sudo,
     }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use shared::db::EphemeralDatabase;
+  use shared::models::NewUser;
+
+  #[tokio::test]
+  async fn interactive_user_access() {
+    let db = EphemeralDatabase::create().await;
+    let user = db
+      .insert_user(NewUser {
+        name: "user",
+        ..Default::default()
+      })
+      .await
+      .unwrap();
+    let handler = |principal: Principal,
+                   permissions: Option<Permissions>,
+                   interactive: bool| IamHandler {
+      db: &db,
+      principal,
+      permissions,
+      interactive,
+      sudo: false,
+    };
+
+    assert!(
+      handler(Principal::User(user.clone()), None, true)
+        .check_interactive_user_access()
+        .is_ok()
+    );
+    assert!(matches!(
+      handler(Principal::User(user.clone()), None, false)
+        .check_interactive_user_access(),
+      Err(ApiError::CredentialNotInteractive)
+    ));
+    assert!(matches!(
+      handler(
+        Principal::User(user.clone()),
+        Some(Permissions(vec![])),
+        true
+      )
+      .check_interactive_user_access(),
+      Err(ApiError::MissingPermission)
+    ));
+    assert!(matches!(
+      handler(
+        Principal::OidcCi {
+          provider: OidcProviderKind::GitHub,
+          repository_external_id: "1".to_string(),
+          user: Some(user),
+        },
+        None,
+        true
+      )
+      .check_interactive_user_access(),
+      Err(ApiError::ActorNotUser)
+    ));
   }
 }

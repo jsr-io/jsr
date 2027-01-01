@@ -83,10 +83,12 @@ pub enum PublishingTaskStatus {
   /// The task processing has been completed. The package manifest on S3 is
   /// being updated to reflect the new version.
   Processed,
+  Staged,
   /// The task has been completed successfully.
   Success,
   /// The task encountered a fatal error and publishing cannot be completed.
   Failure,
+  Rejected,
 }
 
 #[derive(Debug, Clone)]
@@ -99,8 +101,249 @@ pub struct PublishingTask {
   pub package_version: Version,
   pub config_file: PackagePath,
   pub user_id: Option<Uuid>,
+  pub approval_policy: Option<TaskApprovalPolicy>,
+  pub tarball_hash: Option<String>,
+  pub staged_at: Option<DateTime<Utc>>,
   pub created_at: DateTime<Utc>,
   pub updated_at: DateTime<Utc>,
+}
+
+impl PublishingTask {
+  pub fn staged_uploads(&self) -> Option<Uuid> {
+    self.approval_policy.as_ref().map(|_| self.id)
+  }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PublishApprovers {
+  Admins,
+  Members,
+}
+
+fn default_true() -> bool {
+  true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PublishApprovalPolicy {
+  pub count: u32,
+  pub approvers: PublishApprovers,
+  #[serde(default = "default_true")]
+  pub exclude_author: bool,
+}
+
+impl PublishApprovalPolicy {
+  pub fn is_valid(&self) -> bool {
+    self.count >= 1
+  }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NotRequired;
+
+impl Serialize for NotRequired {
+  fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_bool(false)
+  }
+}
+
+impl<'de> Deserialize<'de> for NotRequired {
+  fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+    if bool::deserialize(d)? {
+      Err(serde::de::Error::custom("expected false"))
+    } else {
+      Ok(NotRequired)
+    }
+  }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum PackagePublishApproval {
+  Policy(PublishApprovalPolicy),
+  Off(PublishApprovalOff),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PublishApprovalOff {
+  pub required: NotRequired,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ApprovalPolicySource {
+  Package,
+  Scope,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskApprovalPolicy {
+  pub count: u32,
+  pub approvers: PublishApprovers,
+  pub exclude_author: bool,
+  pub source: ApprovalPolicySource,
+}
+
+impl TaskApprovalPolicy {
+  fn new(policy: &PublishApprovalPolicy, source: ApprovalPolicySource) -> Self {
+    Self {
+      count: policy.count,
+      approvers: policy.approvers,
+      exclude_author: policy.exclude_author,
+      source,
+    }
+  }
+}
+
+pub fn resolve_publish_approval(
+  package: Option<&PackagePublishApproval>,
+  scope: Option<&PublishApprovalPolicy>,
+) -> Option<TaskApprovalPolicy> {
+  match package {
+    Some(PackagePublishApproval::Policy(policy)) => Some(
+      TaskApprovalPolicy::new(policy, ApprovalPolicySource::Package),
+    ),
+    Some(PackagePublishApproval::Off(_)) => None,
+    None => scope.map(|policy| {
+      TaskApprovalPolicy::new(policy, ApprovalPolicySource::Scope)
+    }),
+  }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PublishDecision {
+  Approve,
+  Reject,
+}
+
+#[derive(Debug, Clone)]
+pub struct PublishApproval {
+  pub task_id: Uuid,
+  pub user_id: Uuid,
+  pub decision: PublishDecision,
+  pub tarball_hash: String,
+  pub created_at: DateTime<Utc>,
+  pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StagedFile {
+  pub path: PackagePath,
+  pub size: i32,
+  pub checksum: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StagedDependency {
+  pub kind: DependencyKind,
+  pub name: String,
+  pub constraint: String,
+  pub path: String,
+  pub fallback_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StagedNpmTarball {
+  pub revision: i32,
+  pub sha1: String,
+  pub sha512: String,
+  pub size: i32,
+  #[serde(default)]
+  pub bin: NpmBinEntries,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StagedVersion {
+  pub readme_path: Option<PackagePath>,
+  pub exports: ExportsMap,
+  pub uses_npm: bool,
+  pub meta: PackageVersionMeta,
+  pub license: String,
+  pub files: Vec<StagedFile>,
+  pub dependencies: Vec<StagedDependency>,
+  pub npm_tarball: StagedNpmTarball,
+  #[serde(default)]
+  pub rekor_log_id: Option<String>,
+}
+
+pub struct StagedVersionRows<'s> {
+  pub version: NewPackageVersion<'s>,
+  pub files: Vec<NewPackageFile<'s>>,
+  pub dependencies: Vec<NewPackageVersionDependency<'s>>,
+  pub npm_tarball: NewNpmTarball<'s>,
+}
+
+impl StagedVersion {
+  pub fn rows<'s>(
+    &'s self,
+    scope: &'s ScopeName,
+    name: &'s PackageName,
+    version: &'s Version,
+    user_id: Option<&'s Uuid>,
+  ) -> StagedVersionRows<'s> {
+    let mut meta = self.meta.clone();
+    if self.rekor_log_id.is_some() {
+      meta.has_provenance = true;
+    }
+    StagedVersionRows {
+      version: NewPackageVersion {
+        scope,
+        name,
+        version,
+        user_id,
+        readme_path: self.readme_path.as_ref(),
+        exports: &self.exports,
+        uses_npm: self.uses_npm,
+        meta,
+        license: self.license.clone(),
+      },
+      files: self
+        .files
+        .iter()
+        .map(|file| NewPackageFile {
+          scope,
+          name,
+          version,
+          path: &file.path,
+          size: file.size,
+          checksum: file.checksum.as_deref(),
+        })
+        .collect(),
+      dependencies: self
+        .dependencies
+        .iter()
+        .map(|dep| NewPackageVersionDependency {
+          package_scope: scope,
+          package_name: name,
+          package_version: version,
+          dependency_kind: dep.kind,
+          dependency_name: &dep.name,
+          dependency_constraint: &dep.constraint,
+          dependency_path: &dep.path,
+          dependency_fallback_url: dep.fallback_url.as_deref(),
+        })
+        .collect(),
+      npm_tarball: NewNpmTarball {
+        scope,
+        name,
+        version,
+        revision: self.npm_tarball.revision,
+        sha1: &self.npm_tarball.sha1,
+        sha512: &self.npm_tarball.sha512,
+        size: self.npm_tarball.size,
+        bin: &self.npm_tarball.bin,
+      },
+    }
+  }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -129,6 +372,7 @@ pub struct Scope {
   pub publish_attempts_per_week_limit: i32,
   pub verify_oidc_actor: bool,
   pub require_publishing_from_ci: bool,
+  pub publish_approval: Option<PublishApprovalPolicy>,
 }
 
 #[derive(Debug)]
@@ -202,6 +446,7 @@ pub struct Package {
   pub when_featured: Option<DateTime<Utc>>,
   pub is_archived: bool,
   pub readme_source: ReadmeSource,
+  pub publish_approval: Option<PackagePublishApproval>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -520,7 +765,8 @@ pub struct NewAuthorization<'s> {
   pub expires_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(transparent)]
 pub struct ExportsMap(IndexMap<String, String>);
 
 impl ExportsMap {
@@ -556,7 +802,8 @@ impl ExportsMap {
   }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum DependencyKind {
   Jsr,
   Npm,
@@ -964,4 +1211,92 @@ pub struct AuditLog {
   pub action: String,
   pub meta: serde_json::Value,
   pub created_at: DateTime<Utc>,
+}
+
+#[cfg(test)]
+mod publish_approval_tests {
+  use super::*;
+
+  fn policy(count: u32, approvers: PublishApprovers) -> PublishApprovalPolicy {
+    PublishApprovalPolicy {
+      count,
+      approvers,
+      exclude_author: true,
+    }
+  }
+
+  #[test]
+  fn package_null_uses_scope() {
+    let scope = policy(1, PublishApprovers::Members);
+    let resolved = resolve_publish_approval(None, Some(&scope)).unwrap();
+    assert_eq!(resolved.count, 1);
+    assert_eq!(resolved.approvers, PublishApprovers::Members);
+    assert_eq!(resolved.source, ApprovalPolicySource::Scope);
+    assert_eq!(resolve_publish_approval(None, None), None);
+  }
+
+  #[test]
+  fn package_policy_replaces_scope() {
+    let scope = policy(1, PublishApprovers::Members);
+    let package =
+      PackagePublishApproval::Policy(policy(2, PublishApprovers::Admins));
+    let resolved =
+      resolve_publish_approval(Some(&package), Some(&scope)).unwrap();
+    assert_eq!(resolved.count, 2);
+    assert_eq!(resolved.approvers, PublishApprovers::Admins);
+    assert_eq!(resolved.source, ApprovalPolicySource::Package);
+  }
+
+  #[test]
+  fn package_off_skips_scope() {
+    let scope = policy(1, PublishApprovers::Members);
+    let package = PackagePublishApproval::Off(PublishApprovalOff {
+      required: NotRequired,
+    });
+    assert_eq!(resolve_publish_approval(Some(&package), Some(&scope)), None);
+  }
+
+  #[test]
+  fn package_policy_without_scope() {
+    let package =
+      PackagePublishApproval::Policy(policy(1, PublishApprovers::Admins));
+    let resolved = resolve_publish_approval(Some(&package), None).unwrap();
+    assert_eq!(resolved.source, ApprovalPolicySource::Package);
+  }
+
+  #[test]
+  fn package_publish_approval_json() {
+    let off: PackagePublishApproval =
+      serde_json::from_value(serde_json::json!({ "required": false })).unwrap();
+    assert_eq!(
+      off,
+      PackagePublishApproval::Off(PublishApprovalOff {
+        required: NotRequired
+      })
+    );
+    assert_eq!(
+      serde_json::to_value(&off).unwrap(),
+      serde_json::json!({ "required": false })
+    );
+    assert!(
+      serde_json::from_value::<PackagePublishApproval>(
+        serde_json::json!({ "required": true })
+      )
+      .is_err()
+    );
+    let on: PackagePublishApproval = serde_json::from_value(
+      serde_json::json!({ "count": 2, "approvers": "members" }),
+    )
+    .unwrap();
+    assert_eq!(
+      on,
+      PackagePublishApproval::Policy(policy(2, PublishApprovers::Members))
+    );
+    assert!(
+      serde_json::from_value::<PackagePublishApproval>(serde_json::json!({
+        "count": 2, "approvers": "members", "required": false
+      }))
+      .is_err()
+    );
+  }
 }

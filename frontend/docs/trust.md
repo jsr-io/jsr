@@ -28,6 +28,11 @@ on jsr.io. At the bottom of the overview tab, you will see a "Provenance"
 section. This section will contain a link to the Sigstore transparency log entry
 for the package.
 
+Scopes can also require that new versions are approved by other scope members
+before they can be installed. A leaked access token or a compromised CI workflow
+can then upload a version, but can't publish it on its own.
+[Learn more about requiring approval.](/docs/publishing-packages#requiring-approval)
+
 ## Future support
 
 In the future, JSR will additionally sign the uploaded package manifest and

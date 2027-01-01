@@ -76,6 +76,14 @@ pub fn bucket_tarball_path(id: Uuid) -> String {
   format!("publishing_tasks/{}.tar.gz", id)
 }
 
+pub fn staged_prefix(id: Uuid) -> String {
+  format!("staged/{id}/")
+}
+
+pub fn staged_object_path(id: Uuid, bucket: &str, key: &str) -> String {
+  format!("staged/{id}/{bucket}/{key}")
+}
+
 /// Path prefix the lb Worker namespaces its bucket (R2) cache entries under, so
 /// that a `/@scope/...` URL cached as a module file cannot collide with the same
 /// URL cached as an HTML page. Must stay in sync with `BUCKET_CACHE_PREFIX` in

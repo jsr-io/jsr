@@ -10,6 +10,7 @@ use crate::tarball::ResolvedDependency;
 use crate::tarball::process_tarball;
 use shared::npm::generate_npm_version_manifest;
 
+use futures::StreamExt;
 use shared::FallbackRegistryUrl;
 use shared::NpmUrl;
 use shared::RegistryUrl;
@@ -26,18 +27,19 @@ use shared::metadata::PackageMetadata;
 use shared::metadata::VersionMetadata;
 use shared::models::DependencyKind;
 use shared::models::ExportsMap;
-use shared::models::NewNpmTarball;
-use shared::models::NewPackageFile;
-use shared::models::NewPackageVersion;
-use shared::models::NewPackageVersionDependency;
 use shared::models::PackageVersionMeta;
 use shared::models::PublishingTask;
 use shared::models::PublishingTaskError;
 use shared::models::PublishingTaskStatus;
+use shared::models::StagedDependency;
+use shared::models::StagedFile;
+use shared::models::StagedNpmTarball;
+use shared::models::StagedVersion;
 use shared::npm::NPM_TARBALL_REVISION;
 use shared::s3::Buckets;
 use shared::s3::CACHE_CONTROL_IMMUTABLE;
 use shared::s3::CACHE_CONTROL_MANIFEST;
+use shared::s3::PublicBucket;
 use shared::s3::S3UploadOptions;
 use shared::s3::UploadTaskBody;
 use shared::util::LicenseStore;
@@ -164,6 +166,20 @@ pub async fn publish_task(
           &mut publishing_task,
         )
         .await;
+        if res.is_ok()
+          && publishing_task.status == PublishingTaskStatus::Staged
+          && let Some((email_sender, email_queue)) = emails
+          && let Err(err) = notify_approvers(
+            &db,
+            email_sender,
+            email_queue,
+            &registry_url,
+            &publishing_task,
+          )
+          .await
+        {
+          error!("failed to queue publish approval emails: {:?}", err);
+        }
         if let Err(err) = res {
           // A retryable error on the final allowed attempt is recorded as a
           // failure so the client stops polling; before that, the task is
@@ -205,6 +221,7 @@ pub async fn publish_task(
         return Ok(());
       }
       PublishingTaskStatus::Processed => {
+        promote_staged_uploads(&db, &buckets, &publishing_task).await?;
         upload_package_manifest(
           &db,
           &buckets,
@@ -243,7 +260,9 @@ pub async fn publish_task(
           error!("failed to queue publish notification emails: {:?}", err);
         }
       }
-      PublishingTaskStatus::Failure => return Ok(()),
+      PublishingTaskStatus::Failure
+      | PublishingTaskStatus::Staged
+      | PublishingTaskStatus::Rejected => return Ok(()),
       PublishingTaskStatus::Success => {
         if let Some(algolia_client) = algolia_client {
           let (package, _, meta) = db
@@ -307,6 +326,53 @@ async fn notify_scope_members(
     .await
     {
       error!("failed to queue publish notification email: {:?}", err);
+    }
+  }
+  Ok(())
+}
+
+async fn notify_approvers(
+  db: &Database,
+  email_sender: &EmailSender,
+  email_queue: &EmailQueue,
+  registry_url: &Url,
+  publishing_task: &PublishingTask,
+) -> Result<(), anyhow::Error> {
+  let Some(policy) = &publishing_task.approval_policy else {
+    return Ok(());
+  };
+  let approvers = db
+    .list_publish_approvers(
+      &publishing_task.package_scope,
+      policy,
+      publishing_task.user_id,
+    )
+    .await?;
+  let publisher = match publishing_task.user_id {
+    Some(user_id) => db.get_user_public(user_id).await?.map(|user| user.name),
+    None => None,
+  };
+  let version = publishing_task.package_version.to_string();
+  let task_id = publishing_task.id.to_string();
+  for approver in approvers {
+    let Some(email) = approver.email else {
+      continue;
+    };
+    let args = EmailArgs::PublishApprovalRequested {
+      name: Cow::Borrowed(&approver.name),
+      scope: Cow::Borrowed(&publishing_task.package_scope),
+      package: Cow::Borrowed(&publishing_task.package_name),
+      version: Cow::Borrowed(&version),
+      publisher: publisher.as_deref().map(Cow::Borrowed),
+      task_id: Cow::Borrowed(&task_id),
+      registry_url: Cow::Borrowed(registry_url.as_str()),
+      registry_name: Cow::Borrowed(&email_sender.from_name),
+      support_email: Cow::Borrowed(&email_sender.from),
+    };
+    if let Err(err) =
+      emails::enqueue(db, email_sender, email_queue, email, args, None).await
+    {
+      error!("failed to queue publish approval email: {:?}", err);
     }
   }
   Ok(())
@@ -486,8 +552,12 @@ async fn upload_version_manifest(
     module_graph_2,
   };
   let content = serde_json::to_vec(&version_metadata)?;
-  buckets
-    .modules_bucket
+  let (bucket, version_metadata_s3_path) = buckets.upload_target(
+    publishing_task.staged_uploads(),
+    PublicBucket::Modules,
+    version_metadata_s3_path,
+  );
+  bucket
     .upload(
       version_metadata_s3_path.into(),
       UploadTaskBody::Bytes(content.into()),
@@ -518,65 +588,145 @@ async fn create_package_version_and_npm_tarball_and_update_publishing_task(
     .iter()
     .any(|dep| dep.kind == DependencyKind::Npm);
 
-  let new_package_version = NewPackageVersion {
-    scope: &publishing_task.package_scope,
-    name: &publishing_task.package_name,
-    version: &publishing_task.package_version,
-    user_id: publishing_task.user_id.as_ref(),
-    readme_path: readme_path.as_ref(),
+  let staged = StagedVersion {
+    readme_path,
+    exports,
     uses_npm,
-    exports: &exports,
     meta,
     license,
+    files: file_infos
+      .iter()
+      .map(|file| StagedFile {
+        path: file.path.clone(),
+        size: file.size as i32,
+        checksum: Some(file.hash.clone()),
+      })
+      .collect(),
+    dependencies: dependencies
+      .iter()
+      .map(|dep| StagedDependency {
+        kind: dep.kind,
+        name: dep.req.req.name.to_string(),
+        constraint: dep.req.req.version_req.version_text().to_string(),
+        path: dep.req.sub_path.as_deref().unwrap_or("").to_string(),
+        fallback_url: dep.registry_url.clone(),
+      })
+      .collect(),
+    npm_tarball: StagedNpmTarball {
+      revision: NPM_TARBALL_REVISION as i32,
+      sha1: npm_tarball_info.sha1.clone(),
+      sha512: npm_tarball_info.sha512.clone(),
+      size: npm_tarball_info.size as i32,
+      bin: npm_tarball_info.bin.clone(),
+    },
+    rekor_log_id: None,
   };
 
-  let new_package_files = file_infos
-    .iter()
-    .map(|file| NewPackageFile {
-      scope: &publishing_task.package_scope,
-      name: &publishing_task.package_name,
-      version: &publishing_task.package_version,
-      path: &file.path,
-      size: file.size as i32,
-      checksum: Some(&file.hash),
-    })
-    .collect::<Vec<_>>();
+  if publishing_task.approval_policy.is_some() {
+    *publishing_task = db
+      .stage_publishing_task(publishing_task.id, &staged)
+      .await?;
+    return Ok(());
+  }
 
-  let new_package_version_dependencies = dependencies
-    .iter()
-    .map(|dep| NewPackageVersionDependency {
-      package_scope: &publishing_task.package_scope,
-      package_name: &publishing_task.package_name,
-      package_version: &publishing_task.package_version,
-      dependency_kind: dep.kind,
-      dependency_name: &dep.req.req.name,
-      dependency_constraint: dep.req.req.version_req.version_text(),
-      dependency_path: dep.req.sub_path.as_deref().unwrap_or(""),
-      dependency_fallback_url: dep.registry_url.as_deref(),
-    })
-    .collect::<Vec<_>>();
-
-  let new_npm_tarball = NewNpmTarball {
-    scope: &publishing_task.package_scope,
-    name: &publishing_task.package_name,
-    version: &publishing_task.package_version,
-    revision: NPM_TARBALL_REVISION as i32,
-    sha1: &npm_tarball_info.sha1,
-    sha512: &npm_tarball_info.sha512,
-    size: npm_tarball_info.size as i32,
-    bin: &npm_tarball_info.bin,
-  };
-
-  *publishing_task = db
+  let rows = staged.rows(
+    &publishing_task.package_scope,
+    &publishing_task.package_name,
+    &publishing_task.package_version,
+    publishing_task.user_id.as_ref(),
+  );
+  let task = db
     .create_package_version_and_npm_tarball_and_finalize_publishing_task(
       publishing_task.id,
-      new_package_version,
-      &new_package_files,
-      &new_package_version_dependencies,
-      new_npm_tarball,
+      rows.version,
+      &rows.files,
+      &rows.dependencies,
+      rows.npm_tarball,
     )
     .await?;
+  *publishing_task = task;
 
+  Ok(())
+}
+
+async fn promote_staged_uploads(
+  db: &Database,
+  buckets: &Buckets,
+  publishing_task: &PublishingTask,
+) -> Result<(), anyhow::Error> {
+  let Some(id) = publishing_task.staged_uploads() else {
+    return Ok(());
+  };
+  let Some(staged) = db.get_staged_version(id).await? else {
+    return Ok(());
+  };
+  let scope = &publishing_task.package_scope;
+  let name = &publishing_task.package_name;
+  let version = &publishing_task.package_version;
+
+  let mut objects = vec![
+    (
+      PublicBucket::Modules,
+      shared::s3_paths::version_metadata(scope, name, version),
+      Some("application/json".to_string()),
+    ),
+    (
+      PublicBucket::Npm,
+      shared::s3_paths::npm_tarball_path(
+        scope,
+        name,
+        version,
+        staged.npm_tarball.revision as u32,
+      ),
+      Some("application/octet-stream".to_string()),
+    ),
+  ];
+  for file in &staged.files {
+    objects.push((
+      PublicBucket::Modules,
+      shared::s3_paths::file_path(scope, name, version, &file.path),
+      None,
+    ));
+  }
+
+  let mut copies = futures::stream::iter(objects)
+    .map(|(bucket, key, content_type)| async move {
+      let staged_key =
+        shared::s3_paths::staged_object_path(id, bucket.name(), &key);
+      let Some(bytes) = buckets
+        .publishing_bucket
+        .download(staged_key.into())
+        .await?
+      else {
+        return Ok::<_, anyhow::Error>(());
+      };
+      let content_type = content_type.or_else(|| {
+        let path = key.strip_prefix(&format!("@{scope}/{name}/{version}"))?;
+        crate::tarball::module_content_type(path, &bytes)
+      });
+      buckets
+        .public(bucket)
+        .upload(
+          key.into(),
+          UploadTaskBody::Bytes(bytes),
+          S3UploadOptions {
+            content_type: content_type.map(Into::into),
+            cache_control: Some(CACHE_CONTROL_IMMUTABLE.into()),
+            gzip_encoded: false,
+          },
+        )
+        .await?;
+      Ok(())
+    })
+    .buffer_unordered(16);
+  while let Some(res) = copies.next().await {
+    res?;
+  }
+
+  buckets
+    .publishing_bucket
+    .delete_directory(shared::s3_paths::staged_prefix(id).into())
+    .await?;
   Ok(())
 }
 
@@ -2100,5 +2250,232 @@ mod tests {
       Some(Version::try_from("1.2.3").unwrap())
     );
     assert_eq!(npm_latest_dist_tag(&t).await, "1.2.3");
+  }
+
+  async fn enable_scope_approval(t: &TestSetup) {
+    t.db()
+      .add_user_to_scope(shared::models::NewScopeMember {
+        scope: &t.scope.scope,
+        user_id: t.user2.user.id,
+        is_admin: true,
+      })
+      .await
+      .unwrap();
+    t.db()
+      .scope_set_publish_approval(
+        &t.user1.user.id,
+        false,
+        &t.scope.scope,
+        Some(&shared::models::PublishApprovalPolicy {
+          count: 1,
+          approvers: shared::models::PublishApprovers::Admins,
+          exclude_author: true,
+        }),
+      )
+      .await
+      .unwrap();
+  }
+
+  async fn run_publish_task(t: &TestSetup, id: Uuid) -> PublishingTask {
+    publish_task(
+      id,
+      0,
+      t.buckets(),
+      t.license_store(),
+      t.registry_url(),
+      t.npm_url(),
+      None,
+      t.db(),
+      None,
+      CachePurge(None),
+      None,
+    )
+    .await
+    .unwrap();
+    t.db().get_publishing_task(id).await.unwrap().unwrap().0
+  }
+
+  async fn meta_json(t: &TestSetup) -> PackageMetadata {
+    let json = t
+      .buckets
+      .modules_bucket
+      .download("@scope/foo/meta.json".into())
+      .await
+      .unwrap()
+      .unwrap();
+    serde_json::from_slice(&json).unwrap()
+  }
+
+  #[tokio::test]
+  async fn staged_publish_is_approved() {
+    let t = TestSetup::new().await;
+    let package_name = PackageName::try_from("foo").unwrap();
+    let prerelease = Version::try_from("1.2.3-alpha.1").unwrap();
+    let task = process_tarball_setup2(
+      &t,
+      create_mock_tarball("ok_prerelease"),
+      &package_name,
+      &prerelease,
+      false,
+    )
+    .await;
+    assert_eq!(task.status, PublishingTaskStatus::Success);
+
+    enable_scope_approval(&t).await;
+
+    let task = process_tarball_setup(&t, create_mock_tarball("ok")).await;
+    assert_eq!(
+      task.status,
+      PublishingTaskStatus::Staged,
+      "{:?}",
+      task.error
+    );
+    let policy = task.approval_policy.clone().unwrap();
+    assert_eq!(policy.source, shared::models::ApprovalPolicySource::Scope);
+
+    let version = Version::try_from("1.2.3").unwrap();
+    assert!(
+      t.db()
+        .get_package_version(&t.scope.scope, &package_name, &version)
+        .await
+        .unwrap()
+        .is_none()
+    );
+    for key in ["@scope/foo/1.2.3_meta.json", "@scope/foo/1.2.3/mod.ts"] {
+      assert!(
+        t.buckets
+          .modules_bucket
+          .download(key.into())
+          .await
+          .unwrap()
+          .is_none(),
+        "{key} is public while staged"
+      );
+      let staged_key = shared::s3_paths::staged_object_path(
+        task.id,
+        PublicBucket::Modules.name(),
+        key,
+      );
+      assert!(
+        t.buckets
+          .publishing_bucket
+          .download(staged_key.into())
+          .await
+          .unwrap()
+          .is_some()
+      );
+    }
+    let meta = meta_json(&t).await;
+    assert_eq!(meta.latest, Some(prerelease.clone()));
+    assert_eq!(meta.versions.len(), 1);
+
+    let task = run_publish_task(&t, task.id).await;
+    assert_eq!(task.status, PublishingTaskStatus::Staged);
+
+    t.db()
+      .set_publishing_task_tarball_hash(task.id, "sha256-test")
+      .await
+      .unwrap();
+    let shared::db::PublishDecisionResult::Decided(task) = t
+      .db()
+      .decide_publish_approval(
+        task.id,
+        t.user2.user.id,
+        shared::models::PublishDecision::Approve,
+      )
+      .await
+      .unwrap()
+    else {
+      unreachable!()
+    };
+    assert_eq!(task.status, PublishingTaskStatus::Processed);
+
+    let task = run_publish_task(&t, task.id).await;
+    assert_eq!(task.status, PublishingTaskStatus::Success);
+    let meta = meta_json(&t).await;
+    assert_eq!(meta.latest, Some(version.clone()));
+    assert_eq!(meta.versions.len(), 2);
+    let files = t
+      .db()
+      .list_package_files(&t.scope.scope, &package_name, &version)
+      .await
+      .unwrap();
+    assert_eq!(files.len(), 2);
+    for key in ["@scope/foo/1.2.3_meta.json", "@scope/foo/1.2.3/mod.ts"] {
+      assert!(
+        t.buckets
+          .modules_bucket
+          .download(key.into())
+          .await
+          .unwrap()
+          .is_some(),
+        "{key} was not published"
+      );
+    }
+    assert!(
+      t.buckets
+        .publishing_bucket
+        .bucket
+        .list(&shared::s3_paths::staged_prefix(task.id))
+        .await
+        .unwrap()
+        .is_empty()
+    );
+  }
+
+  #[tokio::test]
+  async fn staged_publish_is_rejected() {
+    let t = TestSetup::new().await;
+    enable_scope_approval(&t).await;
+
+    let task = process_tarball_setup(&t, create_mock_tarball("ok")).await;
+    assert_eq!(
+      task.status,
+      PublishingTaskStatus::Staged,
+      "{:?}",
+      task.error
+    );
+    t.db()
+      .set_publishing_task_tarball_hash(task.id, "sha256-test")
+      .await
+      .unwrap();
+    let shared::db::PublishDecisionResult::Decided(task) = t
+      .db()
+      .decide_publish_approval(
+        task.id,
+        t.user2.user.id,
+        shared::models::PublishDecision::Reject,
+      )
+      .await
+      .unwrap()
+    else {
+      unreachable!()
+    };
+    assert_eq!(task.status, PublishingTaskStatus::Rejected);
+
+    let task = run_publish_task(&t, task.id).await;
+    assert_eq!(task.status, PublishingTaskStatus::Rejected);
+
+    let package_name = PackageName::try_from("foo").unwrap();
+    let version = Version::try_from("1.2.3").unwrap();
+    let res = t
+      .db()
+      .create_publishing_task(NewPublishingTask {
+        user_id: Some(t.user1.user.id),
+        package_scope: &t.scope.scope,
+        package_name: &package_name,
+        package_version: &version,
+        config_file: &PackagePath::try_from("/jsr.json").unwrap(),
+      })
+      .await
+      .unwrap();
+    assert!(matches!(res, CreatePublishingTaskResult::Exists(_)));
+    assert!(
+      t.db()
+        .get_package_version(&t.scope.scope, &package_name, &version)
+        .await
+        .unwrap()
+        .is_none()
+    );
   }
 }

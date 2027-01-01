@@ -25,8 +25,10 @@ pub enum ApiPublishingTaskStatus {
   Pending,
   Processing,
   Processed,
+  Staged,
   Success,
   Failure,
+  Rejected,
 }
 
 impl From<PublishingTaskStatus> for ApiPublishingTaskStatus {
@@ -37,6 +39,8 @@ impl From<PublishingTaskStatus> for ApiPublishingTaskStatus {
       PublishingTaskStatus::Processed => ApiPublishingTaskStatus::Processed,
       PublishingTaskStatus::Success => ApiPublishingTaskStatus::Success,
       PublishingTaskStatus::Failure => ApiPublishingTaskStatus::Failure,
+      PublishingTaskStatus::Staged => ApiPublishingTaskStatus::Staged,
+      PublishingTaskStatus::Rejected => ApiPublishingTaskStatus::Rejected,
     }
   }
 }
@@ -67,8 +71,48 @@ pub struct ApiPublishingTask {
   pub package_scope: ScopeName,
   pub package_name: PackageName,
   pub package_version: Version,
+  pub approval_policy: Option<TaskApprovalPolicy>,
+  pub tarball_hash: Option<String>,
+  pub staged_at: Option<DateTime<Utc>>,
   pub created_at: DateTime<Utc>,
   pub updated_at: DateTime<Utc>,
+}
+
+impl ApiPublishingTask {
+  pub fn for_client(
+    mut self,
+    supports_staged: bool,
+    registry_url: &str,
+  ) -> Self {
+    if supports_staged {
+      return self;
+    }
+    let url = format!("{registry_url}status/{}", self.id);
+    match self.status {
+      ApiPublishingTaskStatus::Staged => {
+        self.status = ApiPublishingTaskStatus::Failure;
+        self.error = Some(ApiPublishingTaskError {
+          code: "awaitingApproval".to_string(),
+          message: format!(
+            "@{}/{}@{} was uploaded and is awaiting approval from scope members before it can be installed. Review it at {url}",
+            self.package_scope, self.package_name, self.package_version
+          ),
+        });
+      }
+      ApiPublishingTaskStatus::Rejected => {
+        self.status = ApiPublishingTaskStatus::Failure;
+        self.error = self.error.or_else(|| Some(ApiPublishingTaskError {
+          code: "publishRejected".to_string(),
+          message: format!(
+            "@{}/{}@{} was rejected by a scope member and will not be published. See {url}",
+            self.package_scope, self.package_name, self.package_version
+          ),
+        }));
+      }
+      _ => {}
+    }
+    self
+  }
 }
 
 impl From<(PublishingTask, Option<UserPublic>)> for ApiPublishingTask {
@@ -81,10 +125,41 @@ impl From<(PublishingTask, Option<UserPublic>)> for ApiPublishingTask {
       package_scope: value.package_scope,
       package_name: value.package_name,
       package_version: value.package_version,
+      approval_policy: value.approval_policy,
+      tarball_hash: value.tarball_hash,
+      staged_at: value.staged_at,
       created_at: value.created_at,
       updated_at: value.updated_at,
     }
   }
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct ApiPublishDecisionRequest {
+  pub decision: PublishDecision,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct ApiPublishApproval {
+  pub user: ApiUser,
+  pub decision: PublishDecision,
+  pub tarball_hash: String,
+  pub eligible: bool,
+  pub created_at: DateTime<Utc>,
+  pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct ApiPublishApprovals {
+  pub task: ApiPublishingTask,
+  pub decisions: Vec<ApiPublishApproval>,
+  pub files: Vec<StagedFile>,
+  pub has_provenance: bool,
+  pub can_decide: bool,
+  pub can_discard: bool,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -206,6 +281,7 @@ impl From<User> for ApiFullUser {
 pub struct ApiScope {
   pub scope: ScopeName,
   pub description: ScopeDescription,
+  pub publish_approval: Option<PublishApprovalPolicy>,
   pub updated_at: DateTime<Utc>,
   pub created_at: DateTime<Utc>,
 }
@@ -215,6 +291,7 @@ impl From<Scope> for ApiScope {
     Self {
       scope: scope.scope,
       description: scope.description,
+      publish_approval: scope.publish_approval,
       updated_at: scope.updated_at,
       created_at: scope.created_at,
     }
@@ -244,6 +321,7 @@ pub struct ApiFullScope {
   pub gh_actions_verify_actor: bool,
   #[serde(rename = "requirePublishingFromCI")]
   pub require_publishing_from_ci: bool,
+  pub publish_approval: Option<PublishApprovalPolicy>,
 }
 
 impl From<(Scope, ScopeUsage, UserPublic)> for ApiFullScope {
@@ -265,6 +343,7 @@ impl From<(Scope, ScopeUsage, UserPublic)> for ApiFullScope {
       },
       gh_actions_verify_actor: scope.verify_oidc_actor,
       require_publishing_from_ci: scope.require_publishing_from_ci,
+      publish_approval: scope.publish_approval,
     }
   }
 }
@@ -404,6 +483,7 @@ pub struct ApiPackage {
   pub when_featured: Option<DateTime<Utc>>,
   pub is_archived: bool,
   pub readme_source: ApiReadmeSource,
+  pub publish_approval: Option<PackagePublishApproval>,
   /// Symbols documented by the latest version, or `None` for packages whose
   /// latest version predates the count being recorded.
   pub symbol_count: Option<u32>,
@@ -440,6 +520,7 @@ impl From<PackageWithGitHubRepoAndMeta> for ApiPackage {
       when_featured: package.when_featured,
       is_archived: package.is_archived,
       readme_source: package.readme_source.into(),
+      publish_approval: package.publish_approval,
     }
   }
 }
@@ -459,6 +540,7 @@ pub enum ApiUpdatePackageRequest {
   ReadmeSource(ApiReadmeSource),
   IsFeatured(bool),
   IsArchived(bool),
+  PublishApproval(Option<PackagePublishApproval>),
 }
 
 #[derive(Debug, Deserialize, Serialize, Eq, PartialEq)]
@@ -702,6 +784,14 @@ pub struct ApiSourceLink {
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ApiStagedSource {
+  pub comrak_css: Cow<'static, str>,
+  pub script: Cow<'static, str>,
+  pub source: ApiSource,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ApiPackageVersionSource {
   pub version: ApiPackageVersion,
   pub comrak_css: Cow<'static, str>,
@@ -773,6 +863,8 @@ pub enum ApiUpdateScopeRequest {
   RequirePublishingFromCI(bool),
   #[serde(rename = "description")]
   Description(Option<String>),
+  #[serde(rename = "publishApproval")]
+  PublishApproval(Option<PublishApprovalPolicy>),
 }
 
 #[derive(Debug, Serialize, Deserialize)]

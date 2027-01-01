@@ -9,7 +9,10 @@ export default function PublishingTaskRequeue(
   const processing = useSignal(false);
 
   if (
-    publishingTask.status === "failure" || publishingTask.status === "success"
+    publishingTask.status === "failure" ||
+    publishingTask.status === "success" ||
+    publishingTask.status === "staged" ||
+    publishingTask.status === "rejected"
   ) {
     return null;
   }

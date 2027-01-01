@@ -85,19 +85,16 @@ making changes to the API.
 - On macOS: install PostgreSQL (`brew install postgresql`)
 
 - Set up `api/.env` file:
-  - For **@denoland employees**: Download the `.env` file from 1Password (it's
-    named `jsr local .env`), and set up `DATABASE_URL` to point to your local
-    Postgres database.
-  - For **everyone else**:
-    1. Create a GitHub App (https://github.com/settings/apps/new)
-       - Callback URL: "http://jsr.test/login/callback"
-       - Check "Request user authorization (OAuth) during installation"
-       - Disable "Webhook"
-       - Set "Account permissions" > "Email addresses" to "Read-only"
-    2. Copy `api/.env.example` to `api/.env`
-    3. Set `GITHUB_CLIENT_ID` and `GITHUB_CLIENT_SECRET` to the values from the
-       GitHub App you created in step 1.
-    4. Set `DATABASE_URL` to point to your local Postgres database.
+  1. Create a GitHub App (https://github.com/settings/apps/new)
+     - Callback URLs: "http://jsr.test/login/callback/github" and
+       "http://jsr.test/connect/callback/github"
+     - Check "Request user authorization (OAuth) during installation"
+     - Disable "Webhook"
+     - Set "Account permissions" > "Email addresses" to "Read-only"
+  2. Copy `api/.env.example` to `api/.env`
+  3. Set `GITHUB_CLIENT_ID` and `GITHUB_CLIENT_SECRET` to the values from the
+     GitHub App you created in step 1.
+  4. Set `DATABASE_URL` to point to your local Postgres database.
 
 ### Setup
 

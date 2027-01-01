@@ -6,6 +6,11 @@ interface DevEnv extends WorkerEnv {
   FRONTEND_DEV_URL: string;
 }
 
+Object.defineProperty(globalThis, "caches", {
+  value: { default: undefined },
+  configurable: true,
+});
+
 export default {
   fetch(
     request: Request,

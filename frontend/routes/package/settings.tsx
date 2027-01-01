@@ -1,7 +1,13 @@
 // Copyright 2024 the JSR authors. All rights reserved. MIT license.
 import { HttpError, RouteConfig } from "fresh";
 import { asset } from "fresh/runtime";
-import type { Package, RuntimeCompat } from "../../utils/api_types.ts";
+import type {
+  Package,
+  PackagePublishApproval,
+  PublishApprovalPolicy,
+  RuntimeCompat,
+  Scope,
+} from "../../utils/api_types.ts";
 import { assertOk, path } from "../../utils/api.ts";
 import { define } from "../../util.ts";
 import { PackageGitHubSettings } from "./(_islands)/PackageGitHubSettings.tsx";
@@ -11,6 +17,11 @@ import { PackageNav, Params } from "./(_components)/PackageNav.tsx";
 import { PackageDescriptionEditor } from "./(_islands)/PackageDescriptionEditor.tsx";
 import { RUNTIME_COMPAT_KEYS } from "../../components/RuntimeCompatIndicator.tsx";
 import { scopeIAM } from "../../utils/iam.ts";
+import {
+  describePublishApproval,
+  PublishApprovalFields,
+  publishApprovalFromForm,
+} from "../../components/PublishApprovalFields.tsx";
 
 export default define.page<typeof handler>(
   function Settings({ data, params }) {
@@ -40,6 +51,11 @@ export default define.page<typeof handler>(
           <GitHubRepository package={data.package} />
 
           <SelectReadmeSourceEditor source={data.package.readmeSource} />
+
+          <PublishApprovalEditor
+            setting={data.package.publishApproval}
+            scopePolicy={data.scope?.publishApproval ?? null}
+          />
 
           <ArchivePackage isArchived={data.package.isArchived} />
 
@@ -145,6 +161,77 @@ function SelectReadmeSourceEditor(props: { source: "readme" | "jsdoc" }) {
         type="submit"
         name="action"
         value="updateReadmeSource"
+      >
+        Save changes
+      </button>
+    </form>
+  );
+}
+
+function PublishApprovalEditor(
+  { setting, scopePolicy }: {
+    setting: PackagePublishApproval | null;
+    scopePolicy: PublishApprovalPolicy | null;
+  },
+) {
+  const mode = setting === null
+    ? "scope"
+    : "required" in setting
+    ? "off"
+    : "policy";
+  const policy = setting !== null && "count" in setting ? setting : null;
+  return (
+    <form
+      class="flex flex-col items-start gap-4"
+      method="POST"
+      autocomplete="off"
+    >
+      <div>
+        <h2 class="text-xl font-sans font-bold" id="publish_approval">
+          Approval for new versions
+        </h2>
+        <p class="text-secondary max-w-3xl">
+          Require scope members to approve new versions of this package before
+          they can be installed. A package setting replaces the scope setting
+          entirely.
+        </p>
+        <p class="mt-2 max-w-3xl">
+          The scope setting is{" "}
+          <span class="font-semibold">
+            {scopePolicy
+              ? `approval from ${describePublishApproval(scopePolicy)}`
+              : "no approval"}
+          </span>.
+        </p>
+      </div>
+
+      <select
+        name="mode"
+        aria-labelledby="publish_approval"
+        class="input-container input select w-full max-w-sm block py-2 px-4"
+      >
+        <option value="scope" selected={mode === "scope"}>
+          Use scope setting
+        </option>
+        <option value="policy" selected={mode === "policy"}>
+          Require approval
+        </option>
+        <option value="off" selected={mode === "off"}>
+          No approval
+        </option>
+      </select>
+
+      <PublishApprovalFields policy={policy ?? scopePolicy} />
+      <p class="text-secondary text-sm max-w-3xl -mt-2">
+        The number of approvals and approvers only apply when{" "}
+        <span class="font-semibold">Require approval</span> is selected.
+      </p>
+
+      <button
+        class="button-primary"
+        type="submit"
+        name="action"
+        value="updatePublishApproval"
       >
         Save changes
       </button>
@@ -356,7 +443,10 @@ export const handler = define.handlers({
         pkg.description ? `: ${pkg.description}` : ""
       }`,
     };
-    return { data: { package: pkg, downloads, iam } };
+    const scopeRes = await ctx.state.api.get<Scope>(path`/scopes/${pkg.scope}`);
+    const scope = scopeRes.ok ? scopeRes.data : null;
+
+    return { data: { package: pkg, downloads, iam, scope } };
   },
   async POST(ctx) {
     const req = ctx.req;
@@ -463,6 +553,23 @@ export const handler = define.handlers({
           { runtimeCompat },
         );
         assertOk(repoRes);
+        return new Response(null, {
+          status: 303,
+          headers: { Location: `/@${scope}/${packageName}/settings` },
+        });
+      }
+      case "updatePublishApproval": {
+        const mode = String(data.get("mode"));
+        const publishApproval: PackagePublishApproval | null = mode === "off"
+          ? { required: false }
+          : mode === "policy"
+          ? publishApprovalFromForm(data)
+          : null;
+        const res = await api.patch(
+          path`/scopes/${scope}/packages/${packageName}`,
+          { publishApproval },
+        );
+        assertOk(res);
         return new Response(null, {
           status: 303,
           headers: { Location: `/@${scope}/${packageName}/settings` },
