@@ -418,6 +418,70 @@ npx jsr publish --token $JSR_TOKEN
 > [provenance attestations](/docs/trust). Provenance is only available when
 > publishing from GitHub Actions using OIDC.
 
+## Requiring approval
+
+Scope admins can require that new versions are approved by other scope members
+before they can be installed. A leaked access token or a compromised CI workflow
+can then upload a version, but can't make it installable on its own.
+
+### Turning on approval
+
+In the scope settings, under "Require approval for new versions", choose how
+many approvals a version needs and who can give them: scope admins only, or all
+scope members. The setting applies to every package in the scope.
+
+A package can override the scope setting in its own settings, under "Approval
+for new versions". Choose "Use scope setting", "Require approval" with its own
+number of approvals and approvers, or "No approval". A package setting replaces
+the scope setting entirely.
+
+The setting that applies is recorded when a version is uploaded. Changing it
+later doesn't affect versions that are already waiting for approval.
+
+### Publishing a version that needs approval
+
+Publishing works as usual. The package is checked and uploaded, but instead of
+becoming installable, the version waits for approval. It isn't listed in the
+package's versions, it isn't available through npm compatibility, it doesn't
+change the latest version, and its files can't be downloaded.
+
+`jsr publish` prints "Uploaded, awaiting approval" with a link to the version's
+review page, and exits successfully, so CI workflows don't fail. To keep the
+command running until the version is approved or rejected, pass
+`--wait-for-approval`:
+
+```shell
+npx jsr publish --wait-for-approval
+```
+
+`deno publish` and older versions of the JSR CLI don't know about approvals.
+They report the version as failed with an `awaitingApproval` error that links to
+the review page. The upload still succeeded, and the version can be approved as
+normal.
+
+When publishing a workspace, members that depend on a version that is waiting
+for approval are skipped, because they can't be resolved until it's approved.
+
+### Approving or rejecting a version
+
+Everyone who can approve the version gets an email with a link to its review
+page. The package page also shows a notice to scope members while a version is
+waiting.
+
+The review page shows who published the version, whether it has a provenance
+attestation, and every file that will be published. Approvals and rejections can
+only be given by signed-in users on jsr.io, never through an access token or
+from CI. The person who published a version can't approve it.
+
+Once enough approvals are in, the version is published and becomes installable.
+A single rejection is final: the version won't be published, and its version
+number can't be used again, so fix the problem and publish a new version. While
+a version is waiting, the publisher or a scope admin can also discard it, which
+works like a rejection.
+
+Approvals are tied to the exact upload. If an approver is removed from the
+scope, or loses the role the setting requires, their approval no longer counts.
+
 ## Filtering files
 
 `jsr publish` will ignore files that are listed in a `.gitignore` file in the
