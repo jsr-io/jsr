@@ -5,6 +5,7 @@ use crate::ids::ScopeDescription;
 use crate::ids::ScopeName;
 use crate::ids::Version;
 use crate::models::*;
+use crate::npm::FIRST_NPM_LAYOUT_TARBALL_REVISION;
 
 use chrono::DateTime;
 use chrono::Duration;
@@ -1938,11 +1939,11 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
         WHERE npm_tarballs.scope = package_versions.scope
         AND npm_tarballs.name = package_versions.name
         AND npm_tarballs.version = package_versions.version
-        ORDER BY revision DESC
+        ORDER BY revision >= $3, revision DESC
         LIMIT 1
       ) npm_tarballs ON true
       WHERE package_versions.scope = $1 AND package_versions.name = $2
-      ORDER BY package_versions.version DESC"#, &[&scope, &name])
+      ORDER BY package_versions.version DESC"#, &[&scope, &name, &(FIRST_NPM_LAYOUT_TARBALL_REVISION as i32)])
       .fetch_all(&self.pool)
       .await
   }
@@ -2358,6 +2359,20 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
   ) -> Result<NpmTarball> {
     query_as::<NpmTarball>(concatcp!("INSERT INTO npm_tarballs (scope, name, version, revision, sha1, sha512, size, bin)
       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+      RETURNING ", NPM_TARBALL_SELECT), &[&new_npm_tarball.scope, &new_npm_tarball.name, &new_npm_tarball.version, &new_npm_tarball.revision, &new_npm_tarball.sha1, &new_npm_tarball.sha512, &new_npm_tarball.size, &new_npm_tarball.bin])
+      .fetch_one(&self.pool)
+      .await
+  }
+
+  #[instrument(name = "Database::upsert_npm_tarball", skip(self), err)]
+  pub async fn upsert_npm_tarball(
+    &self,
+    new_npm_tarball: NewNpmTarball<'_>,
+  ) -> Result<NpmTarball> {
+    query_as::<NpmTarball>(concatcp!("INSERT INTO npm_tarballs (scope, name, version, revision, sha1, sha512, size, bin)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+      ON CONFLICT (scope, name, version, revision) DO UPDATE
+      SET sha1 = EXCLUDED.sha1, sha512 = EXCLUDED.sha512, size = EXCLUDED.size, bin = EXCLUDED.bin
       RETURNING ", NPM_TARBALL_SELECT), &[&new_npm_tarball.scope, &new_npm_tarball.name, &new_npm_tarball.version, &new_npm_tarball.revision, &new_npm_tarball.sha1, &new_npm_tarball.sha512, &new_npm_tarball.size, &new_npm_tarball.bin])
       .fetch_one(&self.pool)
       .await
@@ -3942,6 +3957,50 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
     Ok(())
   }
 
+  #[cfg(any(test, feature = "testing"))]
+  #[instrument(
+    name = "Database::set_npm_tarball_revision_for_test",
+    skip(self),
+    err
+  )]
+  pub async fn set_npm_tarball_revision_for_test(
+    &self,
+    scope: &ScopeName,
+    name: &PackageName,
+    version: &Version,
+    revision: i32,
+  ) -> Result<()> {
+    query(r#"UPDATE npm_tarballs SET revision = $4 WHERE scope = $1 AND name = $2 AND version = $3"#, &[&scope, &name, &version, &revision])
+    .execute(&self.pool)
+    .await?;
+
+    Ok(())
+  }
+
+  #[instrument(
+    name = "Database::list_npm_tarballs_for_package",
+    skip(self),
+    err
+  )]
+  pub async fn list_npm_tarballs_for_package(
+    &self,
+    scope: &ScopeName,
+    name: &PackageName,
+  ) -> Result<Vec<NpmTarball>> {
+    query_as::<NpmTarball>(
+      concatcp!(
+        "SELECT ",
+        NPM_TARBALL_SELECT,
+        " FROM npm_tarballs
+      WHERE scope = $1 AND name = $2
+      ORDER BY version, revision"
+      ),
+      &[&scope, &name],
+    )
+    .fetch_all(&self.pool)
+    .await
+  }
+
   #[instrument(
     name = "Database::list_npm_tarballs_for_version",
     skip(self),
@@ -4080,13 +4139,13 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
     &self,
     current_revision: i32,
   ) -> Result<Vec<(ScopeName, PackageName, Version)>> {
-    // List all package versions (scope, name, version) that do not have a npm_tarball with the current_revision revision
+    // List all package versions (scope, name, version) that do not have any npm_tarball yet
     query(r#"SELECT scope, name, version
       FROM package_versions
       WHERE NOT EXISTS (
         SELECT 1
         FROM npm_tarballs
-        WHERE npm_tarballs.scope = package_versions.scope AND npm_tarballs.name = package_versions.name AND npm_tarballs.version = package_versions.version AND npm_tarballs.revision = $1
+        WHERE npm_tarballs.scope = package_versions.scope AND npm_tarballs.name = package_versions.name AND npm_tarballs.version = package_versions.version
       )
       AND NOT EXISTS (
         SELECT 1
@@ -4103,6 +4162,100 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
       })
       .fetch_all(&self.pool)
       .await
+  }
+
+  #[instrument(
+    name = "Database::list_npm_tarball_reconcile_boundaries",
+    skip(self),
+    err
+  )]
+  pub async fn list_npm_tarball_reconcile_boundaries(
+    &self,
+    after: Option<(&ScopeName, &PackageName)>,
+    through: Option<(&ScopeName, &PackageName)>,
+    rows_per_page: i64,
+  ) -> Result<Vec<(ScopeName, PackageName)>> {
+    let (after_scope, after_name) = after.unzip();
+    let (through_scope, through_name) = through.unzip();
+    query(
+      r#"WITH counts AS (
+        SELECT scope, name, count(*) AS rows
+        FROM npm_tarballs
+        WHERE ($1::text IS NULL OR (scope, name) > ($1::text, $2::text))
+        AND ($3::text IS NULL OR (scope, name) <= ($3::text, $4::text))
+        GROUP BY scope, name
+      ), pages AS (
+        SELECT scope, name, (sum(rows) OVER (ORDER BY scope, name))::bigint / $5 AS page
+        FROM counts
+      )
+      SELECT scope, name FROM (
+        SELECT scope, name, page, lead(page) OVER (ORDER BY scope, name) AS next_page
+        FROM pages
+      ) boundaries
+      WHERE next_page <> page
+      ORDER BY scope, name"#,
+      &[
+        &after_scope,
+        &after_name,
+        &through_scope,
+        &through_name,
+        &rows_per_page,
+      ],
+    )
+    .map(|r| Ok((r.try_get("scope")?, r.try_get("name")?)))
+    .fetch_all(&self.pool)
+    .await
+  }
+
+  #[instrument(
+    name = "Database::list_packages_with_npm_tarballs",
+    skip(self),
+    err
+  )]
+  pub async fn list_packages_with_npm_tarballs(
+    &self,
+    after: Option<(&ScopeName, &PackageName)>,
+    through: Option<(&ScopeName, &PackageName)>,
+  ) -> Result<Vec<(ScopeName, PackageName)>> {
+    let (after_scope, after_name) = after.unzip();
+    let (through_scope, through_name) = through.unzip();
+    query(
+      r#"SELECT DISTINCT scope, name
+      FROM npm_tarballs
+      WHERE ($1::text IS NULL OR (scope, name) > ($1::text, $2::text))
+      AND ($3::text IS NULL OR (scope, name) <= ($3::text, $4::text))
+      ORDER BY scope, name"#,
+      &[&after_scope, &after_name, &through_scope, &through_name],
+    )
+    .map(|r| Ok((r.try_get("scope")?, r.try_get("name")?)))
+    .fetch_all(&self.pool)
+    .await
+  }
+
+  #[instrument(name = "Database::log_npm_tarball_reconcile", skip(self), err)]
+  pub async fn log_npm_tarball_reconcile(
+    &self,
+    staff_id: &Uuid,
+    after: Option<(&ScopeName, &PackageName)>,
+    through: Option<(&ScopeName, &PackageName)>,
+    pages: usize,
+  ) -> Result<()> {
+    let mut conn = self.pool.get().await?;
+    let tx = conn.transaction().await?;
+    audit_log(
+      &tx,
+      staff_id,
+      true,
+      "npm_tarball_reconcile",
+      json!({
+        "after": after,
+        "through": through,
+        "pages": pages,
+      }),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(())
   }
 
   #[instrument(name = "Database::list_all_scopes_for_sitemap", skip(self), err)]

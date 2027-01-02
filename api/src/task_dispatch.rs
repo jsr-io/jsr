@@ -86,6 +86,23 @@ impl TaskDispatch {
     Ok(())
   }
 
+  pub async fn reconcile_npm_tarballs(
+    &self,
+    after: Option<(&ScopeName, &PackageName)>,
+    through: Option<(&ScopeName, &PackageName)>,
+  ) -> anyhow::Result<usize> {
+    let response = self
+      .post(
+        "tasks/npm_tarball_reconcile_enqueue",
+        &serde_json::json!({ "after": after, "through": through }),
+      )
+      .await?;
+    response
+      .json()
+      .await
+      .context("decoding the tasks/npm_tarball_reconcile_enqueue response")
+  }
+
   /// Re-runs the publish analysis over a version's stored files and returns
   /// the recomputed meta.
   pub async fn recompute_version_meta(

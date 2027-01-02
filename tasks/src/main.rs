@@ -305,29 +305,30 @@ mod worker {
   use wasm_bindgen::prelude::*;
 
   static HEAVY_TASK_STARTED_MS: AtomicU64 = AtomicU64::new(0);
+  static NPM_TARBALL_RECONCILE_STARTED_MS: AtomicU64 = AtomicU64::new(0);
   const HEAVY_TASK_LEASE_MS: u64 = 15 * 60 * 1000;
   const BUSY: u16 = 429;
 
-  struct HeavyTask(u64);
+  struct HeavyTask(&'static AtomicU64, u64);
 
   impl HeavyTask {
-    fn start() -> Option<Self> {
+    fn start(slot: &'static AtomicU64) -> Option<Self> {
       let now = js_sys::Date::now() as u64;
-      let current = HEAVY_TASK_STARTED_MS.load(Ordering::Acquire);
+      let current = slot.load(Ordering::Acquire);
       if current != 0 && now.saturating_sub(current) < HEAVY_TASK_LEASE_MS {
         return None;
       }
-      HEAVY_TASK_STARTED_MS
+      slot
         .compare_exchange(current, now, Ordering::Acquire, Ordering::Relaxed)
         .ok()
-        .map(|_| Self(now))
+        .map(|_| Self(slot, now))
     }
   }
 
   impl Drop for HeavyTask {
     fn drop(&mut self) {
-      let _ = HEAVY_TASK_STARTED_MS.compare_exchange(
-        self.0,
+      let _ = self.0.compare_exchange(
+        self.1,
         0,
         Ordering::Release,
         Ordering::Relaxed,
@@ -430,13 +431,15 @@ mod worker {
     let path = Url::parse(&request.url())
       .map(|url| url.path().to_owned())
       .unwrap_or_default();
-    let _running = if matches!(
-      path.as_str(),
+    let slot = match path.as_str() {
       "/tasks/publish"
-        | "/tasks/npm_tarball_build"
-        | "/tasks/recompute_version_meta"
-    ) {
-      let Some(running) = HeavyTask::start() else {
+      | "/tasks/npm_tarball_build"
+      | "/tasks/recompute_version_meta" => Some(&HEAVY_TASK_STARTED_MS),
+      "/tasks/npm_tarball_reconcile" => Some(&NPM_TARBALL_RECONCILE_STARTED_MS),
+      _ => None,
+    };
+    let _running = if let Some(slot) = slot {
+      let Some(running) = HeavyTask::start(slot) else {
         if path == "/tasks/publish"
           && let Err(err) = touch_publishing_task(&request, env).await
         {
@@ -501,14 +504,19 @@ mod worker {
         }
       } else if queue.ends_with("-npm-tarball-build") {
         for message in
-          MessageBatch::<tasks::NpmTarballBuildJob>::from(batch).iter()
+          MessageBatch::<tasks::NpmTarballQueueMessage>::from(batch).iter()
         {
           let message = message.map_err(error)?;
-          let body = serde_json::to_vec(message.body()).map_err(error)?;
-          if !run_task("npm_tarball_build", Some(body), 0)
-            .await
-            .map_err(error)?
-          {
+          let (route, body) = match message.body() {
+            tasks::NpmTarballQueueMessage::Build(job) => {
+              ("npm_tarball_build", serde_json::to_vec(job))
+            }
+            tasks::NpmTarballQueueMessage::Reconcile { reconcile } => {
+              ("npm_tarball_reconcile", serde_json::to_vec(reconcile))
+            }
+          };
+          let body = body.map_err(error)?;
+          if !run_task(route, Some(body), 0).await.map_err(error)? {
             defer("NPM_TARBALL_BUILD_QUEUE", message.body())
               .await
               .map_err(error)?;

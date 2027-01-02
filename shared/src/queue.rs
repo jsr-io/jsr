@@ -28,4 +28,12 @@ impl Queue {
   pub async fn send(&self, _body: bytes::Bytes) -> Result<(), anyhow::Error> {
     match self.0 {}
   }
+
+  pub async fn send_delayed(
+    &self,
+    _body: bytes::Bytes,
+    _delay_seconds: u32,
+  ) -> Result<(), anyhow::Error> {
+    match self.0 {}
+  }
 }
