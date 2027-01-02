@@ -198,12 +198,13 @@ tarball's `package.json` records which revision of the generator built it. The
 revision is not part of the package version and does not affect semver
 resolution.
 
-Versions published before December 30, 2026 keep the revision-specific URLs they
-were first published under (of the form
-`https://npm.jsr.io/~/11/@jsr/luca__cases/1.0.0.tgz`), and the npm registry
-endpoint advertises those URLs for them. Some of these versions also exist at
-the npm path layout with different contents, so registries that reconstruct
-tarball paths may report an integrity mismatch for them.
+Versions that had a tarball before tarballs moved to the npm path layout on
+December 30, 2026 keep advertising their revision-specific URL (of the form
+`https://npm.jsr.io/~/11/@jsr/luca__cases/1.0.0.tgz`), so lock files that
+reference it keep working. The same tarball is also served at the npm path
+layout, except for versions whose tarball was rebuilt between December 30, 2026
+and January 2, 2027. For those, the npm path layout serves the rebuilt tarball,
+so registries that reconstruct tarball paths may report an integrity mismatch.
 
 Tarballs stay available until their version is deleted. When a
 [package version is deleted](/docs/packages#deleting-a-version), all of its

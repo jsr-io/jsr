@@ -63,8 +63,8 @@ pub fn admin_router() -> Router {
       post(util::auth(util::json(recompute_package_version_meta))),
     )
     .route(
-      "/npm_manifests/refresh",
-      post(util::auth(util::json(refresh_npm_manifests))),
+      "/npm_tarballs/reconcile",
+      post(util::auth(util::json(reconcile_npm_tarballs))),
     )
     .route(
       "/publishing_tasks",
@@ -454,13 +454,13 @@ pub async fn recompute_package_version_meta(
   Ok(ApiPackageScore::from((&meta, &pkg)))
 }
 
-#[instrument(name = "POST /api/admin/npm_manifests/refresh", skip(req))]
-pub async fn refresh_npm_manifests(req: Request<Body>) -> ApiResult<()> {
+#[instrument(name = "POST /api/admin/npm_tarballs/reconcile", skip(req))]
+pub async fn reconcile_npm_tarballs(req: Request<Body>) -> ApiResult<()> {
   let iam = req.iam();
   iam.check_admin_access()?;
 
   let task_dispatch = req.data::<TaskDispatch>().unwrap();
-  task_dispatch.refresh_npm_manifests().await?;
+  task_dispatch.reconcile_npm_tarballs().await?;
   Ok(())
 }
 
@@ -977,16 +977,28 @@ mod tests {
   }
 
   #[tokio::test]
-  async fn refresh_npm_manifests_requires_staff() {
+  async fn reconcile_npm_tarballs() {
     let mut t = TestSetup::new().await;
+    let path = "/api/admin/npm_tarballs/reconcile";
+
     let token = t.user1.token.clone();
     t.http()
-      .post("/api/admin/npm_manifests/refresh")
+      .post(path)
       .token(Some(&token))
       .call()
       .await
       .unwrap()
       .expect_err_code(StatusCode::FORBIDDEN, "actorNotAuthorized")
+      .await;
+
+    let staff_token = t.staff_user.token.clone();
+    t.http()
+      .post(path)
+      .token(Some(&staff_token))
+      .call()
+      .await
+      .unwrap()
+      .expect_ok::<()>()
       .await;
   }
 

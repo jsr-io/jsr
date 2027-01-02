@@ -86,8 +86,13 @@ impl TaskDispatch {
     Ok(())
   }
 
-  pub async fn refresh_npm_manifests(&self) -> anyhow::Result<()> {
-    self.post("tasks/npm_manifest_refresh_enqueue", &()).await?;
+  pub async fn reconcile_npm_tarballs(&self) -> anyhow::Result<()> {
+    self
+      .post(
+        "tasks/npm_tarball_reconcile",
+        &serde_json::json!({ "after": null }),
+      )
+      .await?;
     Ok(())
   }
 

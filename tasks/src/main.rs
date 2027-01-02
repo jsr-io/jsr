@@ -501,14 +501,19 @@ mod worker {
         }
       } else if queue.ends_with("-npm-tarball-build") {
         for message in
-          MessageBatch::<tasks::NpmTarballBuildJob>::from(batch).iter()
+          MessageBatch::<tasks::NpmTarballQueueMessage>::from(batch).iter()
         {
           let message = message.map_err(error)?;
-          let body = serde_json::to_vec(message.body()).map_err(error)?;
-          if !run_task("npm_tarball_build", Some(body), 0)
-            .await
-            .map_err(error)?
-          {
+          let (route, body) = match message.body() {
+            tasks::NpmTarballQueueMessage::Build(job) => {
+              ("npm_tarball_build", serde_json::to_vec(job))
+            }
+            tasks::NpmTarballQueueMessage::Reconcile { reconcile } => {
+              ("npm_tarball_reconcile", serde_json::to_vec(reconcile))
+            }
+          };
+          let body = body.map_err(error)?;
+          if !run_task(route, Some(body), 0).await.map_err(error)? {
             defer("NPM_TARBALL_BUILD_QUEUE", message.body())
               .await
               .map_err(error)?;

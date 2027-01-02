@@ -2364,6 +2364,20 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
       .await
   }
 
+  #[instrument(name = "Database::upsert_npm_tarball", skip(self), err)]
+  pub async fn upsert_npm_tarball(
+    &self,
+    new_npm_tarball: NewNpmTarball<'_>,
+  ) -> Result<NpmTarball> {
+    query_as::<NpmTarball>(concatcp!("INSERT INTO npm_tarballs (scope, name, version, revision, sha1, sha512, size, bin)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+      ON CONFLICT (scope, name, version, revision) DO UPDATE
+      SET sha1 = EXCLUDED.sha1, sha512 = EXCLUDED.sha512, size = EXCLUDED.size, bin = EXCLUDED.bin
+      RETURNING ", NPM_TARBALL_SELECT), &[&new_npm_tarball.scope, &new_npm_tarball.name, &new_npm_tarball.version, &new_npm_tarball.revision, &new_npm_tarball.sha1, &new_npm_tarball.sha512, &new_npm_tarball.size, &new_npm_tarball.bin])
+      .fetch_one(&self.pool)
+      .await
+  }
+
   #[instrument(name = "Database::get_scope_member", skip(self), err)]
   pub async fn get_scope_member(
     &self,
@@ -3846,6 +3860,30 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
   }
 
   #[instrument(
+    name = "Database::list_npm_tarballs_for_package",
+    skip(self),
+    err
+  )]
+  pub async fn list_npm_tarballs_for_package(
+    &self,
+    scope: &ScopeName,
+    name: &PackageName,
+  ) -> Result<Vec<NpmTarball>> {
+    query_as::<NpmTarball>(
+      concatcp!(
+        "SELECT ",
+        NPM_TARBALL_SELECT,
+        " FROM npm_tarballs
+      WHERE scope = $1 AND name = $2
+      ORDER BY version, revision"
+      ),
+      &[&scope, &name],
+    )
+    .fetch_all(&self.pool)
+    .await
+  }
+
+  #[instrument(
     name = "Database::list_npm_tarballs_for_version",
     skip(self),
     err
@@ -4015,20 +4053,23 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
   )]
   pub async fn list_packages_with_npm_tarballs(
     &self,
-  ) -> Result<Vec<(ScopeName, PackageName, Version)>> {
+    after: Option<(&ScopeName, &PackageName)>,
+    limit: i64,
+  ) -> Result<Vec<(ScopeName, PackageName)>> {
+    let (after_scope, after_name) = after.unzip();
     query(
-      r#"SELECT DISTINCT ON (scope, name) scope, name, version
-      FROM npm_tarballs
-      ORDER BY scope, name"#,
-      &[],
+      r#"SELECT scope, name
+      FROM packages
+      WHERE ($1::text IS NULL OR (scope, name) > ($1::text, $2::text))
+      AND EXISTS (
+        SELECT 1 FROM npm_tarballs
+        WHERE npm_tarballs.scope = packages.scope AND npm_tarballs.name = packages.name
+      )
+      ORDER BY scope, name
+      LIMIT $3"#,
+      &[&after_scope, &after_name, &limit],
     )
-    .map(|r| {
-      Ok((
-        r.try_get("scope")?,
-        r.try_get("name")?,
-        r.try_get("version")?,
-      ))
-    })
+    .map(|r| Ok((r.try_get("scope")?, r.try_get("name")?)))
     .fetch_all(&self.pool)
     .await
   }

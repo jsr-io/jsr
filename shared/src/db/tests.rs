@@ -1827,11 +1827,42 @@ async fn publishing_task_and_npm_tarball_queries() {
   assert_eq!(versions[0].npm_tarball_revision, legacy_revision);
   assert_eq!(versions[0].npm_tarball_sha512, "legacy-sha512");
 
-  let packages = db.list_packages_with_npm_tarballs().await.unwrap();
+  let tarballs = db
+    .list_npm_tarballs_for_package(&scope, &name)
+    .await
+    .unwrap();
   assert_eq!(
-    packages,
-    vec![(scope.clone(), name.clone(), version.clone())]
+    tarballs.iter().map(|t| t.revision).collect::<Vec<_>>(),
+    vec![
+      legacy_revision,
+      NPM_TARBALL_REVISION as i32,
+      NPM_TARBALL_REVISION as i32 + 1
+    ]
   );
+
+  let tarball = db
+    .upsert_npm_tarball(NewNpmTarball {
+      scope: &scope,
+      name: &name,
+      version: &version,
+      revision: legacy_revision,
+      sha1: "fixed-sha1",
+      sha512: "fixed-sha512",
+      size: 2,
+      bin: &NpmBinEntries::default(),
+    })
+    .await
+    .unwrap();
+  assert_eq!(tarball.sha512, "fixed-sha512");
+  assert_eq!(tarball.size, 2);
+
+  let packages = db.list_packages_with_npm_tarballs(None, 10).await.unwrap();
+  assert_eq!(packages, vec![(scope.clone(), name.clone())]);
+  let packages = db
+    .list_packages_with_npm_tarballs(Some((&scope, &name)), 10)
+    .await
+    .unwrap();
+  assert!(packages.is_empty());
 }
 
 #[tokio::test]
