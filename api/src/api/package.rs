@@ -1475,13 +1475,15 @@ pub async fn version_delete_handler(
     shared::s3_paths::file_path_root_directory(&scope, &package, &version);
   buckets.modules_bucket.delete_directory(path.into()).await?;
 
-  for npm_tarball in npm_tarballs {
-    let path = shared::s3_paths::npm_tarball_path(
-      &scope,
-      &package,
-      &version,
-      npm_tarball.revision as u32,
-    );
+  let npm_tarball_paths = npm_tarballs
+    .iter()
+    .map(|npm_tarball| npm_tarball.revision as u32)
+    .chain([shared::npm::FIRST_NPM_LAYOUT_TARBALL_REVISION])
+    .map(|revision| {
+      shared::s3_paths::npm_tarball_path(&scope, &package, &version, revision)
+    })
+    .collect::<std::collections::BTreeSet<_>>();
+  for path in npm_tarball_paths {
     buckets.npm_bucket.delete_file(path.into()).await?;
   }
 
@@ -6700,6 +6702,17 @@ ggHohNAjhbzDaY2iBW/m3NC5dehGUP4T2GBo/cwGhg==
       let obj = t.buckets.npm_bucket.download(path.as_str().into()).await;
       assert!(obj.unwrap().is_some(), "{path} missing before delete");
     }
+    // a reconciled legacy version has a tarball at the npm layout path without
+    // a row for it
+    t.db()
+      .set_npm_tarball_revision_for_test(
+        &scope_name,
+        &foo_name,
+        &version2,
+        shared::npm::FIRST_NPM_LAYOUT_TARBALL_REVISION as i32 - 1,
+      )
+      .await
+      .unwrap();
 
     // now a scope admin can delete foo@2.0.0
     let mut resp = t

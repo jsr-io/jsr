@@ -57,7 +57,6 @@ tokio = { version = "1", features = ["full"] }
 
 [dev-dependencies]
 pretty_assertions.workspace = true
-tokio-postgres = "0.7.18"
 shared = { path = "../shared", package = "registry_api_shared", features = [
     "testing",
 ] }

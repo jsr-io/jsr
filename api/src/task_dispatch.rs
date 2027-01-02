@@ -86,11 +86,14 @@ impl TaskDispatch {
     Ok(())
   }
 
-  pub async fn reconcile_npm_tarballs(&self) -> anyhow::Result<()> {
+  pub async fn reconcile_npm_tarballs(
+    &self,
+    after: Option<(&ScopeName, &PackageName)>,
+  ) -> anyhow::Result<()> {
     self
       .post(
-        "tasks/npm_tarball_reconcile",
-        &serde_json::json!({ "after": null }),
+        "tasks/npm_tarball_reconcile_enqueue",
+        &serde_json::json!({ "after": after }),
       )
       .await?;
     Ok(())

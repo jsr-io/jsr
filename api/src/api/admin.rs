@@ -36,7 +36,9 @@ use crate::task_dispatch::TaskDispatch;
 use shared::PublishQueue;
 use shared::db::*;
 use shared::errors::SharedError;
+use shared::ids::PackageName;
 use shared::ids::ScopeDescription;
+use shared::ids::ScopeName;
 use shared::models::*;
 
 pub fn admin_router() -> Router {
@@ -459,8 +461,24 @@ pub async fn reconcile_npm_tarballs(req: Request<Body>) -> ApiResult<()> {
   let iam = req.iam();
   iam.check_admin_access()?;
 
+  let after = match req.query("after") {
+    Some(after) => {
+      let malformed = || ApiError::MalformedRequest {
+        msg: "after must be a scope and package name, like std/path".into(),
+      };
+      let (scope, package) = after.split_once('/').ok_or_else(malformed)?;
+      Some((
+        ScopeName::try_from(scope).map_err(|_| malformed())?,
+        PackageName::try_from(package).map_err(|_| malformed())?,
+      ))
+    }
+    None => None,
+  };
+
   let task_dispatch = req.data::<TaskDispatch>().unwrap();
-  task_dispatch.reconcile_npm_tarballs().await?;
+  task_dispatch
+    .reconcile_npm_tarballs(after.as_ref().map(|(scope, name)| (scope, name)))
+    .await?;
   Ok(())
 }
 
@@ -999,6 +1017,22 @@ mod tests {
       .await
       .unwrap()
       .expect_ok::<()>()
+      .await;
+    t.http()
+      .post(format!("{path}?after=scope/foo"))
+      .token(Some(&staff_token))
+      .call()
+      .await
+      .unwrap()
+      .expect_ok::<()>()
+      .await;
+    t.http()
+      .post(format!("{path}?after=scope"))
+      .token(Some(&staff_token))
+      .call()
+      .await
+      .unwrap()
+      .expect_err_code(StatusCode::BAD_REQUEST, "malformedRequest")
       .await;
   }
 

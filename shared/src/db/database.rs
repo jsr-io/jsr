@@ -3859,6 +3859,26 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
     Ok(())
   }
 
+  #[cfg(any(test, feature = "testing"))]
+  #[instrument(
+    name = "Database::set_npm_tarball_revision_for_test",
+    skip(self),
+    err
+  )]
+  pub async fn set_npm_tarball_revision_for_test(
+    &self,
+    scope: &ScopeName,
+    name: &PackageName,
+    version: &Version,
+    revision: i32,
+  ) -> Result<()> {
+    query(r#"UPDATE npm_tarballs SET revision = $4 WHERE scope = $1 AND name = $2 AND version = $3"#, &[&scope, &name, &version, &revision])
+    .execute(&self.pool)
+    .await?;
+
+    Ok(())
+  }
+
   #[instrument(
     name = "Database::list_npm_tarballs_for_package",
     skip(self),
