@@ -2451,6 +2451,104 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
     .await
   }
 
+  #[instrument(
+    name = "Database::get_publish_notification_settings",
+    skip(self),
+    err
+  )]
+  pub async fn get_publish_notification_settings(
+    &self,
+    user_id: Uuid,
+  ) -> Result<PublishNotificationSettings> {
+    let enabled = query_scalar::<bool>(
+      "SELECT publish_notifications FROM users WHERE id = $1",
+      &[&user_id],
+    )
+    .fetch_one(&self.pool)
+    .await?;
+    let scopes = query(
+      "SELECT scope, publish_notifications FROM scope_members
+      WHERE user_id = $1
+      ORDER BY scope ASC",
+      &[&user_id],
+    )
+    .map(|r| {
+      Ok(ScopePublishNotificationSetting {
+        scope: r.try_get("scope")?,
+        enabled: r.try_get("publish_notifications")?,
+      })
+    })
+    .fetch_all(&self.pool)
+    .await?;
+    Ok(PublishNotificationSettings { enabled, scopes })
+  }
+
+  #[instrument(name = "Database::set_publish_notifications", skip(self), err)]
+  pub async fn set_publish_notifications(
+    &self,
+    user_id: Uuid,
+    enabled: bool,
+  ) -> Result<()> {
+    query(
+      "UPDATE users SET publish_notifications = $2 WHERE id = $1",
+      &[&user_id, &enabled],
+    )
+    .execute(&self.pool)
+    .await?;
+    Ok(())
+  }
+
+  #[instrument(
+    name = "Database::set_scope_publish_notifications",
+    skip(self),
+    err
+  )]
+  pub async fn set_scope_publish_notifications(
+    &self,
+    user_id: Uuid,
+    scope: &ScopeName,
+    enabled: bool,
+  ) -> Result<bool> {
+    let updated = query(
+      "UPDATE scope_members SET publish_notifications = $3
+      WHERE user_id = $1 AND scope = $2",
+      &[&user_id, &scope, &enabled],
+    )
+    .execute(&self.pool)
+    .await?;
+    Ok(updated > 0)
+  }
+
+  #[instrument(
+    name = "Database::list_publish_notification_recipients",
+    skip(self),
+    err
+  )]
+  pub async fn list_publish_notification_recipients(
+    &self,
+    scope: &ScopeName,
+  ) -> Result<Vec<PublishNotificationRecipient>> {
+    query(
+      "SELECT users.name, users.email FROM scope_members
+      JOIN users ON users.id = scope_members.user_id
+      WHERE scope_members.scope = $1
+        AND scope_members.publish_notifications
+        AND users.publish_notifications
+        AND users.email IS NOT NULL
+        AND NOT users.is_blocked
+      ORDER BY users.name ASC",
+      &[&scope],
+    )
+    .map(|r| {
+      Ok(PublishNotificationRecipient {
+        name: r.try_get("name")?,
+        email: r.try_get("email")?,
+      })
+    })
+    .fetch_all(&self.pool)
+    .await
+  }
+
   #[instrument(name = "Database::add_scope_invite", skip(self), err)]
   pub async fn add_scope_invite(
     &self,

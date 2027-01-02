@@ -7,21 +7,21 @@
   "crossRef": [
     {
       "match": "false",
-      "url": "https://ubuntu.com/legal/font-licence",
-      "isValid": true,
-      "isLive": true,
-      "timestamp": "2026-11-25T23:35:01Z",
-      "isWayBackLink": false,
-      "order": 0
-    },
-    {
-      "match": "false",
       "url": "https://assets.ubuntu.com/v1/81e5605d-ubuntu-font-licence-1.0.txt",
       "isValid": true,
       "isLive": true,
-      "timestamp": "2026-11-25T23:35:02Z",
+      "timestamp": "2026-12-27T19:27:09Z",
       "isWayBackLink": false,
       "order": 1
+    },
+    {
+      "match": "false",
+      "url": "https://ubuntu.com/legal/font-licence",
+      "isValid": true,
+      "isLive": true,
+      "timestamp": "2026-12-27T19:27:10Z",
+      "isWayBackLink": false,
+      "order": 0
     }
   ],
   "seeAlso": [

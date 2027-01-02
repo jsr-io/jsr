@@ -6,11 +6,11 @@
   "licenseId": "McPhee-slideshow",
   "crossRef": [
     {
-      "match": "false",
+      "match": "N/A",
       "url": "https://mirror.las.iastate.edu/tex-archive/graphics/metapost/contrib/macros/slideshow/slideshow.mp",
       "isValid": true,
-      "isLive": true,
-      "timestamp": "2026-11-25T23:40:47Z",
+      "isLive": false,
+      "timestamp": "2026-12-27T19:31:29Z",
       "isWayBackLink": false,
       "order": 0
     }

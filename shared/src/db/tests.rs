@@ -2021,3 +2021,110 @@ async fn ticket_and_audit_log_queries() {
   assert_eq!(total, 1);
   assert_eq!(audit_logs[0].0.action, "scope_set_package_limit");
 }
+
+#[tokio::test]
+async fn publish_notification_recipients() {
+  let db = EphemeralDatabase::create().await;
+
+  let mut users = Vec::new();
+  for (name, email) in [
+    ("alice", Some("alice@example.com")),
+    ("bob", Some("bob@example.com")),
+    ("carol", None),
+  ] {
+    users.push(
+      db.insert_user(NewUser {
+        name,
+        email,
+        avatar_url: "",
+        ..Default::default()
+      })
+      .await
+      .unwrap(),
+    );
+  }
+  let (alice, bob, carol) = (&users[0], &users[1], &users[2]);
+
+  let scope: ScopeName = "scope".try_into().unwrap();
+  let other: ScopeName = "other".try_into().unwrap();
+  db.create_scope(
+    &alice.id,
+    false,
+    &scope,
+    alice.id,
+    &ScopeDescription::default(),
+  )
+  .await
+  .unwrap();
+  db.create_scope(&bob.id, false, &other, bob.id, &ScopeDescription::default())
+    .await
+    .unwrap();
+  for user in [bob, carol] {
+    db.add_user_to_scope(NewScopeMember {
+      scope: &scope,
+      user_id: user.id,
+      is_admin: false,
+    })
+    .await
+    .unwrap();
+  }
+
+  let names = |recipients: Vec<PublishNotificationRecipient>| {
+    recipients.into_iter().map(|r| r.name).collect::<Vec<_>>()
+  };
+
+  assert_eq!(
+    names(
+      db.list_publish_notification_recipients(&scope)
+        .await
+        .unwrap()
+    ),
+    ["alice", "bob"]
+  );
+
+  assert!(
+    db.set_scope_publish_notifications(alice.id, &scope, false)
+      .await
+      .unwrap()
+  );
+  assert!(
+    !db
+      .set_scope_publish_notifications(alice.id, &other, false)
+      .await
+      .unwrap()
+  );
+  assert_eq!(
+    names(
+      db.list_publish_notification_recipients(&scope)
+        .await
+        .unwrap()
+    ),
+    ["bob"]
+  );
+
+  db.set_publish_notifications(bob.id, false).await.unwrap();
+  assert!(
+    db.list_publish_notification_recipients(&scope)
+      .await
+      .unwrap()
+      .is_empty()
+  );
+  assert!(
+    db.list_publish_notification_recipients(&other)
+      .await
+      .unwrap()
+      .is_empty()
+  );
+
+  let settings = db.get_publish_notification_settings(bob.id).await.unwrap();
+  assert!(!settings.enabled);
+  let scopes = settings
+    .scopes
+    .iter()
+    .map(|s| (s.scope.to_string(), s.enabled))
+    .collect::<Vec<_>>();
+  assert_eq!(
+    scopes,
+    [("other".to_string(), true), ("scope".to_string(), true)]
+  );
+}

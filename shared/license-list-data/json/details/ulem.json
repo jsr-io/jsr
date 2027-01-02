@@ -8,11 +8,11 @@
   "licenseId": "ulem",
   "crossRef": [
     {
-      "match": "false",
+      "match": "true",
       "url": "https://mirrors.ctan.org/macros/latex/contrib/ulem/README",
       "isValid": true,
       "isLive": true,
-      "timestamp": "2026-11-25T23:36:33Z",
+      "timestamp": "2026-12-27T19:31:08Z",
       "isWayBackLink": false,
       "order": 0
     }

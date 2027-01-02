@@ -6,22 +6,22 @@
   "licenseId": "EPICS",
   "crossRef": [
     {
-      "match": "N/A",
-      "url": "https://epics.anl.gov/license/open.php",
-      "isValid": true,
-      "isLive": false,
-      "timestamp": "2026-11-25T23:42:21Z",
-      "isWayBackLink": false,
-      "order": 0
-    },
-    {
       "match": "false",
       "url": "https://epics-controls.org/licensing/",
       "isValid": true,
       "isLive": true,
-      "timestamp": "2026-11-25T23:42:21Z",
+      "timestamp": "2026-12-27T19:31:02Z",
       "isWayBackLink": false,
       "order": 1
+    },
+    {
+      "match": "N/A",
+      "url": "https://epics.anl.gov/license/open.php",
+      "isValid": true,
+      "isLive": false,
+      "timestamp": "2026-12-27T19:31:03Z",
+      "isWayBackLink": false,
+      "order": 0
     }
   ],
   "seeAlso": [

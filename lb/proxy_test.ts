@@ -246,6 +246,41 @@ Deno.test("proxyToR2 keys the module bucket per host", async () => {
   }
 });
 
+Deno.test("proxyToR2 keys URL-encoded spellings like the purged path", async () => {
+  const matchKeys: string[] = [];
+  (globalThis as any).caches = {
+    default: {
+      match: (req: Request) => {
+        matchKeys.push(req.url);
+        return Promise.resolve(undefined);
+      },
+      put: () => Promise.resolve(),
+    },
+  };
+
+  try {
+    const bucket = createFakeBucket({
+      "@jsr/std__yaml": { body: "{}", contentType: "application/json" },
+    });
+    for (
+      const path of [
+        "@jsr%2Fstd__yaml",
+        "@jsr%2fstd__yaml",
+        "%40jsr%2Fstd__yaml",
+      ]
+    ) {
+      await proxyToR2(new Request(`https://npm.jsr.io/${path}`), bucket);
+    }
+
+    assertEquals(
+      matchKeys,
+      Array(3).fill("https://npm.jsr.io/__bucket-cache/@jsr/std__yaml"),
+    );
+  } finally {
+    (globalThis as any).caches = { default: undefined };
+  }
+});
+
 // --- proxyToR2 fallback registry tests ---
 
 /**

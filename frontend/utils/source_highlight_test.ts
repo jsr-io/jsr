@@ -135,3 +135,10 @@ Deno.test("highlights every block in a docs payload", () => {
   assertEquals(docs.nested[1], null);
   assert((docs.nested[2] as string).includes("pl-k"));
 });
+
+Deno.test("skips highlighting for very large files", () => {
+  const content = `"\`\`\`",\n`.repeat(20_000);
+  const lines = highlightSourceLines(content, "typescript", []);
+  assertEquals(lines.length, 20_000);
+  assert(!lines[0].includes("<span"), lines[0]);
+});

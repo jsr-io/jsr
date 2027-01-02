@@ -9,22 +9,22 @@
   "licenseId": "BSL-1.0",
   "crossRef": [
     {
-      "match": "N/A",
-      "url": "https://opensource.org/license/BSL-1.0",
-      "isValid": true,
-      "isLive": true,
-      "timestamp": "2026-11-25T23:41:52Z",
-      "isWayBackLink": false,
-      "order": 1
-    },
-    {
       "match": "true",
       "url": "http://www.boost.org/LICENSE_1_0.txt",
       "isValid": true,
       "isLive": true,
-      "timestamp": "2026-11-25T23:41:52Z",
+      "timestamp": "2026-12-27T19:32:07Z",
       "isWayBackLink": false,
       "order": 0
+    },
+    {
+      "match": "N/A",
+      "url": "https://opensource.org/license/BSL-1.0",
+      "isValid": true,
+      "isLive": true,
+      "timestamp": "2026-12-27T19:32:07Z",
+      "isWayBackLink": false,
+      "order": 1
     }
   ],
   "seeAlso": [

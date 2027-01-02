@@ -8,22 +8,22 @@
   "licenseId": "CC-PDM-1.0",
   "crossRef": [
     {
-      "match": "false",
-      "url": "https://creativecommons.org/share-your-work/cclicenses/",
-      "isValid": true,
-      "isLive": true,
-      "timestamp": "2026-11-25T23:42:18Z",
-      "isWayBackLink": false,
-      "order": 1
-    },
-    {
       "match": "true",
       "url": "https://creativecommons.org/publicdomain/mark/1.0/",
       "isValid": true,
       "isLive": true,
-      "timestamp": "2026-11-25T23:42:18Z",
+      "timestamp": "2026-12-27T19:31:31Z",
       "isWayBackLink": false,
       "order": 0
+    },
+    {
+      "match": "false",
+      "url": "https://creativecommons.org/share-your-work/cclicenses/",
+      "isValid": true,
+      "isLive": true,
+      "timestamp": "2026-12-27T19:31:31Z",
+      "isWayBackLink": false,
+      "order": 1
     }
   ],
   "seeAlso": [

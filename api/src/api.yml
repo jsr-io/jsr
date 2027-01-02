@@ -1588,6 +1588,98 @@ paths:
               schema:
                 $ref: "#/components/schemas/Error"
 
+  /user/notifications:
+    get:
+      summary: Get authenticated user's notification settings
+      description: Returns whether the authenticated user receives an email when a new version is published to their scopes, overall and per scope
+      operationId: getSelfUserNotificationSettings
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NotificationSettings"
+        "401":
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+    patch:
+      summary: Update authenticated user's notification settings
+      description: Turns publish notification emails on or off for all of the authenticated user's scopes, including ones joined later
+      operationId: updateSelfUserNotificationSettings
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateNotificationSettingsRequest"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NotificationSettings"
+        "400":
+          description: Invalid request
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /user/notifications/{scope}:
+    patch:
+      summary: Update authenticated user's notification settings for a scope
+      description: Turns publish notification emails on or off for one scope the authenticated user is a member of
+      operationId: updateSelfUserScopeNotificationSettings
+      parameters:
+        - name: scope
+          in: path
+          description: The name of the scope
+          required: true
+          schema:
+            $ref: "#/components/schemas/ScopeName"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateNotificationSettingsRequest"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NotificationSettings"
+        "400":
+          description: Invalid request
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: The user is not a member of the scope
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
   /user/invites:
     get:
       summary: List authenticated user's scope invites
@@ -2334,6 +2426,37 @@ components:
         - isAdmin
         - createdAt
         - updatedAt
+
+    NotificationSettings:
+      type: object
+      properties:
+        publishNotifications:
+          type: boolean
+          description: Whether the user receives an email when a new version is published to any of their scopes. Overrides the per-scope settings when false.
+        scopes:
+          type: array
+          items:
+            type: object
+            properties:
+              scope:
+                $ref: "#/components/schemas/ScopeName"
+              publishNotifications:
+                type: boolean
+                description: Whether the user receives an email when a new version is published to this scope.
+            required:
+              - scope
+              - publishNotifications
+      required:
+        - publishNotifications
+        - scopes
+
+    UpdateNotificationSettingsRequest:
+      type: object
+      properties:
+        publishNotifications:
+          type: boolean
+      required:
+        - publishNotifications
 
     ScopeInvite:
       type: object

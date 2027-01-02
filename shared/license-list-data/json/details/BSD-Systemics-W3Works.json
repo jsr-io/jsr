@@ -6,11 +6,11 @@
   "licenseId": "BSD-Systemics-W3Works",
   "crossRef": [
     {
-      "match": "false",
+      "match": "N/A",
       "url": "https://metacpan.org/release/DPARIS/Crypt-Blowfish-2.14/source/COPYRIGHT#L7",
       "isValid": true,
-      "isLive": true,
-      "timestamp": "2026-11-25T23:33:23Z",
+      "isLive": false,
+      "timestamp": "2026-12-27T19:30:57Z",
       "isWayBackLink": false,
       "order": 0
     }

@@ -6,22 +6,22 @@
   "licenseId": "softSurfer",
   "crossRef": [
     {
-      "match": "true",
-      "url": "https://github.com/mm2/Little-CMS/blob/master/src/cmssm.c#L207",
-      "isValid": true,
-      "isLive": true,
-      "timestamp": "2026-11-25T23:34:58Z",
-      "isWayBackLink": false,
-      "order": 0
-    },
-    {
       "match": "false",
       "url": "https://fedoraproject.org/wiki/Licensing/softSurfer",
       "isValid": true,
       "isLive": true,
-      "timestamp": "2026-11-25T23:34:58Z",
+      "timestamp": "2026-12-27T19:31:05Z",
       "isWayBackLink": false,
       "order": 1
+    },
+    {
+      "match": "true",
+      "url": "https://github.com/mm2/Little-CMS/blob/master/src/cmssm.c#L207",
+      "isValid": true,
+      "isLive": true,
+      "timestamp": "2026-12-27T19:31:06Z",
+      "isWayBackLink": false,
+      "order": 0
     }
   ],
   "seeAlso": [

@@ -6,22 +6,22 @@
   "licenseId": "curl",
   "crossRef": [
     {
-      "match": "true",
-      "url": "https://github.com/bagder/curl/blob/master/COPYING",
-      "isValid": true,
-      "isLive": true,
-      "timestamp": "2026-11-25T23:38:41Z",
-      "isWayBackLink": false,
-      "order": 0
-    },
-    {
       "match": "N/A",
       "url": "https://opensource.org/license/curl",
       "isValid": true,
       "isLive": true,
-      "timestamp": "2026-11-25T23:38:41Z",
+      "timestamp": "2026-12-27T19:27:09Z",
       "isWayBackLink": false,
       "order": 1
+    },
+    {
+      "match": "true",
+      "url": "https://github.com/bagder/curl/blob/master/COPYING",
+      "isValid": true,
+      "isLive": true,
+      "timestamp": "2026-12-27T19:27:09Z",
+      "isWayBackLink": false,
+      "order": 0
     }
   ],
   "seeAlso": [

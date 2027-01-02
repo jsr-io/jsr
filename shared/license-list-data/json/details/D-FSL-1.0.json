@@ -8,38 +8,11 @@
   "licenseId": "D-FSL-1.0",
   "crossRef": [
     {
-      "match": "false",
-      "url": "http://www.dipp.nrw.de/d-fsl/lizenzen/",
-      "isValid": true,
-      "isLive": true,
-      "timestamp": "2026-11-25T23:42:19Z",
-      "isWayBackLink": false,
-      "order": 0
-    },
-    {
-      "match": "false",
-      "url": "http://www.dipp.nrw.de/d-fsl/index_html/lizenzen/en/D-FSL-1_0_en.txt",
-      "isValid": true,
-      "isLive": true,
-      "timestamp": "2026-11-25T23:42:22Z",
-      "isWayBackLink": false,
-      "order": 2
-    },
-    {
-      "match": "false",
-      "url": "http://www.dipp.nrw.de/d-fsl/index_html/lizenzen/de/D-FSL-1_0_de.txt",
-      "isValid": true,
-      "isLive": true,
-      "timestamp": "2026-11-25T23:42:23Z",
-      "isWayBackLink": false,
-      "order": 1
-    },
-    {
       "match": "N/A",
       "url": "https://www.hbz-nrw.de/produkte/open-access/lizenzen/dfsl/D-FSL-1_0_en.txt/at_download/file",
       "isValid": true,
       "isLive": false,
-      "timestamp": "2026-11-25T23:42:26Z",
+      "timestamp": "2026-12-27T19:24:56Z",
       "isWayBackLink": false,
       "order": 7
     },
@@ -48,7 +21,7 @@
       "url": "https://www.hbz-nrw.de/produkte/open-access/lizenzen/dfsl/deutsche-freie-software-lizenz",
       "isValid": true,
       "isLive": true,
-      "timestamp": "2026-11-25T23:42:26Z",
+      "timestamp": "2026-12-27T19:24:56Z",
       "isWayBackLink": false,
       "order": 4
     },
@@ -57,7 +30,7 @@
       "url": "https://www.hbz-nrw.de/produkte/open-access/lizenzen/dfsl",
       "isValid": true,
       "isLive": true,
-      "timestamp": "2026-11-25T23:42:27Z",
+      "timestamp": "2026-12-27T19:24:57Z",
       "isWayBackLink": false,
       "order": 3
     },
@@ -66,7 +39,7 @@
       "url": "https://www.hbz-nrw.de/produkte/open-access/lizenzen/dfsl/D-FSL-1_0_de.txt/at_download/file",
       "isValid": true,
       "isLive": false,
-      "timestamp": "2026-11-25T23:42:28Z",
+      "timestamp": "2026-12-27T19:24:58Z",
       "isWayBackLink": false,
       "order": 6
     },
@@ -75,9 +48,36 @@
       "url": "https://www.hbz-nrw.de/produkte/open-access/lizenzen/dfsl/german-free-software-license",
       "isValid": true,
       "isLive": true,
-      "timestamp": "2026-11-25T23:42:28Z",
+      "timestamp": "2026-12-27T19:24:58Z",
       "isWayBackLink": false,
       "order": 5
+    },
+    {
+      "match": "false",
+      "url": "http://www.dipp.nrw.de/d-fsl/index_html/lizenzen/de/D-FSL-1_0_de.txt",
+      "isValid": true,
+      "isLive": true,
+      "timestamp": "2026-12-27T19:25:00Z",
+      "isWayBackLink": false,
+      "order": 1
+    },
+    {
+      "match": "false",
+      "url": "http://www.dipp.nrw.de/d-fsl/lizenzen/",
+      "isValid": true,
+      "isLive": true,
+      "timestamp": "2026-12-27T19:25:03Z",
+      "isWayBackLink": false,
+      "order": 0
+    },
+    {
+      "match": "false",
+      "url": "http://www.dipp.nrw.de/d-fsl/index_html/lizenzen/en/D-FSL-1_0_en.txt",
+      "isValid": true,
+      "isLive": true,
+      "timestamp": "2026-12-27T19:25:04Z",
+      "isWayBackLink": false,
+      "order": 2
     }
   ],
   "seeAlso": [

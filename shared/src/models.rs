@@ -139,6 +139,24 @@ pub struct ScopeUsage {
 }
 
 #[derive(Debug)]
+pub struct PublishNotificationSettings {
+  pub enabled: bool,
+  pub scopes: Vec<ScopePublishNotificationSetting>,
+}
+
+#[derive(Debug)]
+pub struct ScopePublishNotificationSetting {
+  pub scope: ScopeName,
+  pub enabled: bool,
+}
+
+#[derive(Debug)]
+pub struct PublishNotificationRecipient {
+  pub name: String,
+  pub email: String,
+}
+
+#[derive(Debug)]
 pub struct ScopeMember {
   pub scope: ScopeName,
   pub user_id: Uuid,

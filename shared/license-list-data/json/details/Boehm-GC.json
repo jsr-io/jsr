@@ -7,19 +7,10 @@
   "crossRef": [
     {
       "match": "true",
-      "url": "https://github.com/uim/libgcroots/blob/master/COPYING",
-      "isValid": true,
-      "isLive": true,
-      "timestamp": "2026-11-25T23:36:00Z",
-      "isWayBackLink": false,
-      "order": 1
-    },
-    {
-      "match": "true",
       "url": "https://fedoraproject.org/wiki/Licensing:MIT#Another_Minimal_variant_(found_in_libatomic_ops)",
       "isValid": true,
       "isLive": true,
-      "timestamp": "2026-11-25T23:36:00Z",
+      "timestamp": "2026-12-27T19:31:07Z",
       "isWayBackLink": false,
       "order": 0
     },
@@ -28,9 +19,18 @@
       "url": "https://github.com/ivmai/libatomic_ops/blob/master/LICENSE",
       "isValid": true,
       "isLive": true,
-      "timestamp": "2026-11-25T23:36:02Z",
+      "timestamp": "2026-12-27T19:31:08Z",
       "isWayBackLink": false,
       "order": 2
+    },
+    {
+      "match": "true",
+      "url": "https://github.com/uim/libgcroots/blob/master/COPYING",
+      "isValid": true,
+      "isLive": true,
+      "timestamp": "2026-12-27T19:31:08Z",
+      "isWayBackLink": false,
+      "order": 1
     }
   ],
   "seeAlso": [

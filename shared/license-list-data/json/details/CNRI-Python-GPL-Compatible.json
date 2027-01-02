@@ -8,22 +8,22 @@
   "licenseId": "CNRI-Python-GPL-Compatible",
   "crossRef": [
     {
-      "match": "false",
-      "url": "http://www.python.org/download/releases/1.6.1/download_win/",
-      "isValid": true,
-      "isLive": true,
-      "timestamp": "2026-11-25T23:34:26Z",
-      "isWayBackLink": false,
-      "order": 0
-    },
-    {
       "match": "N/A",
       "url": "https://opensource.org/license/CNRI-Python-GPL-Compatible",
       "isValid": true,
       "isLive": true,
-      "timestamp": "2026-11-25T23:34:26Z",
+      "timestamp": "2026-12-27T19:26:04Z",
       "isWayBackLink": false,
       "order": 1
+    },
+    {
+      "match": "false",
+      "url": "http://www.python.org/download/releases/1.6.1/download_win/",
+      "isValid": true,
+      "isLive": true,
+      "timestamp": "2026-12-27T19:26:04Z",
+      "isWayBackLink": false,
+      "order": 0
     }
   ],
   "seeAlso": [

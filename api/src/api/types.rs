@@ -322,6 +322,42 @@ pub struct ApiUpdateScopeMemberRequest {
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ApiNotificationSettings {
+  pub publish_notifications: bool,
+  pub scopes: Vec<ApiScopeNotificationSettings>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApiScopeNotificationSettings {
+  pub scope: ScopeName,
+  pub publish_notifications: bool,
+}
+
+impl From<PublishNotificationSettings> for ApiNotificationSettings {
+  fn from(settings: PublishNotificationSettings) -> Self {
+    Self {
+      publish_notifications: settings.enabled,
+      scopes: settings
+        .scopes
+        .into_iter()
+        .map(|scope| ApiScopeNotificationSettings {
+          scope: scope.scope,
+          publish_notifications: scope.enabled,
+        })
+        .collect(),
+    }
+  }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApiUpdateNotificationSettingsRequest {
+  pub publish_notifications: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ApiScopeInvite {
   pub scope: ScopeName,
   pub target_user: ApiUser,
