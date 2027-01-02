@@ -7,11 +7,11 @@
   "licenseId": "gnuplot",
   "crossRef": [
     {
-      "match": "N/A",
+      "match": "true",
       "url": "https://fedoraproject.org/wiki/Licensing/Gnuplot",
       "isValid": true,
-      "isLive": false,
-      "timestamp": "2026-11-25T23:33:53Z",
+      "isLive": true,
+      "timestamp": "2026-12-27T19:26:36Z",
       "isWayBackLink": false,
       "order": 0
     }

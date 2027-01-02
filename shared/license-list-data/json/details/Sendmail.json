@@ -6,22 +6,22 @@
   "licenseId": "Sendmail",
   "crossRef": [
     {
-      "match": "N/A",
-      "url": "https://web.archive.org/web/20160322142305/https://www.sendmail.com/pdfs/open_source/sendmail_license.pdf",
-      "isValid": false,
-      "isLive": false,
-      "timestamp": "2026-11-25T23:34:26Z",
-      "isWayBackLink": false,
-      "order": 1
-    },
-    {
       "match": "false",
       "url": "http://www.sendmail.com/pdfs/open_source/sendmail_license.pdf",
       "isValid": true,
       "isLive": true,
-      "timestamp": "2026-11-25T23:34:26Z",
+      "timestamp": "2026-12-27T19:29:55Z",
       "isWayBackLink": false,
       "order": 0
+    },
+    {
+      "match": "N/A",
+      "url": "https://web.archive.org/web/20160322142305/https://www.sendmail.com/pdfs/open_source/sendmail_license.pdf",
+      "isValid": false,
+      "isLive": false,
+      "timestamp": "2026-12-27T19:29:56Z",
+      "isWayBackLink": false,
+      "order": 1
     }
   ],
   "seeAlso": [

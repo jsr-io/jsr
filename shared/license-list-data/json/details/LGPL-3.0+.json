@@ -10,19 +10,10 @@
   "crossRef": [
     {
       "match": "N/A",
-      "url": "https://opensource.org/license/LGPL-3.0",
-      "isValid": true,
-      "isLive": false,
-      "timestamp": "2026-11-25T23:38:09Z",
-      "isWayBackLink": false,
-      "order": 2
-    },
-    {
-      "match": "N/A",
       "url": "https://www.gnu.org/licenses/lgpl+gpl-3.0.txt",
       "isValid": true,
       "isLive": false,
-      "timestamp": "2026-11-25T23:38:39Z",
+      "timestamp": "2026-12-27T19:27:41Z",
       "isWayBackLink": false,
       "order": 1
     },
@@ -31,9 +22,18 @@
       "url": "https://www.gnu.org/licenses/lgpl-3.0-standalone.html",
       "isValid": true,
       "isLive": false,
-      "timestamp": "2026-11-25T23:39:09Z",
+      "timestamp": "2026-12-27T19:28:11Z",
       "isWayBackLink": false,
       "order": 0
+    },
+    {
+      "match": "N/A",
+      "url": "https://opensource.org/license/LGPL-3.0",
+      "isValid": true,
+      "isLive": false,
+      "timestamp": "2026-12-27T19:28:11Z",
+      "isWayBackLink": false,
+      "order": 2
     }
   ],
   "seeAlso": [

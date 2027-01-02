@@ -27,6 +27,7 @@ deno_semver.workspace = true
 dotenvy.workspace = true
 flate2.workspace = true
 futures.workspace = true
+handlebars = "5.0.0"
 hyper.workspace = true
 indexmap.workspace = true
 moka.workspace = true

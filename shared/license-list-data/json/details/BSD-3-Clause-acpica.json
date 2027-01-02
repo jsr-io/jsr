@@ -6,11 +6,11 @@
   "licenseId": "BSD-3-Clause-acpica",
   "crossRef": [
     {
-      "match": "N/A",
+      "match": "false",
       "url": "https://github.com/acpica/acpica/blob/master/source/common/acfileio.c#L119",
       "isValid": true,
-      "isLive": false,
-      "timestamp": "2026-11-25T23:31:21Z",
+      "isLive": true,
+      "timestamp": "2026-12-27T19:31:02Z",
       "isWayBackLink": false,
       "order": 0
     }

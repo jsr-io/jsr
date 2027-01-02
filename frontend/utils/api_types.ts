@@ -59,6 +59,14 @@ export interface ScopeMember {
   createdAt: string;
 }
 
+export interface NotificationSettings {
+  publishNotifications: boolean;
+  scopes: {
+    scope: string;
+    publishNotifications: boolean;
+  }[];
+}
+
 export interface ScopeInvite {
   scope: string;
   targetUser: User;

@@ -4,6 +4,7 @@ use axum::Router;
 use axum::body::Body;
 use axum::routing::delete;
 use axum::routing::get;
+use axum::routing::patch;
 use axum::routing::post;
 use hyper::Request;
 use hyper::Response;
@@ -17,10 +18,6 @@ use std::borrow::Cow;
 use uuid::Uuid;
 
 use crate::RegistryUrl;
-use crate::emails;
-use crate::emails::EmailArgs;
-use crate::emails::EmailQueue;
-use crate::emails::EmailSender;
 use crate::iam::ReqIamExt;
 use crate::util;
 use crate::util::ApiResult;
@@ -28,6 +25,10 @@ use crate::util::RequestIdExt;
 use crate::util::decode_json;
 use shared::db::Database;
 use shared::db::UserDeleteResult;
+use shared::emails;
+use shared::emails::EmailArgs;
+use shared::emails::EmailQueue;
+use shared::emails::EmailSender;
 use shared::models::PackagePublishPermission;
 use shared::models::Permission;
 use shared::models::TokenType;
@@ -37,11 +38,13 @@ use super::ApiCreateTokenRequest;
 use super::ApiCreatedToken;
 use super::ApiError;
 use super::ApiFullUser;
+use super::ApiNotificationSettings;
 use super::ApiScope;
 use super::ApiScopeInvite;
 use super::ApiScopeMember;
 use super::ApiTicket;
 use super::ApiToken;
+use super::ApiUpdateNotificationSettingsRequest;
 
 pub fn self_user_router() -> Router {
   Router::new()
@@ -68,6 +71,18 @@ pub fn self_user_router() -> Router {
     .route("/tokens", post(util::auth(util::json(create_token))))
     .route("/tokens/{id}", delete(util::auth(delete_token)))
     .route("/tickets", get(util::auth(util::json(list_tickets))))
+    .route(
+      "/notifications",
+      get(util::auth(util::json(get_notifications_handler))),
+    )
+    .route(
+      "/notifications",
+      patch(util::auth(util::json(update_notifications_handler))),
+    )
+    .route(
+      "/notifications/{scope}",
+      patch(util::auth(util::json(update_scope_notifications_handler))),
+    )
 }
 
 #[instrument(name = "GET /api/user", skip(req))]
@@ -133,6 +148,78 @@ pub async fn get_member_handler(
     .ok_or(ApiError::ScopeMemberNotFound)?;
 
   Ok((scope_member, UserPublic::from(current_user.clone())).into())
+}
+
+#[instrument(name = "GET /api/user/notifications", skip(req))]
+pub async fn get_notifications_handler(
+  req: Request<Body>,
+) -> ApiResult<ApiNotificationSettings> {
+  let iam = req.iam();
+  let current_user = iam.check_current_user_access()?;
+
+  let db = req.data::<Database>().unwrap();
+  let settings = db
+    .get_publish_notification_settings(current_user.id)
+    .await?;
+
+  Ok(settings.into())
+}
+
+#[instrument(name = "PATCH /api/user/notifications", skip(req))]
+pub async fn update_notifications_handler(
+  mut req: Request<Body>,
+) -> ApiResult<ApiNotificationSettings> {
+  let ApiUpdateNotificationSettingsRequest {
+    publish_notifications,
+  } = decode_json(&mut req).await?;
+
+  let iam = req.iam();
+  let current_user = iam.check_current_user_access()?;
+
+  let db = req.data::<Database>().unwrap();
+  db.set_publish_notifications(current_user.id, publish_notifications)
+    .await?;
+  let settings = db
+    .get_publish_notification_settings(current_user.id)
+    .await?;
+
+  Ok(settings.into())
+}
+
+#[instrument(
+  name = "PATCH /api/user/notifications/:scope",
+  skip(req),
+  fields(scope)
+)]
+pub async fn update_scope_notifications_handler(
+  mut req: Request<Body>,
+) -> ApiResult<ApiNotificationSettings> {
+  let scope = req.param_scope()?;
+  Span::current().record("scope", field::display(&scope));
+
+  let ApiUpdateNotificationSettingsRequest {
+    publish_notifications,
+  } = decode_json(&mut req).await?;
+
+  let iam = req.iam();
+  let current_user = iam.check_current_user_access()?;
+
+  let db = req.data::<Database>().unwrap();
+  if !db
+    .set_scope_publish_notifications(
+      current_user.id,
+      &scope,
+      publish_notifications,
+    )
+    .await?
+  {
+    return Err(ApiError::ScopeMemberNotFound);
+  }
+  let settings = db
+    .get_publish_notification_settings(current_user.id)
+    .await?;
+
+  Ok(settings.into())
 }
 
 #[instrument(name = "GET /api/user/invites", skip(req))]
@@ -379,6 +466,7 @@ mod tests {
 
   use crate::api::ApiCreatedToken;
   use crate::api::ApiFullUser;
+  use crate::api::ApiNotificationSettings;
   use crate::api::ApiToken;
   use crate::api::ApiTokenType;
   use crate::util::test::ApiResultExt;
@@ -677,6 +765,57 @@ mod tests {
       .await
       .unwrap()
       .expect_ok_no_content()
+      .await;
+  }
+
+  #[tokio::test]
+  async fn notification_settings() {
+    let mut t = TestSetup::new().await;
+    let scope = t.scope.scope.to_string();
+
+    let settings: ApiNotificationSettings = t
+      .http()
+      .get("/api/user/notifications")
+      .call()
+      .await
+      .unwrap()
+      .expect_ok()
+      .await;
+    assert!(settings.publish_notifications);
+    assert_eq!(settings.scopes.len(), 1);
+    assert_eq!(settings.scopes[0].scope.to_string(), scope);
+    assert!(settings.scopes[0].publish_notifications);
+
+    let settings: ApiNotificationSettings = t
+      .http()
+      .patch(format!("/api/user/notifications/{scope}"))
+      .body_json(json!({ "publishNotifications": false }))
+      .call()
+      .await
+      .unwrap()
+      .expect_ok()
+      .await;
+    assert!(settings.publish_notifications);
+    assert!(!settings.scopes[0].publish_notifications);
+
+    let settings: ApiNotificationSettings = t
+      .http()
+      .patch("/api/user/notifications")
+      .body_json(json!({ "publishNotifications": false }))
+      .call()
+      .await
+      .unwrap()
+      .expect_ok()
+      .await;
+    assert!(!settings.publish_notifications);
+
+    t.http()
+      .patch("/api/user/notifications/notmember")
+      .body_json(json!({ "publishNotifications": false }))
+      .call()
+      .await
+      .unwrap()
+      .expect_err_code(StatusCode::NOT_FOUND, "scopeMemberNotFound")
       .await;
   }
 }

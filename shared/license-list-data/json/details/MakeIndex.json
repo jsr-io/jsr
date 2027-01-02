@@ -6,11 +6,11 @@
   "licenseId": "MakeIndex",
   "crossRef": [
     {
-      "match": "false",
+      "match": "true",
       "url": "https://fedoraproject.org/wiki/Licensing/MakeIndex",
       "isValid": true,
       "isLive": true,
-      "timestamp": "2026-11-25T23:31:17Z",
+      "timestamp": "2026-12-27T19:31:04Z",
       "isWayBackLink": false,
       "order": 0
     }

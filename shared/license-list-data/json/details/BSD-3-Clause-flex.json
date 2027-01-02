@@ -6,11 +6,11 @@
   "licenseId": "BSD-3-Clause-flex",
   "crossRef": [
     {
-      "match": "true",
+      "match": "false",
       "url": "https://github.com/westes/flex/blob/master/COPYING",
       "isValid": true,
       "isLive": true,
-      "timestamp": "2026-11-25T23:31:47Z",
+      "timestamp": "2026-12-27T19:23:49Z",
       "isWayBackLink": false,
       "order": 0
     }

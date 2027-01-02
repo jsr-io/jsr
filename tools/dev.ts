@@ -53,7 +53,7 @@ function getProcessDefs(noDockerPostgres: boolean): ProcessDef[] {
     color: blue,
   });
 
-  const wranglerEnv: Record<string, string> = { JSR_WORKER_DEV_BUILD: "1" };
+  const wranglerEnv: Record<string, string> = {};
   const url = databaseUrl(rootDir);
   if (url) {
     wranglerEnv.CLOUDFLARE_HYPERDRIVE_LOCAL_CONNECTION_STRING_HYPERDRIVE = url;
@@ -105,6 +105,7 @@ class DevRunner {
   #history: string[] = [];
   #historyIndex = -1;
   #savedInput = "";
+  #interactive = Deno.stdin.isTerminal();
 
   constructor(noDockerPostgres: boolean) {
     this.#noDockerPostgres = noDockerPostgres;
@@ -124,6 +125,13 @@ class DevRunner {
           if (!this.#shuttingDown) this.#spawn(def);
         });
       }
+    }
+
+    if (!this.#interactive) {
+      for (const signal of ["SIGINT", "SIGTERM"] as const) {
+        Deno.addSignalListener(signal, () => this.#shutdown());
+      }
+      return;
     }
 
     this.#renderPrompt();
@@ -182,6 +190,7 @@ class DevRunner {
   }
 
   #renderPrompt() {
+    if (!this.#interactive) return;
     this.#write(
       `\r${CLEAR_LINE}${bold("> ")}${this.#inputBuf}`,
     );
@@ -377,7 +386,7 @@ class DevRunner {
     await Promise.all(stops);
     this.#writeSystem("All processes stopped. Goodbye.");
     try {
-      Deno.stdin.setRaw(false);
+      if (this.#interactive) Deno.stdin.setRaw(false);
     } catch {
       // may already be reset
     }

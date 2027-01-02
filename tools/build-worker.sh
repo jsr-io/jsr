@@ -4,6 +4,10 @@
 # `[build] command`.
 set -euo pipefail
 
+if [[ "${JSR_WORKER_PREBUILT:-}" == "1" && -f build/index.js && -f build/index_bg.wasm ]]; then
+  exit 0
+fi
+
 if [[ -z "${EMSDK_PYTHON:-}" ]] && ! python3 -c 'import sys; sys.exit(sys.version_info < (3, 10))' 2>/dev/null; then
   for python in "${XDG_CACHE_HOME:-$HOME/.cache}"/worker-build/emsdk-*/python/*/bin/python3 "$HOME"/Library/Caches/worker-build/emsdk-*/python/*/bin/python3; do
     if [[ -x "$python" ]]; then export EMSDK_PYTHON="$python"; fi
@@ -12,19 +16,15 @@ fi
 
 # emcc skips wasm-opt without an -O on the link. The stack size is set in
 # build.rs.
-if [[ "${JSR_WORKER_DEV_BUILD:-}" == "1" ]]; then
-  export RUSTFLAGS="${RUSTFLAGS:-} -Clink-arg=-O1"
-  export CARGO_PROFILE_RELEASE_OPT_LEVEL=1
-  export CARGO_PROFILE_RELEASE_LTO=false
-  export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=256
-  export CARGO_PROFILE_RELEASE_INCREMENTAL=true
-  export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-../target/worker-dev}"
-else
-  export RUSTFLAGS="${RUSTFLAGS:-} -Clink-arg=-Oz"
-  export CARGO_PROFILE_RELEASE_OPT_LEVEL=s
-  export CARGO_PROFILE_RELEASE_LTO=true
-  export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
-fi
+#
+# Local dev uses these release settings too. Faster unoptimized builds leave
+# two copies of a wasm-bindgen closure shim with the same export name, which
+# wasm-bindgen 0.2.130 doesn't dedupe; 0.2.131 does, but its js-sys needs a
+# newer tokio fork than the one patched in Cargo.toml.
+export RUSTFLAGS="${RUSTFLAGS:-} -Clink-arg=-Oz"
+export CARGO_PROFILE_RELEASE_OPT_LEVEL=s
+export CARGO_PROFILE_RELEASE_LTO=true
+export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
 
 worker-build --emscripten --release "$@"
 

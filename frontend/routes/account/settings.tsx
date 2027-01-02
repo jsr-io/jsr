@@ -6,7 +6,11 @@ import { define } from "../../util.ts";
 import { TicketModal } from "../../islands/TicketModal.tsx";
 import { DeleteAccount } from "./(_islands)/DeleteAccount.tsx";
 import { assertOk, path } from "../../utils/api.ts";
-import type { Scope, ScopeMember } from "../../utils/api_types.ts";
+import type {
+  NotificationSettings,
+  Scope,
+  ScopeMember,
+} from "../../utils/api_types.ts";
 import { asset } from "fresh/runtime";
 
 export default define.page<typeof handler>(function AccountInvitesPage({
@@ -94,6 +98,62 @@ export default define.page<typeof handler>(function AccountInvitesPage({
           </div>
         </div>
         <div>
+          <h2 class="text-xl mb-2 font-bold">Email notifications</h2>
+          <p class="mt-2 text-secondary max-w-xl">
+            We can email you whenever a new version of a package is published to
+            one of your scopes, so you notice releases you didn't expect.
+          </p>
+          <form method="POST" class="mt-4 flex flex-col gap-4 max-w-xl">
+            <label class="flex items-start gap-3 select-none">
+              <input
+                type="checkbox"
+                name="publishNotifications"
+                class="mt-1 dark:bg-jsr-gray-900 dark:border-gray-700"
+                checked={data.notifications.publishNotifications}
+              />
+              <span>
+                Email me when a new version is published
+                <span class="block text-sm text-secondary">
+                  Applies to all your scopes, including ones you join later.
+                </span>
+              </span>
+            </label>
+            {data.notifications.publishNotifications &&
+              data.notifications.scopes.length > 0 && (
+              <fieldset class="ml-7 flex flex-col gap-2">
+                <legend class="mb-2 text-sm font-semibold">
+                  Scopes to email me about
+                </legend>
+                {data.notifications.scopes.map((scope) => (
+                  <label
+                    key={scope.scope}
+                    class="flex items-center gap-3 select-none"
+                  >
+                    <input
+                      type="checkbox"
+                      name="scope"
+                      value={scope.scope}
+                      class="dark:bg-jsr-gray-900 dark:border-gray-700"
+                      checked={scope.publishNotifications}
+                    />
+                    <span>@{scope.scope}</span>
+                  </label>
+                ))}
+              </fieldset>
+            )}
+            <div>
+              <button
+                type="submit"
+                name="action"
+                value="notifications"
+                class="button-primary"
+              >
+                Save
+              </button>
+            </div>
+          </form>
+        </div>
+        <div>
           <h2 class="text-xl mb-2 font-bold">Delete account</h2>
           {data.user.deletionHold
             ? (
@@ -159,13 +219,15 @@ function Connection(
 
 export const handler = define.handlers({
   async GET(ctx) {
-    const [currentUser, scopesResp] = await Promise.all([
+    const [currentUser, scopesResp, notificationsResp] = await Promise.all([
       ctx.state.userPromise,
       ctx.state.api.get<Scope[]>(path`/user/scopes`),
+      ctx.state.api.get<NotificationSettings>(path`/user/notifications`),
     ]);
     if (currentUser instanceof Response) return currentUser;
     if (!currentUser) throw new HttpError(404, "No signed in user found.");
     assertOk(scopesResp);
+    assertOk(notificationsResp);
 
     const memberResponses = await Promise.all(
       scopesResp.data.map((s) =>
@@ -183,7 +245,43 @@ export const handler = define.handlers({
       data: {
         user: currentUser,
         scopes,
+        notifications: notificationsResp.data,
       },
     };
+  },
+  async POST(ctx) {
+    const form = await ctx.req.formData();
+    const action = String(form.get("action"));
+    if (action !== "notifications") {
+      throw new Error("Invalid action " + action);
+    }
+    const current = await ctx.state.api.get<NotificationSettings>(
+      path`/user/notifications`,
+    );
+    assertOk(current);
+    const publishNotifications = form.has("publishNotifications");
+    if (publishNotifications !== current.data.publishNotifications) {
+      const res = await ctx.state.api.patch<NotificationSettings>(
+        path`/user/notifications`,
+        { publishNotifications },
+      );
+      assertOk(res);
+    }
+    if (current.data.publishNotifications) {
+      const checked = new Set(form.getAll("scope").map(String));
+      const changed = current.data.scopes.filter((scope) =>
+        checked.has(scope.scope) !== scope.publishNotifications
+      );
+      const results = await Promise.all(
+        changed.map((scope) =>
+          ctx.state.api.patch<NotificationSettings>(
+            path`/user/notifications/${scope.scope}`,
+            { publishNotifications: checked.has(scope.scope) },
+          )
+        ),
+      );
+      results.forEach((res) => assertOk(res));
+    }
+    return ctx.redirect("/account/settings", 303);
   },
 });

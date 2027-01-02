@@ -10,31 +10,31 @@
   "standardLicenseHeader": "This Source Code Form is subject to the terms of the MVT License, v. 1.1. If a copy of the MVT License was not distributed with this file, You can obtain one at https://license.mvt.re/1.1/.\n\n",
   "crossRef": [
     {
-      "match": "true",
-      "url": "https://license.mvt.re/1.1/",
+      "match": "false",
+      "url": "https://github.com/mvt-project/mvt/blob/main/LICENSE",
       "isValid": true,
       "isLive": true,
-      "timestamp": "2026-11-25T23:40:46Z",
+      "timestamp": "2026-12-27T19:23:06Z",
       "isWayBackLink": false,
-      "order": 0
+      "order": 2
     },
     {
       "match": "false",
       "url": "https://docs.mvt.re/en/latest/license/",
       "isValid": true,
       "isLive": true,
-      "timestamp": "2026-11-25T23:40:46Z",
+      "timestamp": "2026-12-27T19:23:07Z",
       "isWayBackLink": false,
       "order": 1
     },
     {
-      "match": "false",
-      "url": "https://github.com/mvt-project/mvt/blob/main/LICENSE",
+      "match": "true",
+      "url": "https://license.mvt.re/1.1/",
       "isValid": true,
       "isLive": true,
-      "timestamp": "2026-11-25T23:40:46Z",
+      "timestamp": "2026-12-27T19:23:07Z",
       "isWayBackLink": false,
-      "order": 2
+      "order": 0
     }
   ],
   "seeAlso": [

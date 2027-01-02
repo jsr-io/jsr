@@ -6,11 +6,11 @@
   "licenseId": "any-OSI",
   "crossRef": [
     {
-      "match": "false",
+      "match": "N/A",
       "url": "https://metacpan.org/pod/Exporter::Tidy#LICENSE",
       "isValid": true,
-      "isLive": true,
-      "timestamp": "2026-11-25T23:38:09Z",
+      "isLive": false,
+      "timestamp": "2026-12-27T19:26:39Z",
       "isWayBackLink": false,
       "order": 0
     }

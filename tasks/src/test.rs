@@ -121,6 +121,7 @@ pub async fn publish_tarball(
     t.db(),
     None,
     CachePurge(None),
+    None,
   )
   .await?;
   Ok(

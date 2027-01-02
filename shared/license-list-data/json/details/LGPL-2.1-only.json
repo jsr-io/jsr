@@ -12,28 +12,28 @@
   "crossRef": [
     {
       "match": "N/A",
-      "url": "https://www.gnu.org/licenses/old-licenses/lgpl-2.1-standalone.html",
-      "isValid": true,
-      "isLive": false,
-      "timestamp": "2026-11-25T23:33:55Z",
-      "isWayBackLink": false,
-      "order": 0
-    },
-    {
-      "match": "N/A",
       "url": "https://opensource.org/license/LGPL-2.1-only",
       "isValid": true,
       "isLive": false,
-      "timestamp": "2026-11-25T23:33:55Z",
+      "timestamp": "2026-12-27T19:32:38Z",
       "isWayBackLink": false,
       "order": 2
+    },
+    {
+      "match": "N/A",
+      "url": "https://www.gnu.org/licenses/old-licenses/lgpl-2.1-standalone.html",
+      "isValid": true,
+      "isLive": false,
+      "timestamp": "2026-12-27T19:33:08Z",
+      "isWayBackLink": false,
+      "order": 0
     },
     {
       "match": "N/A",
       "url": "https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html",
       "isValid": true,
       "isLive": false,
-      "timestamp": "2026-11-25T23:34:25Z",
+      "timestamp": "2026-12-27T19:33:38Z",
       "isWayBackLink": false,
       "order": 1
     }
