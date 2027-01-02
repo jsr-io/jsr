@@ -86,6 +86,11 @@ impl TaskDispatch {
     Ok(())
   }
 
+  pub async fn refresh_npm_manifests(&self) -> anyhow::Result<()> {
+    self.post("tasks/npm_manifest_refresh_enqueue", &()).await?;
+    Ok(())
+  }
+
   /// Re-runs the publish analysis over a version's stored files and returns
   /// the recomputed meta.
   pub async fn recompute_version_meta(

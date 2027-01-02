@@ -110,6 +110,16 @@ pub fn tasks_router() -> Router {
       })),
     )
     .route(
+      "/npm_manifest_refresh_enqueue",
+      post(util::json(async |req: Request<Body>| {
+        npm_manifest_refresh_enqueue(
+          req.data::<Database>().unwrap(),
+          req.data::<NpmTarballBuildQueue>().unwrap().0.as_ref(),
+        )
+        .await
+      })),
+    )
+    .route(
       "/scrape_download_counts",
       post(util::json(async |req: Request<Body>| {
         let time_window = req
@@ -343,6 +353,23 @@ pub async fn npm_tarball_build(
   npm_url: Url,
   cache_purge: CachePurge,
 ) -> TaskResult<()> {
+  let is_already_built = !db
+    .list_npm_tarballs_for_version(&job.scope, &job.name, &job.version)
+    .await?
+    .is_empty();
+  if is_already_built {
+    return upload_npm_version_manifest(
+      db,
+      &buckets,
+      &npm_url,
+      &cache_purge,
+      &job.scope,
+      &job.name,
+      vec![],
+    )
+    .await;
+  }
+
   let attempts = db
     .record_npm_tarball_build_attempt(
       &job.scope,
@@ -437,108 +464,127 @@ async fn build_npm_tarball(
   npm_url: Url,
   cache_purge: CachePurge,
 ) -> TaskResult<BuildOutcome> {
-  let is_already_built = db
-    .get_npm_tarball(
-      &job.scope,
-      &job.name,
-      &job.version,
-      NPM_TARBALL_REVISION as i32,
-    )
+  let version = db
+    .get_package_version(&job.scope, &job.name, &job.version)
     .await?
-    .is_some();
+    .ok_or(SharedError::PackageVersionNotFound)?;
+  let dependencies = db
+    .list_package_version_dependencies(&job.scope, &job.name, &job.version)
+    .await?;
+  let files: HashSet<_> = db
+    .list_package_files(&job.scope, &job.name, &job.version)
+    .await?
+    .into_iter()
+    .map(|f| f.path)
+    .collect();
 
-  if !is_already_built {
-    let version = db
-      .get_package_version(&job.scope, &job.name, &job.version)
-      .await?
-      .ok_or(SharedError::PackageVersionNotFound)?;
-    let dependencies = db
-      .list_package_version_dependencies(&job.scope, &job.name, &job.version)
-      .await?;
-    let files: HashSet<_> = db
-      .list_package_files(&job.scope, &job.name, &job.version)
-      .await?
-      .into_iter()
-      .map(|f| f.path)
-      .collect();
-
-    let dependencies = dependencies
-      .into_iter()
-      .map(|dep| {
-        let sub_path = if dep.dependency_path.is_empty() {
-          None
-        } else {
-          Some(PackageSubPath::from_string(dep.dependency_path))
-        };
-        let version_req =
-          VersionReq::parse_from_specifier(&dep.dependency_constraint).unwrap();
-        let req = PackageReq {
-          name: StackString::from_string(dep.dependency_name),
-          version_req,
-        };
-        (dep.dependency_kind, PackageReqReference { req, sub_path })
-      })
-      .collect();
-
-    let span = Span::current();
-    let data = RebuildNpmTarballData {
-      files,
-      scope: version.scope,
-      name: version.name,
-      version: version.version,
-      dependencies,
-      exports: version.exports,
-    };
-    let npm_tarball = match shared::util::spawn_blocking(|| {
-      rebuild_npm_tarball(span, registry_url, buckets.modules_bucket, data)
+  let dependencies = dependencies
+    .into_iter()
+    .map(|dep| {
+      let sub_path = if dep.dependency_path.is_empty() {
+        None
+      } else {
+        Some(PackageSubPath::from_string(dep.dependency_path))
+      };
+      let version_req =
+        VersionReq::parse_from_specifier(&dep.dependency_constraint).unwrap();
+      let req = PackageReq {
+        name: StackString::from_string(dep.dependency_name),
+        version_req,
+      };
+      (dep.dependency_kind, PackageReqReference { req, sub_path })
     })
-    .await
-    .unwrap()
-    {
-      Ok(npm_tarball) => npm_tarball,
-      Err(err) if is_unbuildable(&err) => {
-        return Ok(BuildOutcome::Unbuildable(err));
-      }
-      Err(err) => return Err(err.into()),
-    };
+    .collect();
 
-    let new_npm_tarball = NewNpmTarball {
-      scope: &job.scope,
-      name: &job.name,
-      version: &job.version,
-      revision: NPM_TARBALL_REVISION as i32,
-      size: npm_tarball.tarball.len() as i32,
-      sha1: &npm_tarball.sha1,
-      sha512: &npm_tarball.sha512,
-      bin: &NpmBinEntries(npm_tarball.bin.clone()),
-    };
+  let span = Span::current();
+  let data = RebuildNpmTarballData {
+    files,
+    scope: version.scope,
+    name: version.name,
+    version: version.version,
+    dependencies,
+    exports: version.exports,
+  };
+  let modules_bucket = buckets.modules_bucket.clone();
+  let npm_tarball = match shared::util::spawn_blocking(|| {
+    rebuild_npm_tarball(span, registry_url, modules_bucket, data)
+  })
+  .await
+  .unwrap()
+  {
+    Ok(npm_tarball) => npm_tarball,
+    Err(err) if is_unbuildable(&err) => {
+      return Ok(BuildOutcome::Unbuildable(err));
+    }
+    Err(err) => return Err(err.into()),
+  };
 
-    let npm_tarball_path = s3_paths::npm_tarball_path(
-      &job.scope,
-      &job.name,
-      &job.version,
-      NPM_TARBALL_REVISION,
-    );
-    buckets
-      .npm_bucket
-      .upload(
-        npm_tarball_path.into(),
-        UploadTaskBody::Bytes(Bytes::from(npm_tarball.tarball)),
-        S3UploadOptions {
-          content_type: Some("application/octet-stream".into()),
-          cache_control: Some(CACHE_CONTROL_IMMUTABLE.into()),
-          gzip_encoded: false,
-        },
-      )
-      .await?;
+  let new_npm_tarball = NewNpmTarball {
+    scope: &job.scope,
+    name: &job.name,
+    version: &job.version,
+    revision: NPM_TARBALL_REVISION as i32,
+    size: npm_tarball.tarball.len() as i32,
+    sha1: &npm_tarball.sha1,
+    sha512: &npm_tarball.sha512,
+    bin: &NpmBinEntries(npm_tarball.bin.clone()),
+  };
 
-    db.create_npm_tarball(new_npm_tarball).await?;
-  }
+  let npm_tarball_path = s3_paths::npm_tarball_path(
+    &job.scope,
+    &job.name,
+    &job.version,
+    NPM_TARBALL_REVISION,
+  );
+  buckets
+    .npm_bucket
+    .upload(
+      npm_tarball_path.into(),
+      UploadTaskBody::Bytes(Bytes::from(npm_tarball.tarball)),
+      S3UploadOptions {
+        content_type: Some("application/octet-stream".into()),
+        cache_control: Some(CACHE_CONTROL_IMMUTABLE.into()),
+        gzip_encoded: false,
+      },
+    )
+    .await?;
 
+  db.create_npm_tarball(new_npm_tarball).await?;
+
+  let purge_urls = shared::s3_paths::npm_tarball_purge_urls(
+    &npm_url,
+    &job.scope,
+    &job.name,
+    &job.version,
+    NPM_TARBALL_REVISION,
+  );
+  upload_npm_version_manifest(
+    db,
+    &buckets,
+    &npm_url,
+    &cache_purge,
+    &job.scope,
+    &job.name,
+    purge_urls,
+  )
+  .await?;
+
+  Ok(BuildOutcome::Built)
+}
+
+async fn upload_npm_version_manifest(
+  db: &Database,
+  buckets: &Buckets,
+  npm_url: &Url,
+  cache_purge: &CachePurge,
+  scope: &ScopeName,
+  name: &PackageName,
+  mut purge_urls: Vec<String>,
+) -> TaskResult<()> {
   let npm_version_manifest_path =
-    shared::s3_paths::npm_version_manifest_path(&job.scope, &job.name);
+    shared::s3_paths::npm_version_manifest_path(scope, name);
   let npm_version_manifest =
-    generate_npm_version_manifest(db, &npm_url, &job.scope, &job.name).await?;
+    generate_npm_version_manifest(db, npm_url, scope, name).await?;
   let content = serde_json::to_vec_pretty(&npm_version_manifest)?;
   buckets
     .npm_bucket
@@ -553,22 +599,12 @@ async fn build_npm_tarball(
     )
     .await?;
 
-  // Since tarballs moved to the npm path layout, a rebuild overwrites the
-  // version's tarball object in place, so the tarball URL must be purged
-  // from the CDN cache along with the manifest.
-  let mut purge_urls = shared::s3_paths::npm_version_manifest_purge_urls(
-    &npm_url, &job.scope, &job.name,
-  );
-  purge_urls.extend(shared::s3_paths::npm_tarball_purge_urls(
-    &npm_url,
-    &job.scope,
-    &job.name,
-    &job.version,
-    NPM_TARBALL_REVISION,
+  purge_urls.extend(shared::s3_paths::npm_version_manifest_purge_urls(
+    npm_url, scope, name,
   ));
   cache_purge.purge(purge_urls).await;
 
-  Ok(BuildOutcome::Built)
+  Ok(())
 }
 
 const NPM_TARBALL_BUILD_ENQUEUE_PARALLELISM: usize = 32;
@@ -584,13 +620,29 @@ pub async fn npm_tarball_enqueue(
   let missing_tarballs = db
     .list_missing_npm_tarballs(NPM_TARBALL_REVISION as i32)
     .await?;
+  enqueue_npm_tarball_builds(queue, missing_tarballs).await
+}
 
-  let mut futs = stream::iter(missing_tarballs)
-    .map(|missing_tarball| {
+#[instrument(name = "tasks::npm_manifest_refresh_enqueue", skip_all, err)]
+pub async fn npm_manifest_refresh_enqueue(
+  db: &Database,
+  queue: Option<&Queue>,
+) -> TaskResult<()> {
+  let queue = queue.ok_or(SharedError::InternalServerError)?;
+  let packages = db.list_packages_with_npm_tarballs().await?;
+  enqueue_npm_tarball_builds(queue, packages).await
+}
+
+async fn enqueue_npm_tarball_builds(
+  queue: &Queue,
+  versions: Vec<(ScopeName, PackageName, Version)>,
+) -> TaskResult<()> {
+  let mut futs = stream::iter(versions)
+    .map(|(scope, name, version)| {
       let job = NpmTarballBuildJob {
-        scope: missing_tarball.0,
-        name: missing_tarball.1,
-        version: missing_tarball.2,
+        scope,
+        name,
+        version,
       };
       let body = serde_json::to_vec(&job).unwrap();
       queue.send(body.into())
@@ -863,8 +915,13 @@ mod tests {
   use deno_graph::source::Source;
   use url::Url;
 
-  use super::is_unbuildable;
+  use super::*;
   use crate::analysis::ModuleAnalyzer;
+  use crate::test::process_tarball_setup;
+  use shared::models::PublishingTaskStatus;
+  use shared::npm::FIRST_NPM_LAYOUT_TARBALL_REVISION;
+  use shared::test::TestSetup;
+  use shared::test::create_mock_tarball;
 
   async fn graph_error(source: &str) -> anyhow::Error {
     let root = Url::parse("file:///mod.ts").unwrap();
@@ -904,5 +961,91 @@ mod tests {
     assert!(!is_unbuildable(&err), "{err:?}");
 
     assert!(!is_unbuildable(&anyhow::anyhow!("boom")));
+  }
+
+  #[tokio::test]
+  async fn npm_tarball_build_keeps_published_tarballs() {
+    let t = TestSetup::new().await;
+    let task = process_tarball_setup(&t, create_mock_tarball("ok")).await;
+    assert_eq!(task.status, PublishingTaskStatus::Success);
+
+    let db = t.db();
+    let scope = ScopeName::try_from("scope").unwrap();
+    let name = PackageName::try_from("foo").unwrap();
+    let version = Version::try_from("1.2.3").unwrap();
+    let tarball_path =
+      s3_paths::npm_tarball_path(&scope, &name, &version, NPM_TARBALL_REVISION);
+    let tarball = t
+      .buckets
+      .npm_bucket
+      .download(tarball_path.clone().into())
+      .await
+      .unwrap()
+      .unwrap();
+
+    let legacy_revision = FIRST_NPM_LAYOUT_TARBALL_REVISION - 1;
+    db.create_npm_tarball(NewNpmTarball {
+      scope: &scope,
+      name: &name,
+      version: &version,
+      revision: legacy_revision as i32,
+      sha1: "legacy-sha1",
+      sha512: "legacy-sha512",
+      size: 1,
+      bin: &NpmBinEntries::default(),
+    })
+    .await
+    .unwrap();
+
+    npm_tarball_build(
+      NpmTarballBuildJob {
+        scope: scope.clone(),
+        name: name.clone(),
+        version: version.clone(),
+      },
+      &db,
+      t.buckets(),
+      t.registry_url(),
+      t.npm_url(),
+      CachePurge(None),
+    )
+    .await
+    .unwrap();
+
+    let tarballs = db
+      .list_npm_tarballs_for_version(&scope, &name, &version)
+      .await
+      .unwrap();
+    assert_eq!(tarballs.len(), 2);
+    let after = t
+      .buckets
+      .npm_bucket
+      .download(tarball_path.into())
+      .await
+      .unwrap()
+      .unwrap();
+    assert_eq!(after, tarball);
+
+    let manifest = t
+      .buckets
+      .npm_bucket
+      .download(s3_paths::npm_version_manifest_path(&scope, &name).into())
+      .await
+      .unwrap()
+      .unwrap();
+    let manifest: serde_json::Value =
+      serde_json::from_slice(&manifest).unwrap();
+    let dist = &manifest["versions"]["1.2.3"]["dist"];
+    assert_eq!(
+      dist["tarball"],
+      s3_paths::npm_tarball_url(
+        &t.npm_url(),
+        &scope,
+        &name,
+        &version,
+        legacy_revision
+      )
+    );
+    assert_eq!(dist["integrity"], "sha512-legacy-sha512");
   }
 }

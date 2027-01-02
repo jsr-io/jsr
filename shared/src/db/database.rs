@@ -5,6 +5,7 @@ use crate::ids::ScopeDescription;
 use crate::ids::ScopeName;
 use crate::ids::Version;
 use crate::models::*;
+use crate::npm::FIRST_NPM_LAYOUT_TARBALL_REVISION;
 
 use chrono::DateTime;
 use chrono::Duration;
@@ -1938,11 +1939,11 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
         WHERE npm_tarballs.scope = package_versions.scope
         AND npm_tarballs.name = package_versions.name
         AND npm_tarballs.version = package_versions.version
-        ORDER BY revision DESC
+        ORDER BY revision >= $3, revision DESC
         LIMIT 1
       ) npm_tarballs ON true
       WHERE package_versions.scope = $1 AND package_versions.name = $2
-      ORDER BY package_versions.version DESC"#, &[&scope, &name])
+      ORDER BY package_versions.version DESC"#, &[&scope, &name, &(FIRST_NPM_LAYOUT_TARBALL_REVISION as i32)])
       .fetch_all(&self.pool)
       .await
   }
@@ -3982,13 +3983,13 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
     &self,
     current_revision: i32,
   ) -> Result<Vec<(ScopeName, PackageName, Version)>> {
-    // List all package versions (scope, name, version) that do not have a npm_tarball with the current_revision revision
+    // List all package versions (scope, name, version) that do not have any npm_tarball yet
     query(r#"SELECT scope, name, version
       FROM package_versions
       WHERE NOT EXISTS (
         SELECT 1
         FROM npm_tarballs
-        WHERE npm_tarballs.scope = package_versions.scope AND npm_tarballs.name = package_versions.name AND npm_tarballs.version = package_versions.version AND npm_tarballs.revision = $1
+        WHERE npm_tarballs.scope = package_versions.scope AND npm_tarballs.name = package_versions.name AND npm_tarballs.version = package_versions.version
       )
       AND NOT EXISTS (
         SELECT 1
@@ -4005,6 +4006,31 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
       })
       .fetch_all(&self.pool)
       .await
+  }
+
+  #[instrument(
+    name = "Database::list_packages_with_npm_tarballs",
+    skip(self),
+    err
+  )]
+  pub async fn list_packages_with_npm_tarballs(
+    &self,
+  ) -> Result<Vec<(ScopeName, PackageName, Version)>> {
+    query(
+      r#"SELECT DISTINCT ON (scope, name) scope, name, version
+      FROM npm_tarballs
+      ORDER BY scope, name"#,
+      &[],
+    )
+    .map(|r| {
+      Ok((
+        r.try_get("scope")?,
+        r.try_get("name")?,
+        r.try_get("version")?,
+      ))
+    })
+    .fetch_all(&self.pool)
+    .await
   }
 
   #[instrument(name = "Database::list_all_scopes_for_sitemap", skip(self), err)]

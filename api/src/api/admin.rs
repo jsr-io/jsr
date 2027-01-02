@@ -63,6 +63,10 @@ pub fn admin_router() -> Router {
       post(util::auth(util::json(recompute_package_version_meta))),
     )
     .route(
+      "/npm_manifests/refresh",
+      post(util::auth(util::json(refresh_npm_manifests))),
+    )
+    .route(
       "/publishing_tasks",
       get(util::auth(util::json(list_publishing_tasks))),
     )
@@ -448,6 +452,16 @@ pub async fn recompute_package_version_meta(
     .await?;
 
   Ok(ApiPackageScore::from((&meta, &pkg)))
+}
+
+#[instrument(name = "POST /api/admin/npm_manifests/refresh", skip(req))]
+pub async fn refresh_npm_manifests(req: Request<Body>) -> ApiResult<()> {
+  let iam = req.iam();
+  iam.check_admin_access()?;
+
+  let task_dispatch = req.data::<TaskDispatch>().unwrap();
+  task_dispatch.refresh_npm_manifests().await?;
+  Ok(())
 }
 
 #[instrument(name = "GET /api/admin/publishing_tasks", skip(req))]
@@ -959,6 +973,20 @@ mod tests {
       .await
       .unwrap()
       .expect_err_code(StatusCode::BAD_REQUEST, "cannotModifyServiceAccount")
+      .await;
+  }
+
+  #[tokio::test]
+  async fn refresh_npm_manifests_requires_staff() {
+    let mut t = TestSetup::new().await;
+    let token = t.user1.token.clone();
+    t.http()
+      .post("/api/admin/npm_manifests/refresh")
+      .token(Some(&token))
+      .call()
+      .await
+      .unwrap()
+      .expect_err_code(StatusCode::FORBIDDEN, "actorNotAuthorized")
       .await;
   }
 

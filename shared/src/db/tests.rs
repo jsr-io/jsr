@@ -6,6 +6,7 @@ use crate::ids::ScopeDescription;
 use crate::ids::ScopeName;
 use crate::ids::Version;
 use crate::models::*;
+use crate::npm::FIRST_NPM_LAYOUT_TARBALL_REVISION;
 use crate::npm::NPM_TARBALL_REVISION;
 use chrono::DateTime;
 use chrono::Utc;
@@ -1673,6 +1674,16 @@ async fn npm_tarball_build_failures() {
   } = seed().await;
   let revision = NPM_TARBALL_REVISION as i32 + 1;
 
+  let (client, connection) =
+    tokio_postgres::connect(&db.database_url, tokio_postgres::NoTls)
+      .await
+      .unwrap();
+  tokio::spawn(connection);
+  client
+    .execute("DELETE FROM npm_tarballs", &[])
+    .await
+    .unwrap();
+
   for attempt in 1..MAX_NPM_TARBALL_BUILD_ATTEMPTS {
     let attempts = db
       .record_npm_tarball_build_attempt(&scope, &name, &version, revision)
@@ -1759,10 +1770,7 @@ async fn publishing_task_and_npm_tarball_queries() {
     .list_missing_npm_tarballs(NPM_TARBALL_REVISION as i32 + 1)
     .await
     .unwrap();
-  assert_eq!(
-    missing,
-    vec![(scope.clone(), name.clone(), version.clone())]
-  );
+  assert!(missing.is_empty());
   let tarball = db
     .create_npm_tarball(NewNpmTarball {
       scope: &scope,
@@ -1789,11 +1797,41 @@ async fn publishing_task_and_npm_tarball_queries() {
     versions[0].npm_tarball_bin.0.get("foo").map(String::as_str),
     Some("./cli.js")
   );
+  assert_eq!(
+    versions[0].npm_tarball_revision,
+    NPM_TARBALL_REVISION as i32 + 1
+  );
   let missing = db
     .list_missing_npm_tarballs(NPM_TARBALL_REVISION as i32 + 1)
     .await
     .unwrap();
   assert!(missing.is_empty());
+
+  let legacy_revision = FIRST_NPM_LAYOUT_TARBALL_REVISION as i32 - 1;
+  db.create_npm_tarball(NewNpmTarball {
+    scope: &scope,
+    name: &name,
+    version: &version,
+    revision: legacy_revision,
+    sha1: "legacy-sha1",
+    sha512: "legacy-sha512",
+    size: 1,
+    bin: &NpmBinEntries::default(),
+  })
+  .await
+  .unwrap();
+  let versions = db
+    .list_package_versions_for_npm_version_manifest(&scope, &name)
+    .await
+    .unwrap();
+  assert_eq!(versions[0].npm_tarball_revision, legacy_revision);
+  assert_eq!(versions[0].npm_tarball_sha512, "legacy-sha512");
+
+  let packages = db.list_packages_with_npm_tarballs().await.unwrap();
+  assert_eq!(
+    packages,
+    vec![(scope.clone(), name.clone(), version.clone())]
+  );
 }
 
 #[tokio::test]
