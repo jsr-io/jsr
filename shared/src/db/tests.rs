@@ -1856,13 +1856,63 @@ async fn publishing_task_and_npm_tarball_queries() {
   assert_eq!(tarball.sha512, "fixed-sha512");
   assert_eq!(tarball.size, 2);
 
-  let packages = db.list_packages_with_npm_tarballs(None, 10).await.unwrap();
-  assert_eq!(packages, vec![(scope.clone(), name.clone())]);
+  let bar = PackageName::try_from("bar").unwrap();
+  let baz = PackageName::try_from("baz").unwrap();
+  for package in [&bar, &baz] {
+    let CreatePackageResult::Ok(_) =
+      db.create_package(&scope, package).await.unwrap()
+    else {
+      unreachable!()
+    };
+    publish(&db, &bob, &scope, package, &version).await;
+  }
+
   let packages = db
-    .list_packages_with_npm_tarballs(Some((&scope, &name)), 10)
+    .list_packages_with_npm_tarballs(None, None)
     .await
     .unwrap();
-  assert!(packages.is_empty());
+  assert_eq!(
+    packages,
+    vec![
+      (scope.clone(), bar.clone()),
+      (scope.clone(), baz.clone()),
+      (scope.clone(), name.clone())
+    ]
+  );
+  let packages = db
+    .list_packages_with_npm_tarballs(Some((&scope, &bar)), Some((&scope, &baz)))
+    .await
+    .unwrap();
+  assert_eq!(packages, vec![(scope.clone(), baz.clone())]);
+
+  // bar and baz have one row each, foo has three
+  let boundaries = db
+    .list_npm_tarball_reconcile_boundaries(None, None, 1)
+    .await
+    .unwrap();
+  assert_eq!(
+    boundaries,
+    vec![(scope.clone(), bar.clone()), (scope.clone(), baz.clone())]
+  );
+  let boundaries = db
+    .list_npm_tarball_reconcile_boundaries(None, None, 3)
+    .await
+    .unwrap();
+  assert_eq!(boundaries, vec![(scope.clone(), baz.clone())]);
+  let boundaries = db
+    .list_npm_tarball_reconcile_boundaries(Some((&scope, &bar)), None, 1)
+    .await
+    .unwrap();
+  assert_eq!(boundaries, vec![(scope.clone(), baz.clone())]);
+
+  db.log_npm_tarball_reconcile(&bob.id, Some((&scope, &bar)), None, 2)
+    .await
+    .unwrap();
+  let (_, logs) = db
+    .list_audit_logs(0, 10, Some("npm_tarball_reconcile"), None, false)
+    .await
+    .unwrap();
+  assert_eq!(logs.len(), 1);
 }
 
 #[tokio::test]

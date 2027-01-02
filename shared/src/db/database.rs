@@ -4067,6 +4067,49 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
   }
 
   #[instrument(
+    name = "Database::list_npm_tarball_reconcile_boundaries",
+    skip(self),
+    err
+  )]
+  pub async fn list_npm_tarball_reconcile_boundaries(
+    &self,
+    after: Option<(&ScopeName, &PackageName)>,
+    through: Option<(&ScopeName, &PackageName)>,
+    rows_per_page: i64,
+  ) -> Result<Vec<(ScopeName, PackageName)>> {
+    let (after_scope, after_name) = after.unzip();
+    let (through_scope, through_name) = through.unzip();
+    query(
+      r#"WITH counts AS (
+        SELECT scope, name, count(*) AS rows
+        FROM npm_tarballs
+        WHERE ($1::text IS NULL OR (scope, name) > ($1::text, $2::text))
+        AND ($3::text IS NULL OR (scope, name) <= ($3::text, $4::text))
+        GROUP BY scope, name
+      ), pages AS (
+        SELECT scope, name, (sum(rows) OVER (ORDER BY scope, name))::bigint / $5 AS page
+        FROM counts
+      )
+      SELECT scope, name FROM (
+        SELECT scope, name, page, lead(page) OVER (ORDER BY scope, name) AS next_page
+        FROM pages
+      ) boundaries
+      WHERE next_page <> page
+      ORDER BY scope, name"#,
+      &[
+        &after_scope,
+        &after_name,
+        &through_scope,
+        &through_name,
+        &rows_per_page,
+      ],
+    )
+    .map(|r| Ok((r.try_get("scope")?, r.try_get("name")?)))
+    .fetch_all(&self.pool)
+    .await
+  }
+
+  #[instrument(
     name = "Database::list_packages_with_npm_tarballs",
     skip(self),
     err
@@ -4074,24 +4117,47 @@ users.gitlab_id as "user_gitlab_id", users.updated_at as "user_updated_at", user
   pub async fn list_packages_with_npm_tarballs(
     &self,
     after: Option<(&ScopeName, &PackageName)>,
-    limit: i64,
+    through: Option<(&ScopeName, &PackageName)>,
   ) -> Result<Vec<(ScopeName, PackageName)>> {
     let (after_scope, after_name) = after.unzip();
+    let (through_scope, through_name) = through.unzip();
     query(
-      r#"SELECT scope, name
-      FROM packages
+      r#"SELECT DISTINCT scope, name
+      FROM npm_tarballs
       WHERE ($1::text IS NULL OR (scope, name) > ($1::text, $2::text))
-      AND EXISTS (
-        SELECT 1 FROM npm_tarballs
-        WHERE npm_tarballs.scope = packages.scope AND npm_tarballs.name = packages.name
-      )
-      ORDER BY scope, name
-      LIMIT $3"#,
-      &[&after_scope, &after_name, &limit],
+      AND ($3::text IS NULL OR (scope, name) <= ($3::text, $4::text))
+      ORDER BY scope, name"#,
+      &[&after_scope, &after_name, &through_scope, &through_name],
     )
     .map(|r| Ok((r.try_get("scope")?, r.try_get("name")?)))
     .fetch_all(&self.pool)
     .await
+  }
+
+  #[instrument(name = "Database::log_npm_tarball_reconcile", skip(self), err)]
+  pub async fn log_npm_tarball_reconcile(
+    &self,
+    staff_id: &Uuid,
+    after: Option<(&ScopeName, &PackageName)>,
+    through: Option<(&ScopeName, &PackageName)>,
+    pages: usize,
+  ) -> Result<()> {
+    let mut conn = self.pool.get().await?;
+    let tx = conn.transaction().await?;
+    audit_log(
+      &tx,
+      staff_id,
+      true,
+      "npm_tarball_reconcile",
+      json!({
+        "after": after,
+        "through": through,
+        "pages": pages,
+      }),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(())
   }
 
   #[instrument(name = "Database::list_all_scopes_for_sitemap", skip(self), err)]

@@ -457,29 +457,53 @@ pub async fn recompute_package_version_meta(
 }
 
 #[instrument(name = "POST /api/admin/npm_tarballs/reconcile", skip(req))]
-pub async fn reconcile_npm_tarballs(req: Request<Body>) -> ApiResult<()> {
+pub async fn reconcile_npm_tarballs(
+  req: Request<Body>,
+) -> ApiResult<serde_json::Value> {
   let iam = req.iam();
-  iam.check_admin_access()?;
+  let staff = iam.check_admin_access()?;
+  let staff_id = staff.id;
 
-  let after = match req.query("after") {
-    Some(after) => {
-      let malformed = || ApiError::MalformedRequest {
-        msg: "after must be a scope and package name, like std/path".into(),
-      };
-      let (scope, package) = after.split_once('/').ok_or_else(malformed)?;
-      Some((
-        ScopeName::try_from(scope).map_err(|_| malformed())?,
-        PackageName::try_from(package).map_err(|_| malformed())?,
-      ))
-    }
-    None => None,
-  };
+  fn package_query(
+    req: &Request<Body>,
+    key: &str,
+  ) -> Result<Option<(ScopeName, PackageName)>, ApiError> {
+    let Some(value) = req.query(key) else {
+      return Ok(None);
+    };
+    let malformed = || ApiError::MalformedRequest {
+      msg: format!("{key} must be a scope and package name, like std/path")
+        .into(),
+    };
+    let (scope, package) = value.split_once('/').ok_or_else(malformed)?;
+    Ok(Some((
+      ScopeName::try_from(scope).map_err(|_| malformed())?,
+      PackageName::try_from(package).map_err(|_| malformed())?,
+    )))
+  }
+  let after = package_query(&req, "after")?;
+  let through = package_query(&req, "through")?;
+  fn as_ref(
+    key: &Option<(ScopeName, PackageName)>,
+  ) -> Option<(&ScopeName, &PackageName)> {
+    key.as_ref().map(|(scope, name)| (scope, name))
+  }
 
   let task_dispatch = req.data::<TaskDispatch>().unwrap();
-  task_dispatch
-    .reconcile_npm_tarballs(after.as_ref().map(|(scope, name)| (scope, name)))
+  let pages = task_dispatch
+    .reconcile_npm_tarballs(as_ref(&after), as_ref(&through))
     .await?;
-  Ok(())
+
+  let db = req.data::<Database>().unwrap();
+  db.log_npm_tarball_reconcile(
+    &staff_id,
+    as_ref(&after),
+    as_ref(&through),
+    pages,
+  )
+  .await?;
+
+  Ok(serde_json::json!({ "pages": pages }))
 }
 
 #[instrument(name = "GET /api/admin/publishing_tasks", skip(req))]
@@ -1010,30 +1034,42 @@ mod tests {
       .await;
 
     let staff_token = t.staff_user.token.clone();
-    t.http()
-      .post(path)
-      .token(Some(&staff_token))
-      .call()
+    for query in ["", "?after=scope/foo", "?after=scope/foo&through=scope/zoo"]
+    {
+      let pages = t
+        .http()
+        .post(format!("{path}{query}"))
+        .token(Some(&staff_token))
+        .call()
+        .await
+        .unwrap()
+        .expect_ok::<serde_json::Value>()
+        .await;
+      assert_eq!(pages, serde_json::json!({ "pages": 1 }));
+    }
+    for query in ["?after=scope", "?through=scope"] {
+      t.http()
+        .post(format!("{path}{query}"))
+        .token(Some(&staff_token))
+        .call()
+        .await
+        .unwrap()
+        .expect_err_code(StatusCode::BAD_REQUEST, "malformedRequest")
+        .await;
+    }
+
+    let (total, logs) = t
+      .db()
+      .list_audit_logs(0, 10, Some("npm_tarball_reconcile"), None, false)
       .await
-      .unwrap()
-      .expect_ok::<()>()
-      .await;
-    t.http()
-      .post(format!("{path}?after=scope/foo"))
-      .token(Some(&staff_token))
-      .call()
-      .await
-      .unwrap()
-      .expect_ok::<()>()
-      .await;
-    t.http()
-      .post(format!("{path}?after=scope"))
-      .token(Some(&staff_token))
-      .call()
-      .await
-      .unwrap()
-      .expect_err_code(StatusCode::BAD_REQUEST, "malformedRequest")
-      .await;
+      .unwrap();
+    assert_eq!(total, 3);
+    assert!(logs.iter().any(|(log, _)| log.meta
+      == serde_json::json!({
+        "after": ["scope", "foo"],
+        "through": ["scope", "zoo"],
+        "pages": 1,
+      })));
   }
 
   #[tokio::test]

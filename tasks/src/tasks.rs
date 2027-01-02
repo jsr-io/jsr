@@ -138,7 +138,6 @@ pub fn tasks_router() -> Router {
           req.data::<Buckets>().unwrap(),
           &req.data::<NpmUrl>().unwrap().0,
           req.data::<CachePurge>().unwrap(),
-          req.data::<NpmTarballBuildQueue>().unwrap().0.as_ref(),
         )
         .await
       })),
@@ -367,6 +366,7 @@ pub struct NpmTarballBuildJob {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NpmTarballReconcilePage {
   pub after: Option<(ScopeName, PackageName)>,
+  pub through: Option<(ScopeName, PackageName)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -698,104 +698,134 @@ pub async fn npm_tarball_enqueue(
   Ok(())
 }
 
-const NPM_TARBALL_RECONCILE_PAGE_SIZE: i64 = 50;
+const NPM_TARBALL_RECONCILE_ROWS_PER_PAGE: i64 = 500;
+const NPM_TARBALL_RECONCILE_PAGE_INTERVAL_SECS: u32 = 2;
+const MAX_QUEUE_DELAY_SECS: u32 = 12 * 60 * 60;
 const CACHE_PURGE_BATCH_SIZE: usize = 30;
 
 #[instrument(name = "tasks::npm_tarball_reconcile_enqueue", skip_all, err)]
 pub async fn npm_tarball_reconcile_enqueue(
-  page: NpmTarballReconcilePage,
+  range: NpmTarballReconcilePage,
   db: &Database,
   buckets: &Buckets,
   npm_url: &Url,
   cache_purge: &CachePurge,
   queue: Option<&Queue>,
-) -> TaskResult<()> {
-  match queue {
-    Some(queue) => send_npm_tarball_reconcile_page(queue, page).await,
-    None => {
-      npm_tarball_reconcile(page, db, buckets, npm_url, cache_purge, None).await
-    }
+) -> TaskResult<usize> {
+  fn as_ref(
+    key: &Option<(ScopeName, PackageName)>,
+  ) -> Option<(&ScopeName, &PackageName)> {
+    key.as_ref().map(|(scope, name)| (scope, name))
   }
-}
+  let boundaries = db
+    .list_npm_tarball_reconcile_boundaries(
+      as_ref(&range.after),
+      as_ref(&range.through),
+      NPM_TARBALL_RECONCILE_ROWS_PER_PAGE,
+    )
+    .await?;
+  let mut pages = vec![];
+  let mut after = range.after;
+  for boundary in boundaries {
+    pages.push(NpmTarballReconcilePage {
+      after: after.replace(boundary.clone()),
+      through: Some(boundary),
+    });
+  }
+  pages.push(NpmTarballReconcilePage {
+    after,
+    through: range.through,
+  });
+  let count = pages.len();
 
-async fn send_npm_tarball_reconcile_page(
-  queue: &Queue,
-  page: NpmTarballReconcilePage,
-) -> TaskResult<()> {
-  let message = NpmTarballQueueMessage::Reconcile { reconcile: page };
-  queue.send(serde_json::to_vec(&message)?.into()).await?;
-  Ok(())
+  let Some(queue) = queue else {
+    let mut failed = 0;
+    for page in pages {
+      if let Err(err) =
+        npm_tarball_reconcile(page, db, buckets, npm_url, cache_purge).await
+      {
+        error!("npm tarball reconcile page failed: {}", err);
+        failed += 1;
+      }
+    }
+    if failed > 0 {
+      return Err(
+        anyhow::anyhow!("{failed} npm tarball reconcile pages failed").into(),
+      );
+    }
+    return Ok(count);
+  };
+
+  for (i, page) in pages.into_iter().enumerate() {
+    let message = NpmTarballQueueMessage::Reconcile { reconcile: page };
+    let delay = (i as u32)
+      .saturating_mul(NPM_TARBALL_RECONCILE_PAGE_INTERVAL_SECS)
+      .min(MAX_QUEUE_DELAY_SECS);
+    queue
+      .send_delayed(serde_json::to_vec(&message)?.into(), delay)
+      .await?;
+  }
+  Ok(count)
 }
 
 #[instrument(name = "tasks::npm_tarball_reconcile", skip_all, err)]
 pub async fn npm_tarball_reconcile(
-  mut page: NpmTarballReconcilePage,
+  page: NpmTarballReconcilePage,
   db: &Database,
   buckets: &Buckets,
   npm_url: &Url,
   cache_purge: &CachePurge,
-  queue: Option<&Queue>,
 ) -> TaskResult<()> {
-  loop {
-    let packages = db
-      .list_packages_with_npm_tarballs(
-        page.after.as_ref().map(|(scope, name)| (scope, name)),
-        NPM_TARBALL_RECONCILE_PAGE_SIZE,
-      )
-      .await?;
-    let next = packages
-      .last()
-      .filter(|_| packages.len() as i64 == NPM_TARBALL_RECONCILE_PAGE_SIZE)
-      .cloned();
-    if let (Some(queue), Some(next)) = (queue, &next) {
-      send_npm_tarball_reconcile_page(
-        queue,
-        NpmTarballReconcilePage {
-          after: Some(next.clone()),
-        },
-      )
-      .await?;
-    }
+  let packages = db
+    .list_packages_with_npm_tarballs(
+      page.after.as_ref().map(|(scope, name)| (scope, name)),
+      page.through.as_ref().map(|(scope, name)| (scope, name)),
+    )
+    .await?;
 
-    let mut purge_urls = vec![];
-    let mut copies = vec![];
-    for (scope, name) in &packages {
-      if let Err(err) = reconcile_npm_package(
-        db,
-        buckets,
-        npm_url,
-        scope,
-        name,
-        &mut purge_urls,
-        &mut copies,
-      )
-      .await
-      {
+  let mut failed = 0;
+  let mut purge_urls = vec![];
+  let mut copies = vec![];
+  for (scope, name) in &packages {
+    match reconcile_npm_package(
+      db,
+      buckets,
+      npm_url,
+      scope,
+      name,
+      &mut purge_urls,
+      &mut copies,
+    )
+    .await
+    {
+      Ok(failed_versions) => failed += failed_versions,
+      Err(err) => {
         error!("reconciling npm tarballs of @{}/{}: {}", scope, name, err);
+        failed += 1;
       }
-    }
-    for copy in &copies {
-      if let Err(err) =
-        copy_legacy_npm_tarball(buckets, npm_url, copy, &mut purge_urls).await
-      {
-        error!(
-          "copying npm tarball of @{}/{}@{}: {}",
-          copy.scope, copy.name, copy.version, err
-        );
-      }
-    }
-    for urls in purge_urls.chunks(CACHE_PURGE_BATCH_SIZE) {
-      cache_purge.purge(urls.to_vec()).await;
-    }
-
-    if let Some((scope, name)) = packages.last() {
-      tracing::info!("npm tarball reconcile reached @{}/{}", scope, name);
-    }
-    match next {
-      Some(next) if queue.is_none() => page.after = Some(next),
-      _ => return Ok(()),
     }
   }
+  for copy in &copies {
+    if let Err(err) =
+      copy_legacy_npm_tarball(buckets, npm_url, cache_purge, copy).await
+    {
+      error!(
+        "copying npm tarball of @{}/{}@{}: {}",
+        copy.scope, copy.name, copy.version, err
+      );
+      failed += 1;
+    }
+  }
+  for urls in purge_urls.chunks(CACHE_PURGE_BATCH_SIZE) {
+    cache_purge.purge(urls.to_vec()).await;
+  }
+
+  if failed > 0 {
+    return Err(
+      anyhow::anyhow!("{failed} npm tarball reconcile steps failed").into(),
+    );
+  }
+  Ok(())
 }
 
 struct LegacyNpmTarballCopy {
@@ -814,7 +844,7 @@ async fn reconcile_npm_package(
   name: &PackageName,
   purge_urls: &mut Vec<String>,
   copies: &mut Vec<LegacyNpmTarballCopy>,
-) -> TaskResult<()> {
+) -> TaskResult<usize> {
   let tarballs = db.list_npm_tarballs_for_package(scope, name).await?;
   let mut by_version = HashMap::<&Version, Vec<&NpmTarball>>::new();
   for tarball in &tarballs {
@@ -824,6 +854,7 @@ async fn reconcile_npm_package(
       .push(tarball);
   }
 
+  let mut failed = 0;
   for (version, rows) in by_version {
     let is_legacy = |t: &&&NpmTarball| {
       (t.revision as u32) < FIRST_NPM_LAYOUT_TARBALL_REVISION
@@ -842,29 +873,33 @@ async fn reconcile_npm_package(
         sha512: legacy.sha512.clone(),
       }),
       (None, Some(current)) => {
-        if let Err(err) =
-          repair_npm_tarball_row(db, buckets, npm_url, current, purge_urls)
-            .await
-        {
+        purge_urls.extend(s3_paths::npm_tarball_purge_urls(
+          npm_url,
+          scope,
+          name,
+          version,
+          FIRST_NPM_LAYOUT_TARBALL_REVISION,
+        ));
+        if let Err(err) = repair_npm_tarball_row(db, buckets, current).await {
           error!(
             "checking npm tarball of @{}/{}@{}: {}",
             scope, name, version, err
           );
+          failed += 1;
         }
       }
       (Some(_), Some(_)) | (None, None) => {}
     }
   }
 
-  write_npm_version_manifest(db, buckets, npm_url, scope, name).await
+  write_npm_version_manifest(db, buckets, npm_url, scope, name).await?;
+  Ok(failed)
 }
 
 async fn repair_npm_tarball_row(
   db: &Database,
   buckets: &Buckets,
-  npm_url: &Url,
   current: &NpmTarball,
-  purge_urls: &mut Vec<String>,
 ) -> Result<(), anyhow::Error> {
   let NpmTarball {
     scope,
@@ -878,16 +913,27 @@ async fn repair_npm_tarball_row(
     version,
     FIRST_NPM_LAYOUT_TARBALL_REVISION,
   );
-  let bytes = buckets
-    .npm_bucket
-    .download(path.into())
-    .await?
-    .ok_or_else(|| anyhow::anyhow!("the npm layout tarball is missing"))?;
+  let Some(bytes) = buckets.npm_bucket.download(path.into()).await? else {
+    error!(
+      "npm tarball of @{}/{}@{} is missing from the npm layout path",
+      scope, name, version
+    );
+    return Ok(());
+  };
   let sha512 = sha512_base64(&bytes);
   if sha512 == current.sha512 {
     return Ok(());
   }
-  let (revision, bin) = npm_tarball_package_json_fields(&bytes)?;
+  let (revision, bin) = match npm_tarball_package_json_fields(&bytes) {
+    Ok(fields) => fields,
+    Err(err) => {
+      error!(
+        "npm tarball of @{}/{}@{} doesn't match its row and can't be read: {}",
+        scope, name, version, err
+      );
+      return Ok(());
+    }
+  };
   let revision = revision.unwrap_or(current.revision).max(current.revision);
   tracing::warn!(
     "npm tarball of @{}/{}@{} doesn't match its row, recording revision {}",
@@ -907,21 +953,14 @@ async fn repair_npm_tarball_row(
     bin: &bin,
   })
   .await?;
-  purge_urls.extend(s3_paths::npm_tarball_purge_urls(
-    npm_url,
-    scope,
-    name,
-    version,
-    FIRST_NPM_LAYOUT_TARBALL_REVISION,
-  ));
   Ok(())
 }
 
 async fn copy_legacy_npm_tarball(
   buckets: &Buckets,
   npm_url: &Url,
+  cache_purge: &CachePurge,
   copy: &LegacyNpmTarballCopy,
-  purge_urls: &mut Vec<String>,
 ) -> Result<(), anyhow::Error> {
   let LegacyNpmTarballCopy {
     scope,
@@ -937,19 +976,30 @@ async fn copy_legacy_npm_tarball(
     FIRST_NPM_LAYOUT_TARBALL_REVISION,
   )
   .into();
-  let existing = buckets.npm_bucket.download(npm_path.clone()).await?;
-  if existing.as_deref().map(sha512_base64).as_ref() == Some(sha512) {
+  let existing = buckets
+    .npm_bucket
+    .download(npm_path.clone())
+    .await?
+    .map(|bytes| sha512_base64(&bytes));
+  if existing.as_ref() == Some(sha512) {
     return Ok(());
   }
   let legacy_path =
     s3_paths::npm_tarball_path(scope, name, version, *revision as u32);
-  let bytes = buckets
-    .npm_bucket
-    .download(legacy_path.into())
-    .await?
-    .ok_or_else(|| anyhow::anyhow!("revision {revision} is missing"))?;
+  let Some(bytes) = buckets.npm_bucket.download(legacy_path.into()).await?
+  else {
+    error!(
+      "npm tarball revision {} of @{}/{}@{} is missing",
+      revision, scope, name, version
+    );
+    return Ok(());
+  };
   if &sha512_base64(&bytes) != sha512 {
-    anyhow::bail!("revision {revision} doesn't match its hash");
+    error!(
+      "npm tarball revision {} of @{}/{}@{} doesn't match its hash",
+      revision, scope, name, version
+    );
+    return Ok(());
   }
   buckets
     .npm_bucket
@@ -964,13 +1014,15 @@ async fn copy_legacy_npm_tarball(
     )
     .await?;
   if existing.is_some() {
-    purge_urls.extend(s3_paths::npm_tarball_purge_urls(
-      npm_url,
-      scope,
-      name,
-      version,
-      FIRST_NPM_LAYOUT_TARBALL_REVISION,
-    ));
+    cache_purge
+      .purge(s3_paths::npm_tarball_purge_urls(
+        npm_url,
+        scope,
+        name,
+        version,
+        FIRST_NPM_LAYOUT_TARBALL_REVISION,
+      ))
+      .await;
   }
   Ok(())
 }
@@ -1405,8 +1457,11 @@ mod tests {
   }
 
   async fn reconcile(t: &TestSetup) {
-    npm_tarball_reconcile(
-      NpmTarballReconcilePage { after: None },
+    let pages = npm_tarball_reconcile_enqueue(
+      NpmTarballReconcilePage {
+        after: None,
+        through: None,
+      },
       &t.db(),
       &t.buckets(),
       &t.npm_url(),
@@ -1415,6 +1470,7 @@ mod tests {
     )
     .await
     .unwrap();
+    assert_eq!(pages, 1);
   }
 
   async fn advertised_dist(
@@ -1505,6 +1561,57 @@ mod tests {
     assert_eq!(
       dist["integrity"],
       format!("sha512-{}", sha512_base64(&bytes))
+    );
+  }
+
+  #[tokio::test]
+  async fn npm_tarball_reconcile_logs_missing_legacy_tarballs() {
+    let t = TestSetup::new().await;
+    let (scope, name, version) = publish_foo(&t).await;
+    let legacy_revision = FIRST_NPM_LAYOUT_TARBALL_REVISION - 1;
+    let npm_path: Arc<str> =
+      s3_paths::npm_tarball_path(&scope, &name, &version, NPM_TARBALL_REVISION)
+        .into();
+    let legacy_path =
+      s3_paths::npm_tarball_path(&scope, &name, &version, legacy_revision);
+    for path in [npm_path.clone(), legacy_path.into()] {
+      t.buckets.npm_bucket.delete_file(path).await.unwrap();
+    }
+    t.db()
+      .set_npm_tarball_revision_for_test(
+        &scope,
+        &name,
+        &version,
+        legacy_revision as i32,
+      )
+      .await
+      .unwrap();
+    t.buckets
+      .npm_bucket
+      .delete_file(s3_paths::npm_version_manifest_path(&scope, &name).into())
+      .await
+      .unwrap();
+
+    reconcile(&t).await;
+
+    assert!(
+      t.buckets
+        .npm_bucket
+        .download(npm_path)
+        .await
+        .unwrap()
+        .is_none()
+    );
+    let dist = advertised_dist(&t, &scope, &name).await;
+    assert_eq!(
+      dist["tarball"],
+      s3_paths::npm_tarball_url(
+        &t.npm_url(),
+        &scope,
+        &name,
+        &version,
+        legacy_revision
+      )
     );
   }
 
@@ -1612,10 +1719,14 @@ mod tests {
           ScopeName::try_from("scope").unwrap(),
           PackageName::try_from("foo").unwrap(),
         )),
+        through: None,
       },
     };
     let json = serde_json::to_string(&message).unwrap();
-    assert_eq!(json, r#"{"reconcile":{"after":["scope","foo"]}}"#);
+    assert_eq!(
+      json,
+      r#"{"reconcile":{"after":["scope","foo"],"through":null}}"#
+    );
     let parsed: NpmTarballQueueMessage = serde_json::from_str(&json).unwrap();
     assert!(matches!(parsed, NpmTarballQueueMessage::Reconcile { .. }));
   }
